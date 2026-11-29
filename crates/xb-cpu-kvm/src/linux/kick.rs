@@ -103,6 +103,11 @@ impl KickState {
         self.pending.swap(false, Ordering::SeqCst)
     }
 
+    /// Whether a kick is waiting.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
     /// Puts back a kick that could not be reported yet.
     pub(crate) fn restore(&self) {
         self.pending.store(true, Ordering::SeqCst);

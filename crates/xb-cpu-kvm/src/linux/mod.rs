@@ -304,10 +304,15 @@ impl KvmCpu {
                 Ok(())
                     if self.exit_reason() == KVM_EXIT_HLT && self.kregs().rip == u64::from(end) =>
                 {
+                    // A kick that came meanwhile has had its signal, and the
+                    // request it left was cleared below: the guest would run
+                    // on as if there were none.
+                    if self.kick.is_pending() {
+                        self.request_immediate_exit();
+                    }
                     return Ok(());
                 }
-                // A kick: it stays pending and is honoured by the caller's
-                // loop; finish the stub first.
+                // A kick: it stays pending. Finish the stub first.
                 Err(libc::EINTR | libc::EAGAIN) => self.clear_immediate_exit(),
                 Ok(()) if self.exit_reason() == KVM_EXIT_INTR => self.clear_immediate_exit(),
                 other => {
@@ -899,6 +904,13 @@ impl KvmCpu {
     fn set_interrupt_window(&mut self, on: bool) {
         // SAFETY: `run` is valid and unreferenced.
         unsafe { (*self.run).request_interrupt_window = u8::from(on) };
+    }
+
+    /// Makes the next `KVM_RUN` return at once, as a kick's signal does.
+    fn request_immediate_exit(&mut self) {
+        // SAFETY: `run` is the vCPU's mapped run block; the signal handler
+        // writes the same byte, on this thread.
+        unsafe { std::ptr::addr_of_mut!((*self.run).immediate_exit).write_volatile(1) };
     }
 
     fn clear_immediate_exit(&mut self) {

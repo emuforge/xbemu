@@ -425,6 +425,45 @@ fn an_exception_frame_can_be_pushed_onto_a_protected_stack_page() {
 }
 
 #[test]
+fn a_kick_while_a_stub_runs_still_ends_the_run() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    h.load(snippets::SPIN);
+    let mut ctx = h.context();
+    let kicker = h.cpu.kicker();
+    let (go, round) = std::sync::mpsc::channel::<u32>();
+    let (late, saved) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        // At a moment a little later each round, so that some kicks come
+        // while the TLB is flushed. One that is lost is made up for, so that
+        // the test fails instead of going on forever.
+        while let Ok(n) = round.recv() {
+            for _ in 0..n % 4000 {
+                std::hint::spin_loop();
+            }
+            kicker.kick();
+            if saved.recv_timeout(Duration::from_secs(2)).is_err() {
+                kicker.kick();
+                return Some(n);
+            }
+        }
+        None
+    });
+    for n in 0..4000 {
+        // A mapping that changes: the next run starts with a flush.
+        let page = if n % 2 == 0 { PAGE_A } else { testing::PAGE_B };
+        h.cpu.map(testing::UNMAPPED_VA, page, 0x1000, Access::ReadWrite);
+        if go.send(n).is_err() {
+            break;
+        }
+        assert_eq!(h.cpu.run(&mut ctx, &mut h.bus, RunFlags::default()), Exit::Kicked);
+        let _ = late.send(());
+    }
+    drop(go);
+    assert_eq!(other.join().unwrap(), None, "a kick was lost in this round");
+}
+
+#[test]
 fn an_emulated_instruction_reaches_the_fault_handler_for_protected_ram() {
     let Some((mut cpu, ram)) = machine() else { return };
     let mut h = Harness::new(&mut cpu, ram);
