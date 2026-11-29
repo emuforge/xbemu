@@ -90,8 +90,21 @@ struct Usage {
     generation: u32,
     /// Formats so far: a scan begun before one does not answer for it.
     formats: u32,
+    /// Files being deleted now, and those deleted so far: a scan that one of
+    /// them overlaps does not answer, since it can have seen the file gone
+    /// before its clusters came off the use.
+    removing: u32,
+    removed: u32,
     valid: bool,
     scanning: bool,
+}
+
+/// What a scan notes as it begins, to tell whether its answer still counts.
+#[derive(Clone, Copy)]
+pub(crate) struct ScanStart {
+    generation: u32,
+    formats: u32,
+    removed: u32,
 }
 
 /// One open handle's share access on a file.
@@ -260,18 +273,25 @@ impl HostDisk {
         self.inner.part_used(part)
     }
 
-    /// Where a scan of partition `part` starts from: the disk's generation
-    /// and the partition's formats so far.
+    /// Where a scan of partition `part` starts from.
     #[cfg(test)]
-    pub(crate) fn scan_began(&self, part: u8) -> (u32, u32) {
-        let formats = lock(&self.inner.usage)[usize::from(part)].formats;
-        (self.inner.generation.load(Ordering::Relaxed), formats)
+    pub(crate) fn scan_began(&self, part: u8) -> ScanStart {
+        self.inner.scan_start(usize::from(part))
     }
 
     /// The answer of a scan that started at [`HostDisk::scan_began`]'s.
     #[cfg(test)]
-    pub(crate) fn scan_answers(&self, part: u8, used: u64, generation: u32, formats: u32) {
-        self.inner.scanned(usize::from(part), used, generation, formats);
+    pub(crate) fn scan_answers(&self, part: u8, used: u64, start: ScanStart) {
+        self.inner.scanned(usize::from(part), used, start);
+    }
+
+    /// The start and the end of a file's deletion, with its size.
+    #[cfg(test)]
+    pub(crate) fn removal(&self, part: u8, ended: Option<u64>) {
+        match ended {
+            None => self.inner.removal_began(part),
+            size => self.inner.removal_ended(part, size),
+        }
     }
 
     /// Refuses creating names FATX does not take
@@ -540,32 +560,64 @@ impl DiskInner {
         }
     }
 
-    fn scan(&self, part: usize) {
+    fn scan_start(&self, part: usize) -> ScanStart {
         let generation = self.generation.load(Ordering::Relaxed);
-        let formats = lock(&self.usage)[part].formats;
-        let cluster = u64::from(self.cluster_sectors(part as u8)) * u64::from(HDD_SECTOR);
-        let used = usage_of(&self.partition_dir(part as u8), cluster);
-        self.scanned(part, used, generation, formats);
+        let usage = lock(&self.usage);
+        ScanStart { generation, formats: usage[part].formats, removed: usage[part].removed }
     }
 
-    /// A scan's answer, begun at `generation` and `formats`. One begun
-    /// before a format is dropped: the format's answer stands
-    /// ([`DiskInner::used_none`]).
-    fn scanned(&self, part: usize, used: u64, generation: u32, formats: u32) {
+    /// Scans until there is an answer: without an earlier one, queries wait
+    /// for it.
+    fn scan(&self, part: usize) {
+        let cluster = u64::from(self.cluster_sectors(part as u8)) * u64::from(HDD_SECTOR);
+        loop {
+            let start = self.scan_start(part);
+            let used = usage_of(&self.partition_dir(part as u8), cluster);
+            if self.scanned(part, used, start) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// A scan's answer, and whether the partition has one now. It is dropped
+    /// if it is older than what is known: if the scan began before a format,
+    /// whose answer stands ([`DiskInner::used_none`]), or before a newer
+    /// answer's, as the disk's first scan can end late. So is one that a
+    /// file's deletion overlaps.
+    fn scanned(&self, part: usize, used: u64, start: ScanStart) -> bool {
         let mut usage = lock(&self.usage);
-        if usage[part].formats == formats {
-            usage[part] = Usage {
-                used,
-                scanned: Some(Instant::now()),
-                generation,
-                formats,
-                valid: true,
-                scanning: false,
-            };
-        } else {
-            usage[part].scanning = false;
+        let u = &mut usage[part];
+        // The counter can wrap, so it is how far apart they are that counts.
+        let late = u.valid && start.generation.wrapping_sub(u.generation).cast_signed() < 0;
+        let overlapped = u.removing != 0 || u.removed != start.removed;
+        if u.formats == start.formats && !late && !overlapped {
+            u.used = used;
+            u.scanned = Some(Instant::now());
+            u.generation = start.generation;
+            u.valid = true;
+        }
+        let answered = u.valid;
+        if answered {
+            u.scanning = false;
         }
         self.usage_done.notify_all();
+        answered
+    }
+
+    /// Deletes a file, and takes its clusters off the use, as one step for
+    /// the scans beside it.
+    fn remove_counted(&self, part: u8, path: &Path, size: Option<u64>) -> std::io::Result<()> {
+        self.removal_began(part);
+        let done = fs::remove_file(path);
+        self.removal_ended(part, size.filter(|_| done.is_ok()));
+        done
+    }
+
+    fn removal_began(&self, part: u8) {
+        if (1..=5).contains(&part) {
+            lock(&self.usage)[usize::from(part)].removing += 1;
+        }
     }
 
     /// A file of `size` bytes was deleted from a partition: its clusters
@@ -574,14 +626,17 @@ impl DiskInner {
     /// deletes an entry and asks again (Chase: Hollywood Stunt Driver): with
     /// the answer from before the deletes it deletes every entry and then
     /// faults on its empty list.
-    fn used_drop(&self, part: u8, size: u64) {
+    /// Without a size, nothing was deleted.
+    fn removal_ended(&self, part: u8, size: Option<u64>) {
         if !(1..=5).contains(&part) {
             return;
         }
         let cluster = u64::from(self.cluster_sectors(part)) * u64::from(HDD_SECTOR);
-        let bytes = size.div_ceil(cluster) * cluster;
+        let bytes = size.map_or(0, |size| size.div_ceil(cluster) * cluster);
         let mut usage = lock(&self.usage);
         let u = &mut usage[usize::from(part)];
+        u.removing -= 1;
+        u.removed = u.removed.wrapping_add(1);
         if u.valid {
             u.used = u.used.saturating_sub(bytes);
         }
@@ -838,12 +893,13 @@ impl Volume for HostVolume {
             return NtStatus::SUCCESS;
         }
         let size = if is_dir { None } else { fs::metadata(&host).ok().map(|m| m.len()) };
-        let done = if is_dir { fs::remove_dir(&host) } else { fs::remove_file(&host) };
+        let done = if is_dir {
+            fs::remove_dir(&host)
+        } else {
+            disk.remove_counted(self.part, &host, size)
+        };
         match done {
             Ok(()) => {
-                if let Some(size) = size {
-                    disk.used_drop(self.part, size);
-                }
                 log::info!(target: "fs", "delete Partition{}{rel}: done", self.part);
                 NtStatus::SUCCESS
             }
@@ -1218,11 +1274,7 @@ impl Drop for HostNode {
             if shared.delete.load(Ordering::Relaxed) {
                 // The last handle deletes it.
                 let size = fs::metadata(&path).ok().map(|m| m.len());
-                if fs::remove_file(&path).is_ok()
-                    && let Some(size) = size
-                {
-                    self.disk.used_drop(self.part(), size);
-                }
+                let _ = self.disk.remove_counted(self.part(), &path, size);
                 self.disk.changed();
             }
         }

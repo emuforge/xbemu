@@ -980,6 +980,47 @@ fn format(fs: &FileSystem, device: &str) {
 }
 
 #[test]
+fn a_scan_that_began_before_a_newer_one_does_not_replace_its_answer() {
+    let (_dir, fs) = host_fs("usage-late");
+    let disk = fs.hard_disk().unwrap().clone();
+    // The scan that opening the disk began is done with first.
+    let _ = disk.partition_used(5);
+    let late = disk.scan_began(5);
+    put(&fs, &format!(r"{Z}\big"), &[0; 40_000]);
+    assert_eq!(disk.rescan_usage(5), 3 * 16384);
+    disk.scan_answers(5, 0, late);
+    assert_eq!(disk.partition_used(5), 3 * 16384);
+    // One that began after it does.
+    let next = disk.scan_began(5);
+    disk.scan_answers(5, 16384, next);
+    assert_eq!(disk.partition_used(5), 16384);
+}
+
+#[test]
+fn a_scan_that_a_deletion_overlaps_does_not_take_the_file_off_twice() {
+    let (_dir, fs) = host_fs("usage-twice");
+    let disk = fs.hard_disk().unwrap().clone();
+    put(&fs, &format!(r"{Z}\big"), &[0; 40_000]);
+    put(&fs, &format!(r"{Z}\other"), &[0; 40_000]);
+    let (full, left) = (6 * 16384, 3 * 16384);
+    assert_eq!(disk.rescan_usage(5), full);
+    // The file is gone, and its clusters are not off yet. One scan sees that
+    // and ends, and another ends later.
+    disk.removal(5, None);
+    let (inside, across) = (disk.scan_began(5), disk.scan_began(5));
+    disk.scan_answers(5, left, inside);
+    assert_eq!(disk.partition_used(5), full);
+    disk.removal(5, Some(40_000));
+    assert_eq!(disk.partition_used(5), left);
+    disk.scan_answers(5, full, across);
+    assert_eq!(disk.partition_used(5), left);
+    // One that nothing overlaps answers.
+    let after = disk.scan_began(5);
+    disk.scan_answers(5, 16384, after);
+    assert_eq!(disk.partition_used(5), 16384);
+}
+
+#[test]
 fn a_deleted_file_and_a_format_show_in_the_use_at_once() {
     let (_dir, fs) = host_fs("usage-drop");
     let disk = fs.hard_disk().unwrap().clone();
@@ -1018,9 +1059,9 @@ fn a_scan_begun_before_a_format_does_not_answer_for_the_partition() {
     let seen = disk.rescan_usage(5);
     assert_ne!(seen, 0);
     // A scan that began with those files there, answering after the format.
-    let (generation, formats) = disk.scan_began(5);
+    let start = disk.scan_began(5);
     format(&fs, Z);
-    disk.scan_answers(5, seen, generation, formats);
+    disk.scan_answers(5, seen, start);
     assert_eq!(disk.partition_used(5), 0);
     // One begun after it answers as before.
     put(&fs, &format!(r"{Z}\mine"), &[0; 1]);
