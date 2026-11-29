@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use iced_x86::{Instruction, OpKind, Register};
 use xb_cpu::{
     Access, Bus, Context, Cpu, Exit, FaultAction, Kicker, Mapper, PageProtector, RunFlags,
+    SystemTables,
 };
 use xb_mem::Ram;
 
@@ -87,6 +88,8 @@ pub struct InterpCpu {
     pub(crate) mxcsr: u32,
     /// The last page-fault address (`MOV r32, CR2`).
     pub(crate) cr2: u32,
+    /// Where the kernel keeps the processor's tables; zeros: nowhere.
+    pub(crate) tables: SystemTables,
     pub(crate) snap: Snap,
     /// `RunFlags::exit_when_interruptible` of the current `run`.
     pub(crate) exit_if: bool,
@@ -122,6 +125,7 @@ impl InterpCpu {
             xmm: [[0; 4]; 8],
             mxcsr: 0x1F80,
             cr2: 0,
+            tables: SystemTables::default(),
             snap: Snap { gpr: [0; 8], flags },
             exit_if: false,
             trap: (0, 0),
@@ -632,6 +636,15 @@ impl Cpu for InterpCpu {
     fn set_trap_range(&mut self, va: u32, len: u32) {
         self.trap = (va, u64::from(va) + u64::from(len));
         self.jit.set_trap(self.trap);
+    }
+
+    fn set_system_tables(&mut self, tables: SystemTables) -> bool {
+        self.tables = tables;
+        true
+    }
+
+    fn set_fault_address(&mut self, va: u32) {
+        self.cr2 = va;
     }
 
     fn invalidate_code(&mut self, pa: u32, len: u32) {

@@ -143,6 +143,11 @@ pub enum Exit {
         /// Faulting linear address (page faults only, else 0).
         address: u32,
     },
+    /// The guest flushed its TLB (a write to CR3, `INVLPG`): what it changed
+    /// in its page tables counts from here on. `regs.eip` is past the
+    /// instruction. Only from a backend that took
+    /// [`Cpu::set_system_tables`].
+    TlbFlush,
     /// The guest executed `INT n` (n other than 3); `regs.eip` is past it.
     SoftwareInterrupt(u8),
     /// The backend cannot continue: an instruction it does not support, or a
@@ -218,6 +223,18 @@ impl Kicker {
     }
 }
 
+/// Where the processor's tables are, for a backend that does not use them
+/// itself: what a title's `MOV r32, CR3`, `SIDT` and `SGDT` give.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemTables {
+    /// CR3: the page directory's physical address.
+    pub cr3: u32,
+    /// The IDT's linear address and limit.
+    pub idt: (u32, u16),
+    /// The GDT's linear address and limit.
+    pub gdt: (u32, u16),
+}
+
 /// The processor's tables that a title can edit, where they are the ones the
 /// processor uses.
 ///
@@ -266,6 +283,14 @@ pub trait Cpu: Mapper + Send {
     /// `None`: a title cannot edit them.
     fn title_tables(&self) -> Option<Arc<dyn TitleTables>> {
         None
+    }
+
+    /// Says where the kernel keeps the processor's tables. `true` if the
+    /// backend uses none of its own: it then gives a title these, returns
+    /// [`Exit::TlbFlush`], and leaves it to the kernel to do what the
+    /// processor does with them. `false` if [`Cpu::title_tables`] has them.
+    fn set_system_tables(&mut self, _tables: SystemTables) -> bool {
+        false
     }
 
     /// The title is gone, and with it what it changed of the processor's

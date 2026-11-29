@@ -21,12 +21,15 @@ and `log`; `xb-cpu-kvm` is a dev-dependency for the guest-code tests.
 | `ex` | pool exports, the EEPROM, sections, AV, HAL, data exports |
 | `io` | files, devices, symbolic links over `xb-fs`; the disc adapter; I/O workers |
 | `rtl`, `xc`, `xc_crypto` | runtime library; crypto exports and primitives |
+| `paging` | a title's own page tables and page fault handler |
 | `fixups` | patches to known library code in titles |
 | `loader` | XBE loading and the boot sequence |
 | `exports`, `fast` | the export table; exports that run as guest code |
 
-Not supported: a title editing its own page tables (the guest's CR3 belongs
-to the CPU backend). `STUBS.md` lists exports that do less than the console's;
+A title can edit its page tables (`paging`). With KVM they are the backend's,
+and the kernel follows what a title changes. For a backend that has none, the
+kernel keeps a page directory at physical `0xF000` and an IDT at `0x80021000`,
+and does what the processor would with them. `STUBS.md` lists exports that do less than the console's;
 `docs/hw/kernel-exports.md` has every export's status and the guest-memory
 layout.
 

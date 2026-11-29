@@ -37,6 +37,7 @@ use iced_x86::{
 };
 use xb_cpu::{
     Access, Bus, Context, Cpu, Exit, FaultAction, Kicker, Mapper, PageProtector, RunFlags,
+    SystemTables,
 };
 
 use crate::cache::Cache;
@@ -45,8 +46,7 @@ use crate::frame::{Frame, FrameCell, reason};
 use crate::host::{self, CpuRegistration, ShadowStack};
 use crate::mem::Memory;
 use crate::translate::{
-    DescriptorTables, Env, FLAG_AC, FLAG_IF, GUEST_FLAGS, Mode, decode, effective_address,
-    translate,
+    Env, FLAG_AC, FLAG_IF, GUEST_FLAGS, Mode, decode, effective_address, translate,
 };
 
 /// The same fault at the same place this many times in a row without
@@ -105,7 +105,7 @@ pub struct X64Cpu {
     _stack: ShadowStack,
     slot: usize,
     trap: (u32, u32),
-    tables: DescriptorTables,
+    tables: SystemTables,
     wrgsbase: bool,
     mxcsr_mask: u32,
     /// The last page fault's address, what `MOV r32, CR2` reads.
@@ -184,7 +184,7 @@ impl X64Cpu {
             _stack: stack,
             slot,
             trap: (0, 0),
-            tables: DescriptorTables::default(),
+            tables: SystemTables::default(),
             wrgsbase,
             mxcsr_mask: host_mxcsr_mask(),
             cr2: 0,
@@ -197,12 +197,6 @@ impl X64Cpu {
             mmio: 0,
             code_writes: 0,
         })
-    }
-
-    /// Sets what `SIDT` and `SGDT` store (the kernel's tables). Translations
-    /// made before keep the old values.
-    pub fn set_descriptor_tables(&mut self, tables: DescriptorTables) {
-        self.tables = tables;
     }
 
     /// Counters since creation.
@@ -747,14 +741,18 @@ impl X64Cpu {
                     let v = match i.op_register(1) {
                         Register::CR0 => 0x8001_003B,
                         Register::CR2 => self.cr2,
+                        Register::CR3 => self.tables.cr3,
                         Register::CR4 => 0x610,
                         _ => 0,
                     };
                     let n = i.op_register(0).number();
                     self.f().gregs[n & 7] = u64::from(v);
                 }
-                // A write (a CR3 reload to flush the TLB): nothing to do.
-                Code::Mov_cr_r32 => {}
+                Code::Mov_cr_r32 => {
+                    if i.op_register(0) == Register::CR3 && self.tables.cr3 != 0 {
+                        return Ok(Some(Exit::TlbFlush));
+                    }
+                }
                 _ => {
                     return Err(Exit::Fatal(format!(
                         "x64: no translation for {}",
@@ -762,6 +760,11 @@ impl X64Cpu {
                     )));
                 }
             },
+            Mnemonic::Invlpg => {
+                if self.tables.cr3 != 0 {
+                    return Ok(Some(Exit::TlbFlush));
+                }
+            }
             Mnemonic::Iretd => {
                 // IRETD to the same ring: EIP, CS, EFLAGS off the stack.
                 // Fable's page fault handler leaves the fault's context this
@@ -1010,6 +1013,17 @@ impl Cpu for X64Cpu {
         self.trap = (va, va.saturating_add(len));
         // Code translated before the range existed must not run into it.
         self.cache.invalidate_virtual(va, len, &self.mem);
+    }
+
+    fn set_system_tables(&mut self, tables: SystemTables) -> bool {
+        // Translated code has the numbers in it. None is made before the
+        // kernel says this, unless it is the next title's.
+        self.tables = tables;
+        true
+    }
+
+    fn set_fault_address(&mut self, va: u32) {
+        self.cr2 = va;
     }
 
     fn invalidate_code(&mut self, pa: u32, len: u32) {

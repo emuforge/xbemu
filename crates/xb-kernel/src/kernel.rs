@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use xb_cpu::{Context, Exit, eflags, reg};
+use xb_cpu::{Context, Exit, SystemTables, eflags, reg};
 use xb_mem::{Ram, RelocateHooks, WriteTracker};
 use xb_types::CONTIG_WINDOW;
 use xb_types::irq::IrqHub;
@@ -62,6 +62,10 @@ pub(crate) const ORD_SEH_RETURN: u32 = 0x3F9;
 pub(crate) const ORD_SEH_NESTED: u32 = 0x3F8;
 pub(crate) const ORD_SEH_COLLIDED: u32 = 0x3F7;
 pub(crate) const ORD_APU_SPIN: u32 = 0x3F5;
+/// The kernel's handler of page faults, for a title's handler to go on to.
+pub(crate) const ORD_PAGE_FAULT: u32 = 0x3F6;
+/// Its handler of every other vector.
+pub(crate) const ORD_GATE: u32 = 0x3F4;
 
 // Kernel area layout (offsets from KERNEL_VA).
 const K_DATA: u32 = 0x2000; // 0x40 bytes per data export
@@ -70,6 +74,7 @@ const K_DATA_BIG: u32 = 0xA000; // data exports larger than a slot
 /// The named-object list's head (ob.rs).
 pub(crate) const K_OB_NAMES: u32 = 0xA400;
 const K_KPCR: u32 = 0x10000;
+const K_IDT: u32 = 0x11000;
 const K_GDT: u32 = 0x11800;
 const K_TSS: u32 = 0x11900;
 const K_FAST: u32 = 0x12000; // exports run as guest code
@@ -473,6 +478,14 @@ impl Kernel {
             io: io::State::default(),
         };
         k.init_memory(cfg.fast_paths)?;
+        let idt_va = KERNEL_VA + K_IDT;
+        if cpu.set_system_tables(SystemTables {
+            cr3: crate::paging::DIRECTORY_PA,
+            idt: (idt_va, 256 * 8 - 1),
+            gdt: (k.gdt_va, 6 * 8 - 1),
+        }) {
+            k.paging_keep_tables(idt_va);
+        }
         cpu.set_trap_range(TRAP_VA, TRAP_LEN);
         k.gm.flush(cpu);
         Ok(k)
@@ -955,6 +968,11 @@ impl Kernel {
             ORD_ISR_RETURN => return self.intr_return(),
             ORD_SEH_RETURN | ORD_SEH_NESTED | ORD_SEH_COLLIDED => return self.seh_stub(ordinal),
             ORD_APU_SPIN => return self.apu_spin(p),
+            ORD_PAGE_FAULT => return self.paging_passed_on(),
+            ORD_GATE => {
+                let why = "an interrupt gate of the kernel's was entered";
+                return self.request_stop(format!("{why} (esp {esp:08x})"));
+            }
             ORD_THREAD_RETURN => {
                 // As the kernel's thread startup does when the start routine returns.
                 log::info!(target: "kernel", "ps: thread {} start routine returned (eax={:08x})",
@@ -1034,7 +1052,7 @@ impl Kernel {
             // The title maps that page itself: the call runs again.
             Err(Fault { va, .. }) if self.paging_fault(va) => return,
             // It loads that page itself when it is touched.
-            Err(Fault { va, write }) if self.paging_handler(va, write) => return,
+            Err(Fault { va, write }) if self.paging_handler(va, u32::from(write) << 1) => return,
             Err(Fault { va, write }) => {
                 // It touched a page the guest doesn't have, as the code it
                 // stands for would have: an access violation to the thread's
@@ -1137,6 +1155,14 @@ impl Kernel {
     /// A processor exception in the title's code: to the thread's exception
     /// handlers, as the Xbox kernel's trap handlers hand it.
     fn exception(&mut self, vector: u8, error_code: u32, address: u32) {
+        if vector == 14 && self.paging_guest_fault(address, error_code) {
+            return;
+        }
+        self.raise(vector, error_code, address);
+    }
+
+    /// The exception goes to the thread's handlers (SEH).
+    pub(crate) fn raise(&mut self, vector: u8, error_code: u32, address: u32) {
         let eip = self.eip();
         let handled = match vector {
             0 => self.seh_fault(STATUS_INTEGER_DIVIDE_BY_ZERO, eip, &[]),
@@ -1228,6 +1254,7 @@ impl Kernel {
                 self.tick_time();
                 self.exception(vector, error_code, address);
             }
+            Exit::TlbFlush => self.paging_sync(),
             Exit::SoftwareInterrupt(0x2D) => self.debug_service(),
             Exit::SoftwareInterrupt(n) => {
                 let eip = self.eip();

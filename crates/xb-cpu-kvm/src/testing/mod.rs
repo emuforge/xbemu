@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xb_cpu::{Bus, Context, Cpu, Exit, FaultAction, Regs, RunFlags, eflags, reg};
+use xb_cpu::{Bus, Context, Cpu, Exit, FaultAction, Regs, RunFlags, SystemTables, eflags, reg};
 use xb_types::mem::{Access, PhysMem};
 
 /// RAM the backend under test must be created with.
@@ -338,7 +338,52 @@ pub fn cases() -> &'static [Case] {
         Case { name: "self_modifying_code", exact: true, run: self_modifying },
         Case { name: "cpuid", exact: true, run: cpuid },
         Case { name: "unknown_msrs", exact: true, run: msrs },
+        Case { name: "system_tables", exact: false, run: system_tables },
     ]
+}
+
+/// A backend either has tables that a title can edit or gives a title the
+/// kernel's, and says when a title flushes its TLB.
+fn system_tables(h: &mut Harness<'_>) -> Result<Outcome, String> {
+    h.load(&[
+        0x0F, 0x01, 0x0F, // sidt [edi]
+        0x0F, 0x01, 0x47, 0x08, // sgdt [edi+8]
+        0x0F, 0x20, 0xD8, // mov eax, cr3
+        0x0F, 0x22, 0xD8, // mov cr3, eax
+        0x43, // inc ebx
+        0x0F, 0x01, 0x3F, // invlpg [edi]
+        0x43, // inc ebx
+        0x0F, 0x20, 0xD1, // mov ecx, cr2
+        0xC3,
+    ]);
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::EDI] = DATA_VA;
+    ctx.regs.gpr[reg::EBX] = 0;
+    let tables = SystemTables { cr3: 0xF000, idt: (0x8001_1000, 0x7FF), gdt: (0x8001_1800, 0x2F) };
+    let kept = h.cpu.set_system_tables(tables);
+    ensure_eq("tables of its own", h.cpu.title_tables().is_some(), !kept)?;
+    if !kept {
+        h.run_to_return(&mut ctx)?;
+        ensure_eq("cr3", ctx.regs.gpr[reg::EAX], 0xF000)?;
+        return Ok(h.outcome(&ctx, vec![]));
+    }
+    h.cpu.set_fault_address(0x1234_5678);
+    for (what, at, ebx) in [("a write to CR3", 13, 0), ("INVLPG", 17, 1)] {
+        ensure_eq(what, h.run(&mut ctx), Exit::TlbFlush)?;
+        ensure_eq("eip past it", ctx.regs.eip, CODE_VA + at)?;
+        ensure_eq("what ran before", ctx.regs.gpr[reg::EBX], ebx)?;
+    }
+    h.run_to_return(&mut ctx)?;
+    let regs = ctx.regs.gpr;
+    ensure_eq("cr3 and cr2", (regs[reg::EAX], regs[reg::ECX]), (0xF000, 0x1234_5678))?;
+    for (what, at, (base, limit)) in [("idt", 0, tables.idt), ("gdt", 8, tables.gdt)] {
+        let mut stored = [0u8; 6];
+        ensure(h.ram.read(DATA_VA + at, &mut stored), || "no test RAM".into())?;
+        let [l0, l1, b0, b1, b2, b3] = stored;
+        let got = (u32::from_le_bytes([b0, b1, b2, b3]), u16::from_le_bytes([l0, l1]));
+        ensure_eq(what, got, (base, limit))?;
+    }
+    Ok(h.outcome(&ctx, vec![]))
 }
 
 fn arithmetic_loop(h: &mut Harness<'_>) -> Result<Outcome, String> {

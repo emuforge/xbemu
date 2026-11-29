@@ -8,9 +8,10 @@
 //!
 //! System instructions behave as the translator's do, which follows the
 //! reference: `MOV r32, CRn` reads CR0 `0x8001003B`, CR2 the last page-fault
-//! address, CR4 `0x610` and others 0; control register writes, `WBINVD`,
-//! `INVD`, `INVLPG` and `LGDT` do nothing; `SIDT`/`SGDT` store zeros;
-//! `SMSW` gives `0x3B`.
+//! address, CR3 the kernel's page directory, CR4 `0x610` and others 0. A
+//! write to CR3 and `INVLPG` go to the kernel; writes to other control
+//! registers, `WBINVD`, `INVD` and `LGDT` do nothing. `SIDT` and `SGDT` store
+//! where the kernel keeps its tables. `SMSW` gives `0x3B`.
 
 use iced_x86::{Instruction, Mnemonic as M, OpKind, Register};
 use xb_cpu::{Bus, Exit};
@@ -56,9 +57,9 @@ impl InterpCpu {
             | M::Mfence
             | M::Wbinvd
             | M::Invd
-            | M::Invlpg
             | M::Lgdt
             | M::Wait => next,
+            M::Invlpg => Ok(self.tlb_flush()),
 
             M::Mov => self.mov(ins, bus),
             M::Movzx => {
@@ -549,7 +550,10 @@ impl InterpCpu {
             M::Daa | M::Das | M::Aaa | M::Aas | M::Aam | M::Aad | M::Salc => self.bcd(ins),
             M::Sidt | M::Sgdt => {
                 let a = self.ea(ins);
-                self.mem.write(a, &[0; 6], bus)?;
+                let idt = ins.mnemonic() == M::Sidt;
+                let (base, limit) = if idt { self.tables.idt } else { self.tables.gdt };
+                let ([a0, a1, a2, a3], [l0, l1]) = (base.to_le_bytes(), limit.to_le_bytes());
+                self.mem.write(a, &[l0, l1, a0, a1, a2, a3], bus)?;
                 next
             }
             M::Smsw => {
@@ -611,17 +615,24 @@ impl InterpCpu {
         }
     }
 
+    /// After a write to CR3 or `INVLPG`: the kernel looks at the title's
+    /// page tables, if it keeps the processor's.
+    fn tlb_flush(&self) -> Flow {
+        if self.tables.cr3 != 0 { Flow::Exit(Exit::TlbFlush) } else { Flow::Next }
+    }
+
     fn mov(&mut self, ins: &Instruction, bus: &mut dyn Bus) -> Step {
         let r0 = ins.op_register(0) as u32;
         let r1 = ins.op_register(1) as u32;
         // Control and debug registers.
         if ins.op_kind(0) == OpKind::Register && (185..=200).contains(&r0) {
-            return Ok(Flow::Next);
+            return Ok(if r0 == 185 + 3 { self.tlb_flush() } else { Flow::Next });
         }
         if ins.op_kind(1) == OpKind::Register && (185..=200).contains(&r1) {
             let v = match r1 - 185 {
                 0 => 0x8001_003B,
                 2 => self.cr2,
+                3 => self.tables.cr3,
                 4 => 0x610,
                 _ => 0,
             };

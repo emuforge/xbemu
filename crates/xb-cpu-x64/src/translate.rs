@@ -48,27 +48,13 @@ pub(crate) const FLAG_AC: u32 = 0x4_0000;
 /// Most instructions in one block.
 const MAX_INSNS: usize = 256;
 
-/// What `SIDT`, `SGDT` report (the kernel's tables; the translator only
-/// stores the numbers).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DescriptorTables {
-    /// Linear address of the IDT.
-    pub idt_base: u32,
-    /// Its limit.
-    pub idt_limit: u16,
-    /// Linear address of the GDT.
-    pub gdt_base: u32,
-    /// Its limit.
-    pub gdt_limit: u16,
-}
-
 /// What the translator is told about its surroundings.
 pub(crate) struct Env<'a> {
     pub(crate) stubs: &'a Stubs,
     pub(crate) mem: &'a Memory,
     /// `[start, end)` of the trap range.
     pub(crate) trap: (u32, u32),
-    pub(crate) tables: DescriptorTables,
+    pub(crate) tables: xb_cpu::SystemTables,
 }
 
 /// Where a host offset in a translation belongs in guest code.
@@ -1160,17 +1146,19 @@ impl Translator<'_> {
             | Mnemonic::Das
             | Mnemonic::Bound
             | Mnemonic::Salc => self.sysop(at),
-            // No caches or TLB to flush; a title's own GDT is not loaded
-            // (the flat model's segments stay).
-            Mnemonic::Wbinvd | Mnemonic::Invd | Mnemonic::Invlpg | Mnemonic::Lgdt => Ok(Flow::Continue),
+            // The kernel looks at the title's page tables.
+            Mnemonic::Invlpg => self.sysop(at),
+            // No caches to flush; a title's own GDT is not loaded (the flat
+            // model's segments stay).
+            Mnemonic::Wbinvd | Mnemonic::Invd | Mnemonic::Lgdt => Ok(Flow::Continue),
             Mnemonic::Sidt => {
                 let t = self.env.tables;
-                self.store_table_reg(i, t.idt_limit, t.idt_base)?;
+                self.store_table_reg(i, t.idt.1, t.idt.0)?;
                 Ok(Flow::Continue)
             }
             Mnemonic::Sgdt => {
                 let t = self.env.tables;
-                self.store_table_reg(i, t.gdt_limit, t.gdt_base)?;
+                self.store_table_reg(i, t.gdt.1, t.gdt.0)?;
                 Ok(Flow::Continue)
             }
             Mnemonic::Smsw => {

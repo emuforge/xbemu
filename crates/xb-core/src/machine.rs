@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use xb_apu::{Apu, ApuHost};
 use xb_cpu::{
-    Access, Bus, Context, Cpu, Exit, Kicker, Mapper, PageProtector, Regs, RunFlags, TitleTables,
+    Access, Bus, Context, Cpu, Exit, Kicker, Mapper, PageProtector, Regs, RunFlags, SystemTables,
+    TitleTables,
 };
 use xb_gpu::{CpuRegs, Gpu, GpuHost, MemEvents};
 use xb_kernel::{FrameHold, GuestClock, Handles, RunControl, WakeHandle};
@@ -289,6 +290,10 @@ impl Cpu for MachineCpu {
 
     fn title_tables(&self) -> Option<Arc<dyn TitleTables>> {
         self.inner.title_tables()
+    }
+
+    fn set_system_tables(&mut self, tables: SystemTables) -> bool {
+        self.inner.set_system_tables(tables)
     }
 
     fn reset_tables(&mut self) {

@@ -71,13 +71,15 @@ first dword pointing past itself), then the thread's frames.
 | `0xA100` | `XePublicKeyData` (`0x11C` bytes) |
 | `0xA400` | head of the named-object list |
 | `0x10000` | the KPCR (`fs` base `0x8002_0000`): `ExceptionList` 0, `StackBase` 4, `StackLimit` 8, `SelfPcr` 0x1C, `Prcb` 0x20, `Irql` 0x24, `CurrentThread` 0x28; `0x800`: 1 while DPCs are queued (read by the guest-code `KfLowerIrql`) |
-| `0x11800` | a GDT image as the Xbox kernel's (null, code 08, data 10, TSS 18, KPCR 20 and 28), `0x11900` a TSS image: data only. `SIDT`/`SGDT` report the CPU backend's tables, and a title cannot hook an interrupt vector |
+| `0x11000` | the IDT for a backend that has none: 256 interrupt gates to the kernel. A title's own page fault handler (vector 14) runs; its handlers of other vectors do not |
+| `0x11800` | a GDT image as the Xbox kernel's (null, code 08, data 10, TSS 18, KPCR 20 and 28), `0x11900` a TSS image: data only. With KVM, `SIDT` and `SGDT` give the backend's own tables; with the others, these |
 | `0x12000 .. 0x13000` | exports that run as guest code, then stubs (`fixups.rs`, xbdm stubs) |
 
 Physical pages `0x10000 .. 0x30000` belong to the kernel; the rest of the
 area is ordinary free memory, as on the console once the kernel's INIT
 section is gone (Halo lays out its game state from `0x61000`). Physical
-memory below `0x10000` is never handed out. The top `0x15000` bytes of RAM
+memory below `0x10000` is never handed out; its last page, `0xF000`, is the
+page directory that CR3 names. The top `0x15000` bytes of RAM
 are kept from boot for the GPU's instance memory and its pad
 (`MmClaimGpuInstanceMemory`).
 

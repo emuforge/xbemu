@@ -59,11 +59,15 @@ that people have watched:
   process, but the renderer cannot be torn down, and the amount of RAM is the
   first executable's. The menu's Reset starts a new process.
 - A title that changes the processor's own tables (its page directory or its
-  interrupt table) runs with KVM alone: Fable, Fable: The Lost Chapters,
-  Hitman 2 and Xbox Music Mixer. The translator and the interpreter do not
-  follow them. Such a title has no savestates, as they do not hold the tables.
-- A title that runs code in ring 3 (Xbox Music Mixer) does so with KVM, but a
-  thread's ring is not kept when another thread runs.
+  interrupt table) has no savestates, as they do not hold the tables: Fable,
+  Fable: The Lost Chapters, Hitman 2 and Xbox Music Mixer. With the translator
+  and the interpreter, a page fault handler of its own runs, but not one that
+  it has for another vector, and its view of the tables at `0xC0000000` is
+  empty. The interpreter is slow for both Fables without its code generator,
+  which has not been run with these titles.
+- Xbox Music Mixer has code to run in ring 3. With KVM a thread's ring is not
+  kept when another thread runs. The translator and the interpreter stop the
+  title there. Its menus do not go there.
 - `--frames` and `--screenshot-at` count window refreshes, not the title's
   frames.
 - A savestate holds the title's cache partitions but not its saved games
