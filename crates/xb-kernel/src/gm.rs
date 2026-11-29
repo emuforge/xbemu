@@ -479,6 +479,11 @@ impl GuestMem {
         self.space.map_window(&mut self.maps, va, pa, len, Access::ReadWrite).is_ok()
     }
 
+    /// Another view of RAM, which the guest can only read.
+    pub(crate) fn map_window_read_only(&mut self, va: u32, pa: u32, len: u32) -> bool {
+        self.space.map_window(&mut self.maps, va, pa, len, Access::Read).is_ok()
+    }
+
     /// A view made with `map_window` is gone. Its RAM is not freed.
     pub(crate) fn unmap_window(&mut self, va: u32, len: u32) {
         let _ = self.space.unmap(&mut self.maps, va, len);

@@ -587,6 +587,23 @@ fn a_new_thread_starts_under_its_fx_save_area_and_tls() {
 }
 
 #[test]
+fn the_gpu_s_view_can_be_read_past_ram_and_not_written() {
+    use xb_mem::Access;
+    let t = testing::kernel();
+    let ram = t.k.gm.ram_size();
+    let view = crate::kernel::GPU_WINDOW;
+    let access = |va: u32| t.k.gm.space.entry(va).access();
+    assert_eq!(access(view + ram - 0x1000), Access::ReadWrite, "RAM's last page");
+    // where Hydro Thunder reads past its depth buffer, and the last page
+    let last = view + crate::kernel::GPU_WINDOW_SIZE - 0x1000;
+    for va in [view + ram, 0xF407_54E0 & !0xFFF, last] {
+        assert_eq!(access(va), Access::Read, "{va:08x}");
+        assert_eq!(t.k.gm.phys_of(va), Some((va - view) % ram));
+    }
+    assert!(!t.k.gm.mapped(last + 0x1000));
+}
+
+#[test]
 fn a_new_stack_is_not_zeros_but_its_tls_is() {
     let mut t = testing::kernel();
     let out = t.alloc(16);

@@ -53,7 +53,7 @@ functions not implemented here: ...`).
 | `0x8005_0000 .. 0x8006_0000` | the kernel pool's first chunk (physical `0x50000`); later chunks come from the top of RAM |
 | `0x8FF0_0000 .. 0x8FF0_1000` | the trap range (`TRAP_VA`); nothing is ever mapped here |
 | `0xD000_0000 .. 0xF000_0000` | kernel stacks (threads, `MmCreateKernelStack`): 64 KiB slots, each stack above an unmapped 64 KiB guard, 16 KiB of zeroed pages over a thread's stack top |
-| `0xF000_0000 + pa` | the NV2A's view of RAM |
+| `0xF000_0000 + pa` | the NV2A's view of RAM. It has room for 128 MiB: with 64 MiB of RAM, the rest is RAM again, to be read only |
 | `0xFD00_0000` and up | device registers, mapped by the machine (`Kernel::map_device`) |
 | `0xFFFE_0000 .. 0xFFFE_3000` | the KVM backend's own pages; the kernel never maps there |
 

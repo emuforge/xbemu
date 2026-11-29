@@ -51,6 +51,8 @@ pub(crate) const GPU_PAD: u32 = 0x0001_0000;
 pub(crate) const GPU_TOP: u32 = 0x0000_5000 + GPU_PAD;
 /// The NV2A's view of RAM.
 pub(crate) const GPU_WINDOW: u32 = 0xF000_0000;
+/// The room that view has, whatever the RAM (Cxbx-Reloaded).
+pub(crate) const GPU_WINDOW_SIZE: u32 = 0x0800_0000;
 
 // Pseudo-ordinals: return addresses of routines the kernel runs.
 pub(crate) const ORD_THREAD_RETURN: u32 = 0x3FF;
@@ -508,6 +510,19 @@ impl Kernel {
         self.gm.flush(cpu);
     }
 
+    /// The rest of the NV2A view's room, past RAM, can be read and not
+    /// written. Hydro Thunder (on Midway Arcade Treasures 3) looks for
+    /// visible pixels in its depth buffer with `row << (column + 4)` for an
+    /// index, and reads up to 15 MiB past it: at `0xF40754E0` first, 64 MiB
+    /// into the view. What a console reads there is not known. The title only
+    /// counts those that are far away. Here it is RAM from its start again.
+    fn map_past_gpu_window(&mut self, ram_size: u32) -> bool {
+        (ram_size..GPU_WINDOW_SIZE).step_by(ram_size as usize).all(|at| {
+            let len = ram_size.min(GPU_WINDOW_SIZE - at);
+            self.gm.map_window_read_only(GPU_WINDOW + at, 0, len)
+        })
+    }
+
     fn init_memory(&mut self, fast_paths: bool) -> Result<(), InitError> {
         let ram_size = self.gm.ram_size();
         // The contiguous window: VA 0x80000000 + pa for all of RAM. And the
@@ -515,6 +530,7 @@ impl Kernel {
         // D3D's tiled locks point.
         if !self.gm.map_window(CONTIG_WINDOW, 0, ram_size)
             || !self.gm.map_window(GPU_WINDOW, 0, ram_size)
+            || !self.map_past_gpu_window(ram_size)
         {
             return Err(InitError("the RAM windows could not be mapped".into()));
         }
