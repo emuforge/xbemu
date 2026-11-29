@@ -76,6 +76,15 @@ const STACK_GUARD: u32 = 0x10000;
 const DEFAULT_STACK: u32 = 0x10000;
 /// The least the kernel makes (nboxkrnl kernel.hpp).
 const KERNEL_STACK_SIZE: u32 = 0x3000;
+/// What each byte of a new thread's stack holds, under its TLS. A console's
+/// is not zeros. Two titles ignore that XGetLaunchInfo found no launch data
+/// and use the launch type that it did not write, from 4 and 7 KiB down their
+/// first thread's stack. If it is 0, Ed, Edd n Eddy: The Mis-Edventures takes
+/// its path from launch data that is not there and quits, and Midway Arcade
+/// Treasures 3 loads what it saved before it started another program, and
+/// crashes. What a console has there is not known. Both run with each of the
+/// other values tried (01, 55, CC and FF). With this one a float is about 0.
+const STACK_FILL: u8 = 0x01;
 /// Pages over a thread's stack top ([`STACK_OVER_PA`]).
 const STACK_OVER: u32 = 0x4000;
 const DEFAULT_PRIORITY: i32 = 8;
@@ -347,7 +356,9 @@ impl Kernel {
         // array on its stack with a stray byte, 0x80 bytes over the top;
         // Shin Sangoku Musou 3 up to 0x3030 bytes).
         self.stack_over_map(top);
+        let _ = self.gm.fill(base, STACK_FILL, tib - tls - base);
         // the top page's: a slot may come back used
+        let _ = self.gm.fill(tib - tls, 0, tls);
         let _ = self.gm.fill(tib, 0, FX_SAVE_AREA);
         let _ = self.gm.w16(tib, 0x27F);
         let _ = self.gm.w32(tib + FX_MXCSR, 0x1F80);

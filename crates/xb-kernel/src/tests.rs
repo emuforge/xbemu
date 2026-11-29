@@ -587,6 +587,25 @@ fn a_new_thread_starts_under_its_fx_save_area_and_tls() {
 }
 
 #[test]
+fn a_new_stack_is_not_zeros_but_its_tls_is() {
+    let mut t = testing::kernel();
+    let out = t.alloc(16);
+    t.call("PsCreateSystemThreadEx", &[out, 0, 0x8000, 0x24, 0, 0x2000, 0x99, 1, 0, 0x3000]);
+    let (obj, _) = t.k.ob_lookup(t.r32(out)).unwrap();
+    let th = &t.k.threads[t.k.thread_of(obj).unwrap()];
+    let (limit, tib) = (th.stack_limit, th.tib_base);
+    // where Midway Arcade Treasures 3 and Ed, Edd n Eddy read a launch type
+    // that nothing wrote: not LDT_TITLE (0), nor any other there is
+    for at in [limit, tib - 0x1080, tib - 0x1D00] {
+        assert!(t.r32(at) > 4, "{:x}", t.r32(at));
+    }
+    let tls = t.r32(obj + 0x28);
+    assert_eq!(tls, tib - 0x24);
+    // past its first dword, which points past itself
+    assert!((4..0x24).step_by(4).all(|at| t.r32(tls + at) == 0));
+}
+
+#[test]
 fn a_thread_s_id_is_a_handle_to_it_until_it_ends() {
     let mut t = testing::kernel();
     let main = t.k.current.unwrap();
