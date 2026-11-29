@@ -56,4 +56,12 @@ size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k,
  * writes oFog. Returns the length, 0 when it does not fit. */
 size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, char *buf, size_t cap);
 
+#if defined(XBEMU_HOST)
+/* xbemu: HleVshKey.fog_table of a fog mode (FOGTABLEMODE) and its start and
+ * end. Push-buffer mode decodes D3D's vertex fog as linear with p0 1 and
+ * p1 1, which is start 1 and end 0: the factor is the coordinate. So it is
+ * not a table mode, and a program writing no oFog has factor 1. */
+bool hle_vsh_fog_table(bool enable, uint32_t mode, float start, float end);
+#endif
+
 #endif

@@ -41,6 +41,11 @@ that people have watched:
 | Halo: Combat Evolved | in game at full speed |
 | Fuzion Frenzy | in game, close to full speed |
 | Tiger Woods PGA Tour 2004 | in game at full speed |
+| Morrowind | works, with its restart and savestates |
+| Test Drive | works, with its restart and rumble |
+| Pure Pinball | works |
+| FIFA Soccer 2005 | matches run fine; the menus' graphics are drawn, seen in pictures only |
+| Dr. Muto, NHL 2K6, NHL 2K7, Tiger Woods PGA Tour 06 and 07, X2: Wolverine's Revenge | run fine |
 
 ## Limitations
 

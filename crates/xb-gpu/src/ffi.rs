@@ -117,6 +117,10 @@ unsafe extern "C" {
     pub(crate) fn hle_pb_unpark();
     pub(crate) fn hle_pbd_keep(pa: u32, len: u32);
     pub(crate) fn hle_pbd_keep_wait(timeout_ns: u64) -> bool;
+
+    // shader/vsh.h
+    #[cfg(test)]
+    fn hle_vsh_fog_table(enable: bool, mode: u32, start: f32, end: f32) -> bool;
     pub(crate) fn hle_pb_state_bytes(out: *mut u8, cap: usize) -> usize;
     pub(crate) fn hle_pb_state_put(bytes: *const u8, len: usize) -> bool;
     fn hle_pb_kick();
@@ -889,4 +893,25 @@ pub fn exported_symbols() -> Vec<(&'static str, usize)> {
         ("hle_mem_first_write", hle_mem_first_write as *const () as usize),
         ("hle_mem_stale_access_rw", hle_mem_stale_access_rw as *const () as usize),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d3d_s_vertex_fog_is_not_a_fog_table() {
+        // SAFETY: a pure function of its arguments.
+        let table = |on, mode, start, end| unsafe { hle_vsh_fog_table(on, mode, start, end) };
+        // Linear, p0 1 and p1 1: the factor is the coordinate.
+        assert!(!table(true, 3, 1.0, 0.0));
+        // A distance, in each mode (0x100: an _ABS one). EXP and EXP2 have
+        // no start or end, so whatever was left there is not theirs.
+        assert!(table(true, 3, 10.0, 200.0));
+        assert!(table(true, 0x103, 0.0, 1.0));
+        assert!(table(true, 1, 1.0, 0.0) && table(true, 2, 1.0, 0.0));
+        // No table mode, and no fog.
+        assert!(!table(true, 0, 10.0, 200.0));
+        assert!(!table(false, 3, 10.0, 200.0));
+    }
 }

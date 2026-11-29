@@ -2,7 +2,7 @@
 
 The base is xbased 1.2.12 with one later fix (`README.md`).
 `crates/xb-gpu/build.rs` defines `XBEMU_HOST=1`. Changes 1 to 13 and 17
-to 21 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
+to 22 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
 with it); without the define those compile as xbased's do. Changes 14 to 16 are not
 yet held to that: not all of their lines are inside the `#if`. Two C files
 were added, both xbemu's own, under `shim/` (change 7).
@@ -390,6 +390,18 @@ running.
 Why: xbased starts a new process for each XBE that a title restarts into.
 xbemu starts the next one in the same process, and each `hle_pbd_start`
 leaked the last one's buffers.
+
+## 22. D3D's vertex fog is not a fog table
+
+- `hw/xbox/hle/shader/vsh.c`, `vsh.h`: `hle_vsh_fog_table`, which says
+  whether a fog mode with its start and end is a table mode.
+- `hw/xbox/hle/vk/draw.c`: the vertex program's key takes `fog_table` from it.
+
+Why: a vertex program that writes no fog coordinate is not fogged, which is
+factor 1 for vertex fog and distance 0 for a table mode (`tail` in `vsh.c`,
+from Halo's movies). D3D's vertex fog reaches the renderer as the linear mode
+whose factor is the coordinate, so distance 0 was all fog. In FIFA Soccer
+2005's menus everything but the text was black.
 
 ## Not patches, but worth knowing
 

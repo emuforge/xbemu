@@ -319,6 +319,17 @@ size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, char *
     return b.overflow ? 0 : b.len;
 }
 
+#if defined(XBEMU_HOST)
+/* xbemu: at distance 0 D3D's vertex fog is all fog. FIFA Soccer 2005 draws
+ * its menus' backgrounds, panels and badges with it, through programs
+ * writing no oFog: only the text, whose program writes it, was not black. */
+bool hle_vsh_fog_table(bool enable, uint32_t mode, float start, float end)
+{
+    const bool vertex = (mode & 3) == 3 && start == 1.0f && end == 0.0f;
+    return enable && (mode & 3) != 0 && !vertex;
+}
+#endif
+
 /* main's end: the outputs from the registers, oPos (screen space) to clip
  * space. fogw: oFog was written. */
 static void tail(Buf *bp, const HleVshKey *k, bool fogw)

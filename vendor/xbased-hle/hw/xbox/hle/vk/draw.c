@@ -5508,7 +5508,12 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         k.vk.w1_mask = (uint16_t)w1s;
         k.vk.flat = s->rs[RS_SHADEMODE] == 0x1D00;
         k.vk.spec_off = !s->spec;
+#if defined(XBEMU_HOST)
+        k.vk.fog_table = hle_vsh_fog_table(s->rs[RS_FOGENABLE] != 0, s->rs[RS_FOGTABLEMODE],
+                                           pc.fog[0], pc.fog[1]);
+#else
         k.vk.fog_table = s->rs[RS_FOGENABLE] && (s->rs[RS_FOGTABLEMODE] & 3) != 0;
+#endif
     }
     if (!s->psh) {
         k.ps.alpha_test = s->rs[RS_ALPHATESTENABLE] != 0;
