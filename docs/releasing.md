@@ -6,7 +6,7 @@ What the repository's workflows build, and where it ends up.
 
 A push to `main` runs the checks (`ci.yaml`) and, when they pass, publishes
 a GitHub pre-release named by the commit's short hash. Its notes are the
-commit's message. Its files:
+commit's message, and then the CI report. Its files:
 
 | File | What |
 |---|---|
@@ -14,8 +14,9 @@ commit's message. Its files:
 | `xbemu-<commit>-x86_64-linux-glibc.tar.gz` | the same binary in a folder, with the licenses |
 | `xbemu-<commit>-arm64-macos.dmg` | the macOS app for Apple silicon: open it and drag `xbemu.app` to Applications |
 | `SHA256SUMS` | the checksums of the above |
+| `ci-report.json` | what CI did: each job, its result and its time. It is added after the build, so it is not in `SHA256SUMS` and has no attestation |
 
-Each file carries a build provenance attestation: `gh attestation verify
+Each file of the build carries a build provenance attestation: `gh attestation verify
 <file> --repo emuforge/xbemu` checks that this repository's workflow built
 it from that commit. `xbemu --version` prints the commit a binary was built
 from.
@@ -74,6 +75,7 @@ code.
 | `ci.yaml` | pull requests, pushes to `main` | formatting, clippy, the tests, the rustdoc, the check of `docs/`, the license check, the Linux and macOS builds; on `main`, the pre-release |
 | `build-linux.yaml` | called by `ci.yaml` | one Linux target's build and packages, as an artifact; checked by starting it on a bare system at the glibc floor |
 | `build-macos.yaml` | called by `ci.yaml` | the macOS build and disk image on a macOS runner, as an artifact; checked by starting the app from the disk image |
+| `report.yaml` | the end of each `ci.yaml` run | for a push to `main` or a version's tag, puts the run's report on its release (in the notes, and as `ci-report.json`) and sends a message to Discord, also when the build failed |
 
 The checks and the build run inside the toolchain container
 (`tools/in-container.sh`), so a failure in CI is reproduced by the same
