@@ -8,9 +8,8 @@
 //! a whole host core to compute nothing.
 //!
 //! [`is_wait_loop`] interprets the guest's code from the state the thread
-//! stopped in. If the code comes back to a state it was in before (the same
-//! instruction, registers, flags and stack below the starting stack
-//! pointer) and stored nothing else on the way, the same
+//! stopped in. If the code comes back to that state (the same instruction,
+//! registers and flags) and stored nothing that stays on the way, the same
 //! instructions will run again with the same result for as long as the
 //! memory they read stays as it is: on the one processor a console has, only
 //! an interrupt, another thread or a device changes that. The kernel then
@@ -33,6 +32,8 @@
 //! The kernel does not stake a session on the proof: a thread it holds is
 //! run for real every `SPIN_RUN_EVERY` all the same, so a proof that is
 //! wrong costs a pause and not the title.
+
+use std::cell::Cell;
 
 use xb_cpu::{Regs, reg};
 
@@ -62,40 +63,35 @@ pub(crate) struct Env<'a> {
     pub trap: (u32, u32),
 }
 
-/// Whether the code at `regs` runs into a cycle of states (the same
-/// instruction, registers and flags again) having changed nothing: a loop
+/// Whether the code at `regs` comes back to the state it stopped in (the
+/// same instruction, registers and flags) having changed nothing: a loop
 /// that waits for something outside itself.
 ///
-/// The state compared against is the one a power of two steps back (Brent's
-/// cycle search), so the walk may start anywhere: in the loop, with the
-/// flags a kick happened to leave, or on the way into it.
+/// It has to be that state. A cycle further on is no reason to hold the
+/// thread here: X2: Wolverine's Revenge counts 300 vertical blanks, each
+/// waited for in a loop. Once one has come, the code leaves its loop, counts
+/// and enters the next wait, which is a cycle. Held before all that, the
+/// thread never counted and the title stayed at its legal screen. Run, it
+/// stops in the next wait by itself.
+///
+/// A register, or the flags, may differ where the code replaces the value
+/// before it uses it: that value makes no difference to what comes, and a
+/// kick leaves whatever the way in left there. The stack pointer may not.
+///
+/// What the walk stored below the stack pointer need not be compared. It is
+/// empty at the start, and a load from there finds only what the walk stored
+/// before it: from the same state the same stores come first again. From the
+/// pointer up, a store must not change anything: Tiger Woods calls one small
+/// function twice in a row, where the registers are the same and only the
+/// return address differs.
 pub(crate) fn is_wait_loop(regs: &Regs, env: &Env) -> bool {
-    let mut w = Walk {
-        r: regs.gpr,
-        eip: regs.eip,
-        fl: regs.eflags,
-        env,
-        top: regs.gpr[reg::ESP],
-        below: Vec::new(),
-    };
-    let mut mark = (w.eip, w.r, w.fl & FLAGS);
-    let mut mark_below = w.below.clone();
-    for n in 1..=MAX_STEPS {
+    let mut w = Walk::new(regs, env);
+    for _ in 0..MAX_STEPS {
         if w.step().is_none() {
             return false;
         }
-        let now = (w.eip, w.r, w.fl & FLAGS);
-        // The stack the walk stored is state too. Tiger Woods calls one
-        // small function twice in a row from straight-line code: at its
-        // first instruction the registers are the same both times and only
-        // the return address differs. Taken for a cycle, its main thread
-        // was parked for good.
-        if now == mark && w.below == mark_below {
+        if w.eip == regs.eip && w.is_as_at_the_start(regs) {
             return true;
-        }
-        if n.is_power_of_two() {
-            mark = now;
-            mark_below.clone_from(&w.below);
         }
     }
     false
@@ -108,10 +104,18 @@ enum Rm {
     Mem(u32),
 }
 
+/// The flags' bit in `Walk::used` and `Walk::replaced`.
+const FLAGS_BIT: usize = 8;
+
 struct Walk<'a> {
+    /// The registers: through `rd` and `wr`, which note what is used.
     r: [u32; 8],
     eip: u32,
     fl: u32,
+    /// What the walk used as it was at the start, and what it replaced
+    /// before using it: a bit a register, and [`FLAGS_BIT`].
+    used: Cell<u16>,
+    replaced: u16,
     env: &'a Env<'a>,
     /// The stack pointer at the start: stores below it are kept in `below`.
     top: u32,
@@ -120,7 +124,48 @@ struct Walk<'a> {
     below: Vec<(u32, u8)>,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(regs: &Regs, env: &'a Env<'a>) -> Self {
+        Self {
+            r: regs.gpr,
+            eip: regs.eip,
+            fl: regs.eflags,
+            used: Cell::new(0),
+            replaced: 0,
+            env,
+            top: regs.gpr[reg::ESP],
+            below: Vec::new(),
+        }
+    }
+
+    /// Whether everything the code used of the state at the start is as it
+    /// was then.
+    fn is_as_at_the_start(&self, regs: &Regs) -> bool {
+        let used = |bit: usize| self.used.get() & 1 << bit != 0;
+        (0..8).all(|i| self.r[i] == regs.gpr[i] || (i != reg::ESP && !used(i)))
+            && (!used(FLAGS_BIT) || (self.fl ^ regs.eflags) & FLAGS == 0)
+    }
+
+    /// A register (or the flags) is used.
+    fn note_use(&self, bit: usize) {
+        self.used.set(self.used.get() | (1 << bit & !self.replaced));
+    }
+
+    /// A register (or the flags) gets a value that has nothing of its own.
+    fn note_replace(&mut self, bit: usize) {
+        self.replaced |= 1 << bit & !self.used.get();
+    }
+
+    fn rd(&self, i: usize) -> u32 {
+        self.note_use(i);
+        self.r[i]
+    }
+
+    fn wr(&mut self, i: usize, v: u32) {
+        self.note_replace(i);
+        self.r[i] = v;
+    }
+
     fn is_below(&self, a: u32) -> bool {
         a.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) < STACK_ROOM
     }
@@ -184,14 +229,15 @@ impl Walk<'_> {
     }
 
     fn reg8(&self, i: usize) -> u32 {
-        if i < 4 { self.r[i] & 0xFF } else { (self.r[i - 4] >> 8) & 0xFF }
+        if i < 4 { self.rd(i) & 0xFF } else { (self.rd(i - 4) >> 8) & 0xFF }
     }
 
     fn set_reg8(&mut self, i: usize, v: u32) {
         if i < 4 {
-            self.r[i] = (self.r[i] & !0xFF) | (v & 0xFF);
+            // The rest of the register stays: it counts as used.
+            self.wr(i, (self.rd(i) & !0xFF) | (v & 0xFF));
         } else {
-            self.r[i - 4] = (self.r[i - 4] & !0xFF00) | ((v & 0xFF) << 8);
+            self.wr(i - 4, (self.rd(i - 4) & !0xFF00) | ((v & 0xFF) << 8));
         }
     }
 
@@ -208,7 +254,7 @@ impl Walk<'_> {
             let sib = self.fetch8()?;
             let (scale, index, b) = (sib >> 6, usize::from((sib >> 3) & 7), usize::from(sib & 7));
             if index != 4 {
-                addr = self.r[index] << scale;
+                addr = self.rd(index) << scale;
             }
             base = Some(b);
         }
@@ -217,7 +263,7 @@ impl Walk<'_> {
             addr = addr.wrapping_add(self.fetch32()?);
         }
         if let Some(b) = base {
-            addr = addr.wrapping_add(self.r[b]);
+            addr = addr.wrapping_add(self.rd(b));
         }
         match mode {
             1 => addr = addr.wrapping_add(self.fetch8s()?),
@@ -230,7 +276,7 @@ impl Walk<'_> {
     fn get(&self, rm: Rm, bits: u32) -> Option<u32> {
         match rm {
             Rm::Reg(i) if bits == 8 => Some(self.reg8(i)),
-            Rm::Reg(i) => Some(self.r[i]),
+            Rm::Reg(i) => Some(self.rd(i)),
             Rm::Mem(a) => self.load(a, bits / 8),
         }
     }
@@ -238,18 +284,18 @@ impl Walk<'_> {
     fn set(&mut self, rm: Rm, bits: u32, v: u32) -> Option<()> {
         match rm {
             Rm::Reg(i) if bits == 8 => self.set_reg8(i, v),
-            Rm::Reg(i) => self.r[i] = v,
+            Rm::Reg(i) => self.wr(i, v),
             Rm::Mem(a) => self.store(a, bits / 8, v)?,
         }
         Some(())
     }
 
     fn get_reg(&self, i: usize, bits: u32) -> u32 {
-        if bits == 8 { self.reg8(i) } else { self.r[i] }
+        if bits == 8 { self.reg8(i) } else { self.rd(i) }
     }
 
     fn set_reg(&mut self, i: usize, bits: u32, v: u32) {
-        if bits == 8 { self.set_reg8(i, v) } else { self.r[i] = v }
+        if bits == 8 { self.set_reg8(i, v) } else { self.wr(i, v) }
     }
 
     fn imm(&mut self, bits: u32) -> Option<u32> {
@@ -275,6 +321,10 @@ impl Walk<'_> {
         let sign = 1u64 << (bits - 1);
         let (a, b) = (u64::from(a) & mask, u64::from(b) & mask);
         let c = u64::from(self.fl & CF != 0);
+        if matches!(kind, 2 | 3) {
+            self.note_use(FLAGS_BIT); // ADC and SBB add the carry
+        }
+        self.note_replace(FLAGS_BIT);
         let (res, cf, of) = match kind {
             0 | 2 => {
                 let s = a + b + if kind == 2 { c } else { 0 };
@@ -316,6 +366,7 @@ impl Walk<'_> {
 
     /// A condition code (the low four bits of Jcc and SETcc).
     fn cond(&self, cc: u8) -> bool {
+        self.note_use(FLAGS_BIT);
         let f = |b| self.fl & b != 0;
         let v = match cc >> 1 {
             0 => f(OF),
@@ -368,16 +419,18 @@ impl Walk<'_> {
                 }
             }
             0x40..=0x4F => {
-                // INC and DEC leave CF alone
+                // INC and DEC leave CF alone: it is still the one before
+                self.note_use(FLAGS_BIT);
                 let i = usize::from(op & 7);
                 let cf = self.fl & CF;
-                self.r[i] = self.alu(if op < 0x48 { 0 } else { 5 }, self.r[i], 1, 32);
+                let v = self.alu(if op < 0x48 { 0 } else { 5 }, self.rd(i), 1, 32);
+                self.wr(i, v);
                 self.fl = (self.fl & !CF) | cf;
             }
-            0x50..=0x57 => self.push(self.r[usize::from(op & 7)])?,
+            0x50..=0x57 => self.push(self.rd(usize::from(op & 7)))?,
             0x58..=0x5F => {
                 let v = self.pop()?;
-                self.r[usize::from(op & 7)] = v;
+                self.wr(usize::from(op & 7), v);
             }
             0x68 => {
                 let v = self.fetch32()?;
@@ -417,7 +470,7 @@ impl Walk<'_> {
             0x8D => {
                 let (regf, rm) = self.modrm()?;
                 let Rm::Mem(a) = rm else { return None };
-                self.r[regf] = a;
+                self.wr(regf, a);
             }
             0x90 => {}
             0xF3 => (self.fetch8()? == 0x90).then_some(())?, // PAUSE
@@ -438,7 +491,10 @@ impl Walk<'_> {
                 let v = self.imm(8)?;
                 self.set_reg8(usize::from(op & 7), v);
             }
-            0xB8..=0xBF => self.r[usize::from(op & 7)] = self.fetch32()?,
+            0xB8..=0xBF => {
+                let v = self.fetch32()?;
+                self.wr(usize::from(op & 7), v);
+            }
             0xC2 | 0xC3 => {
                 let extra = if op == 0xC2 {
                     u32::from(self.fetch8()?) | u32::from(self.fetch8()?) << 8
@@ -455,8 +511,9 @@ impl Walk<'_> {
                 self.set(rm, bits, v)?;
             }
             0xC9 => {
-                self.r[reg::ESP] = self.r[reg::EBP];
-                self.r[reg::EBP] = self.pop()?;
+                self.r[reg::ESP] = self.rd(reg::EBP);
+                let v = self.pop()?;
+                self.wr(reg::EBP, v);
             }
             0xE8 => {
                 let rel = self.fetch32()?;
@@ -508,14 +565,15 @@ impl Walk<'_> {
                         let (regf, rm) = self.modrm()?;
                         let v = match rm {
                             Rm::Reg(i) if from == 8 => self.reg8(i),
-                            Rm::Reg(i) => self.r[i] & 0xFFFF,
+                            Rm::Reg(i) => self.rd(i) & 0xFFFF,
                             Rm::Mem(a) => self.load(a, from / 8)?,
                         };
-                        self.r[regf] = match (op2, from) {
+                        let v = match (op2, from) {
                             (0xBE, _) => v as u8 as i8 as u32,
                             (0xBF, _) => v as u16 as i16 as u32,
                             _ => v,
                         };
+                        self.wr(regf, v);
                     }
                     _ => return None,
                 }
@@ -631,6 +689,33 @@ mod tests {
         assert!(!Mem::new(&[0x41, 0xEB, 0xFD]).proves(&regs_at(CODE)), "a register that moves");
     }
 
+    /// X2: Wolverine's Revenge shows its legal screen for 300 vertical
+    /// blanks: a count in ESI around a function that waits for the next one.
+    #[test]
+    fn a_wait_that_is_over_is_not_proven_by_the_next_wait() {
+        // top:  call wait; dec esi; jnz top; ret
+        // wait: mov eax, [DATA]
+        // spin: cmp eax, [DATA]; je spin; ret
+        let mut c = vec![0xE8, 0x04, 0, 0, 0, 0x4E, 0x75, 0xF8, 0xC3, 0xA1];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x3B, 0x05]);
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x74, 0xF8, 0xC3]);
+        let m = Mem::new(&c);
+        m.w32(DATA, 7);
+        m.w32(0x8000, CODE + 5); // wait's return address
+        for (at, flags) in [(14, 0x202), (20, 0x202 | ZF | PF)] {
+            let mut r = Regs { eflags: flags, ..regs_at(CODE + at) };
+            r.gpr[reg::ESI] = 300;
+            r.gpr[reg::EAX] = 7;
+            assert!(m.proves(&r), "from +{at}: no blank has come");
+            // It came: the thread counts it and waits for another. Held
+            // here, where the next wait is only ahead, it would never count.
+            r.gpr[reg::EAX] = 6;
+            assert!(!m.proves(&r), "from +{at}: the wait is over");
+        }
+    }
+
     #[test]
     fn a_loop_that_calls_a_function_to_read_its_flag_is_proven() {
         // top: push 1; call f; add esp, 4; test eax, eax; jz top; ret
@@ -713,7 +798,7 @@ mod tests {
         // (kind, a, b, bits) -> flags, from the instruction set reference
         let read = |_: u32, _: &mut [u8]| false;
         let env = Env { read: &read, trap: (0, 0) };
-        let mut w = Walk { r: [0; 8], eip: 0, fl: 0, env: &env, top: 0, below: Vec::new() };
+        let mut w = Walk::new(&Regs::default(), &env);
         let mut flags = |kind, a, b, bits| {
             w.fl = 0;
             let v = w.alu(kind, a, b, bits);
