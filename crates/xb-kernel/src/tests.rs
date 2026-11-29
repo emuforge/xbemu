@@ -1288,7 +1288,7 @@ fn the_saved_layout_of_the_kernel_is_the_recorded_one() {
     t.k.state(&mut io);
     assert_eq!(
         io.shape_hash(),
-        0x1C0A_AA4E_F769_919B,
+        0x520A_9683_953D_B77A,
         "the saved layout changed. Older states would be misread: give the section a new version, \
          read the old one where it differs, then record {:#018x} here",
         io.shape_hash()

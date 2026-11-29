@@ -133,7 +133,20 @@ impl Kernel {
             }
         });
         io.section(*b"TIMR", 1, |io, _| self.timer.state(io));
-        io.section(*b"MM  ", 1, |io, _| self.mm.state(io));
+        // Version 2 added the protection of single pages.
+        io.section(*b"MM  ", 2, |io, version| {
+            self.mm.state(io);
+            let mut pages: Vec<(u32, u32)> =
+                self.mm.page_protect.iter().map(|(&page, &protect)| (page, protect)).collect();
+            if version >= 2 {
+                pages.state(io);
+            } else {
+                pages.clear();
+            }
+            if loading {
+                self.mm.page_protect = pages.into_iter().collect();
+            }
+        });
         io.section(*b"FILE", 1, |io, _| self.io_state(io));
         if loading && io.failed().is_none() {
             self.stop = None;

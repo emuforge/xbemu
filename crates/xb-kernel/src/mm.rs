@@ -18,7 +18,7 @@
 //! and the next boot takes them back ([`LastRam`],
 //! [`Kernel::mm_keep_restore`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use xb_mem::{Access, ContigRequest};
@@ -90,7 +90,8 @@ struct Block {
     ra: u32,
     /// Free pages above it it took (`contig_alloc`), freed with it.
     slack: u32,
-    /// Its pages' protection, cache bits included (MmQueryAddressProtect).
+    /// Its pages' protection, cache bits included (MmQueryAddressProtect),
+    /// but for those in [`State::page_protect`].
     protect: u32,
 }
 
@@ -104,6 +105,9 @@ pub(crate) struct State {
     pub decommits: u64,
     regions: Vec<Region>,
     contig: Vec<Block>,
+    /// Pages of contiguous blocks with another protection than their
+    /// block's (MmSetAddressProtect), by address.
+    pub(crate) page_protect: BTreeMap<u32, u32>,
     /// Contiguous memory kept for the next title: `(va, len)`.
     kept: Vec<(u32, u32)>,
     gpu_instance_end: u32,
@@ -138,6 +142,14 @@ impl State {
 
     fn contig_at(&self, va: u32) -> Option<usize> {
         self.contig.iter().position(|c| c.va == va)
+    }
+
+    /// The pages of `[va, va + len)` have their block's protection.
+    fn page_protect_forget(&mut self, va: u32, len: u32) {
+        let end = va.saturating_add(len);
+        while let Some((&page, _)) = self.page_protect.range(va..end).next() {
+            self.page_protect.remove(&page);
+        }
     }
 
     /// The block whose pages hold `va`.
@@ -476,6 +488,7 @@ impl Kernel {
         let c = self.mm.contig[i];
         let len = c.size + c.slack;
         self.gm.invalidate_code(va, len);
+        self.mm.page_protect_forget(va, len);
         // A block in the slack of the one below it: its pages back in that
         // slack (still claimed, slack_window), else free.
         let below = self.mm.contig.iter().enumerate().rposition(|(j, b)| {
@@ -1104,19 +1117,40 @@ fn mm_query_address_protect(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> 
     if !k.gm.mapped(a[0]) {
         return Ok(0);
     }
+    let page = a[0] & !(PAGE_SIZE - 1);
     let p = match k.mm.contig_holding(a[0]) {
-        Some(i) => k.mm.contig[i].protect,
+        Some(i) => *k.mm.page_protect.get(&page).unwrap_or(&k.mm.contig[i].protect),
         None => k.mm.region_at(a[0]).map_or(0, |i| k.mm.regions[i].protect),
     };
     ok(if p != 0 { p } else { PAGE_READWRITE })
 }
 
 /// MmSetAddressProtect(BaseAddress, NumberOfBytes, NewProtect): recorded for
-/// MmQueryAddressProtect, for the contiguous block it falls in (contiguous
-/// memory has no access checks, as in the reference)
+/// MmQueryAddressProtect, for the pages of the range in contiguous memory
+/// (which has no access checks, as in the reference). Each page has its own,
+/// as in Cxbx-Reloaded. The allocator of Fireblade and Reign of Fire makes
+/// the pages of some blocks write-combined and goes on to a new page for a
+/// block of the other kind. With one protection for the whole 50 MiB it did
+/// so for nearly every block, and ran out.
 fn mm_set_address_protect(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    if let Some(i) = k.mm.contig_holding(a[0]) {
-        k.mm.contig[i].protect = a[2];
+    if a[1] == 0 {
+        return Ok(0);
+    }
+    let last = a[0].saturating_add(a[1] - 1) & !(PAGE_SIZE - 1);
+    let mut page = a[0] & !(PAGE_SIZE - 1);
+    while page <= last {
+        let Some(i) = k.mm.contig_holding(page) else { break };
+        let block = k.mm.contig[i];
+        let end = (block.va + (block.size - 1)).min(last);
+        for at in (page..=end).step_by(PAGE_SIZE as usize) {
+            if a[2] == block.protect {
+                k.mm.page_protect.remove(&at);
+            } else {
+                k.mm.page_protect.insert(at, a[2]);
+            }
+        }
+        let Some(next) = (end & !(PAGE_SIZE - 1)).checked_add(PAGE_SIZE) else { break };
+        page = next;
     }
     Ok(0)
 }
@@ -1541,7 +1575,8 @@ mod tests {
         assert_eq!(pa, 0x01FF_0000);
         assert_eq!(t.call32("MmQueryAddressProtect", &[va + 0x4FFF]), 0x404);
         t.call32("MmSetAddressProtect", &[va + 0x1000, 0x1000, PAGE_READONLY]);
-        assert_eq!(t.call32("MmQueryAddressProtect", &[va]), PAGE_READONLY);
+        let got = [0, 0x1000, 0x2000].map(|at| t.call32("MmQueryAddressProtect", &[va + at]));
+        assert_eq!(got, [0x404, PAGE_READONLY, 0x404], "that page and no other");
         // a range too small for it, and more than RAM: no block
         assert_eq!(t.call32("MmAllocateContiguousMemoryEx", &[0x5000, lo, lo + 0x3FFF, 0, 4]), 0);
         assert_eq!(t.call32("MmAllocateContiguousMemory", &[0xFFFF_F001]), 0);
@@ -1590,6 +1625,59 @@ mod tests {
             assert_eq!(t.k.gm.r32(base + i * 0x1000), Ok(0xC0DE_0000 + i));
             assert!(!block.contains(&t.k.gm.phys_of(base + i * 0x1000).unwrap()));
         }
+    }
+
+    #[test]
+    fn each_page_of_a_contiguous_block_has_its_own_protection() {
+        const WRITE_COMBINE: u32 = 0x400;
+        let mut t = setup();
+        let query = |t: &mut TestKernel, va: u32| t.call32("MmQueryAddressProtect", &[va]);
+        let args = [0x10000, 0, 0xFFFF_FFFF, 0, PAGE_READWRITE];
+        let va = t.call32("MmAllocateContiguousMemoryEx", &args);
+        // The range's pages, whole, and no others.
+        let combined = PAGE_READWRITE | WRITE_COMBINE;
+        t.call("MmSetAddressProtect", &[va + 0x2010, 0x1000, combined]);
+        let got: Vec<u32> = (0..6).map(|i| query(&mut t, va + i * 0x1000 + 0x123)).collect();
+        let (rw, wc) = (PAGE_READWRITE, combined);
+        assert_eq!(got, [rw, rw, wc, wc, rw, rw]);
+        t.call("MmSetAddressProtect", &[va + 0x5000, 0, combined]);
+        assert_eq!(query(&mut t, va + 0x5000), rw, "an empty range");
+        t.call("MmSetAddressProtect", &[va + 0x2000, 1, rw]);
+        assert_eq!([query(&mut t, va + 0x2000), query(&mut t, va + 0x3000)], [rw, wc]);
+        // past the block's end, and over the top of the address space
+        t.call("MmSetAddressProtect", &[va + 0xF000, 0xFFFF_FFFF, combined]);
+        assert_eq!([query(&mut t, va + 0xE000), query(&mut t, va + 0xF000)], [rw, wc]);
+
+        // The next block there starts with its own.
+        t.call("MmFreeContiguousMemory", &[va]);
+        assert!(t.k.mm.page_protect.range(va..va + 0x10000).next().is_none());
+        assert_eq!(t.call32("MmAllocateContiguousMemoryEx", &args), va);
+        assert_eq!(query(&mut t, va + 0x3000), rw);
+    }
+
+    /// The allocator of Fireblade and Reign of Fire: blocks of two kinds from
+    /// one piece of memory, which share no page.
+    #[test]
+    fn an_allocator_that_changes_pages_for_another_kind_of_memory_skips_only_then() {
+        let mut t = setup();
+        let args = [0x10_0000, 0, 0xFFFF_FFFF, 0, PAGE_READWRITE];
+        let start = t.call32("MmAllocateContiguousMemoryEx", &args);
+        let mut at = start;
+        let mut skips = 0;
+        // one write-combined block, then 100 ordinary ones
+        for (size, combine) in [(0x1800, true)].into_iter().chain([(0x40, false); 100]) {
+            let combined = t.call32("MmQueryAddressProtect", &[at]) & 0x400 != 0;
+            if combined != combine {
+                let next = align_up(at, PAGE_SIZE);
+                skips += u32::from(next != at);
+                at = next;
+            }
+            if combine {
+                t.call("MmSetAddressProtect", &[at, size, 0x404]);
+            }
+            at += size;
+        }
+        assert_eq!((skips, at - start), (1, 0x2000 + 100 * 0x40));
     }
 
     #[test]
