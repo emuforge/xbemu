@@ -62,6 +62,8 @@ The vendored APU keeps its own notices (LGPL-2.1+, GPL-2.0+, BSD-3).
 - Vendored C under `vendor/` MUST keep its original headers and notices.
 - A new dependency MUST have a GPLv3-compatible license.
 - No commercial game data, BIOS or EEPROM images go in the repository or CI.
+  The lab's small pictures of titles, for the compatibility site, are the one
+  exception, and they are in releases, never in git.
 
 ## Layers
 
@@ -73,7 +75,7 @@ A crate MUST NOT depend on a crate in a higher layer.
 | L1 | `xb-cpu` (interface), `xb-mem`, `xb-fs`, `xb-menu` |
 | L2 | `xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp`, `xb-kernel`, `xb-devices`, `xb-gpu`, `xb-apu` |
 | L3 | `xb-core` |
-| apps | `apps/xbemu` |
+| apps | `apps/xbemu`, `apps/xbemu-lab` |
 
 Crates in the same layer SHOULD NOT depend on each other. A crate that needs
 something from the machine defines a small trait for it and `xb-core`
@@ -132,6 +134,15 @@ Rules that outlive any one change. Breaking one needs the owner's word.
   specially where the behavior can be proven or emulated instead. A wait
   loop is slept through only when it is proven, each time, that nothing but
   an interrupt, another thread or a device can end it.
+- **A compatibility result claims no more than its evidence** and has no
+  place for anything private. The formats and their checks are
+  [forge](https://github.com/emuforge/forge)'s, which the lab uses at one
+  commit. Only what `xbemu-lab pack` writes is published, through a pull
+  request to `xbemu-compatibility` and a release there for the pictures;
+  savestates, logs and the rest of `local/lab` never are. The build never
+  needs the submodule. No workflow runs a title.
+- **A title forge blocks is never run**, and its files are left alone like
+  all of the operator's.
 - **A setting applies while a title runs** unless the console or the
   machine makes that impossible; one that needs a restart says so in the
   menu.

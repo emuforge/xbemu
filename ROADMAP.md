@@ -40,6 +40,36 @@ Where xbemu is going. `docs/status.md` says where it is.
 Host-specific code sits behind `cfg` in named modules so each of these is an
 addition, not a restructuring.
 
+## The emuforge model
+
+xbemu is the first emulator of emuforge. `emuforge.org` is the one domain,
+and every emulator works the same way: an emulator's repository, a
+`<emulator>-compatibility` repository with its database, and what they all
+share ([forge](https://github.com/emuforge/forge), whose README says how it
+fits together). Adding an emulator changes nothing shared.
+
+It is there to keep the emulator running titles, most of all to catch a
+change that breaks one. No workflow runs a title, since none can have the
+game: people do, with their agents or without, on their own discs.
+
+1. A build runs the titles. What it finds is proposed as a pull request,
+   and a maintainer merges it.
+2. A title that did better before is run again. If it still fails, it gets
+   an issue here.
+3. The cause that stops the most titles is fixed in general, and the titles
+   it stopped are run again, with some that worked.
+
+Planned, in this order:
+
+- **Routes** to a point in a title where it can be left alone, found once and
+  replayed with no model. Getting there and lasting there is the test. Titles
+  do not play the same on every host, so nothing depends on what happens
+  next being the same. A saved game skips a long introduction.
+- **Speed** at a route's end, as a hint: it does not decide whether a title
+  passes. Two builds are compared on one machine, one title at a time.
+- **Players' verdicts**, shown beside the automated results. Neither replaces
+  the other.
+
 ## Testing and automation
 
 - Unit and cross-check tests run in CI on every change. CI has no game data

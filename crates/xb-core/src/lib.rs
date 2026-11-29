@@ -30,6 +30,7 @@
 //! vendored C behind `xb-gpu` and `xb-apu` and reads two host clocks.
 
 mod bus;
+mod disc_info;
 mod guest;
 mod host;
 mod machine;
@@ -49,6 +50,7 @@ use xb_devices::PadPorts;
 use xb_gpu::{Gpu, OverlayImage};
 use xb_menu::{Canvas, Capabilities, Menu, Outcome, Picture, Setting, SlotRow, Status, draw_hud};
 
+pub use disc_info::{DiscInfo, disc_info};
 pub use slots::{STATE_SLOTS, SlotInfo, Thumbnail, age_text, thumbnail};
 pub use state::{StateInfo, info as state_info};
 pub use xb_apu::{
@@ -58,7 +60,7 @@ pub use xb_apu::{
 /// that creates the window's surface itself looks in the same order.
 #[cfg(target_os = "macos")]
 pub use xb_gpu::vulkan_libraries;
-pub use xb_gpu::{DrawStats, SurfaceProvider, VkInstance, VkSurfaceKHR};
+pub use xb_gpu::{DrawStats, HeadlessSurface, SurfaceProvider, VkInstance, VkSurfaceKHR};
 pub use xb_types::pad::{self, PORTS, PadState, Rumble};
 pub use xb_types::settings::{Aspect, CpuBackend, Settings};
 
@@ -123,6 +125,9 @@ pub enum CoreState {
     ResetRequested,
     /// The title ended on its own (returned to the dashboard, rebooted).
     Exited,
+    /// The title asked for another executable, at this guest path, which is
+    /// not supported yet: the session is over.
+    Relaunched(String),
     /// The title cannot continue; the text says why.
     Fatal(String),
 }
@@ -148,6 +153,16 @@ pub struct SessionInfo {
     pub cpu_backend: String,
     /// Frames a second the title is presenting.
     pub fps: f32,
+}
+
+/// Running totals, to measure a stretch of a session by their difference. A
+/// savestate that is loaded can put the title's own count back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Frames the title showed.
+    pub flips: u64,
+    /// Host time the guest CPU's thread has run, nanoseconds.
+    pub guest_cpu_ns: u64,
 }
 
 /// What the overlay texture holds now.
@@ -653,6 +668,7 @@ impl Core {
         let ended = match lock(&self.shared.run).phase.clone() {
             Phase::Fatal(why) => Some(CoreState::Fatal(why)),
             Phase::Exited => Some(CoreState::Exited),
+            Phase::Relaunched(path) => Some(CoreState::Relaunched(path)),
             Phase::Running | Phase::Paused | Phase::Stopped => None,
         };
         let ended = ended.or_else(|| {
@@ -1167,6 +1183,15 @@ impl Core {
         };
         self.set_paused(ui, was_paused);
         result
+    }
+
+    /// The session's running totals.
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        Counters {
+            flips: self.gpu().map_or(0, |g| g.stats().flips),
+            guest_cpu_ns: machine::guest_thread_cpu_ns(),
+        }
     }
 
     /// Counts of the title's draws since boot (all zero before the renderer

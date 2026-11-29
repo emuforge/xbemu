@@ -1,7 +1,7 @@
 # cargo-deny policy for the crates xbemu ships: `cargo deny check`.
 #
 # Every crate's license has to be compatible with GPL-3.0-or-later (AGENTS.md,
-# "Lineage and license"), crates.io is the only source, and the RustSec
+# "Lineage and license"), crates.io and emuforge/forge are the only sources, and the RustSec
 # advisories are enforced. The vendored C under vendor/ is not a crate and is
 # accounted for in ATTRIBUTION.md.
 
@@ -9,6 +9,14 @@
 targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 # Dev-dependencies build the tests only and ship in nothing.
 exclude-dev = true
+
+[advisories]
+ignore = [
+    # Unmaintained, not a vulnerability, and it has no maintained release.
+    # winit's Wayland title bars use it (sctk-adwaita, ab_glyph), which
+    # desktops that draw none themselves need. To go when winit moves on.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; only winit's Wayland window decorations use it" },
+]
 
 [licenses]
 allow = [
@@ -34,3 +42,5 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# What every emuforge emulator shares, pinned to a commit by its user.
+allow-git = ["https://github.com/emuforge/forge"]

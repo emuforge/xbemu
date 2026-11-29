@@ -289,6 +289,10 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
                 log::info!(target: "app", "the title ended");
                 break;
             }
+            CoreState::Relaunched(path) => {
+                log::info!(target: "app", "the title ended: it asked for {path}");
+                break;
+            }
             CoreState::ResetRequested => {
                 outcome = Outcome::Reset;
                 break;

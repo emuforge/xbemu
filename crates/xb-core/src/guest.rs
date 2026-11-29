@@ -327,21 +327,23 @@ fn run(m: &mut Machine) {
                 }
             }
             RunOutcome::Exit(exit) => {
-                match exit {
+                run.phase = match exit {
                     TitleExit::Relaunch { xbe_path, .. } => {
                         // Booting another XBE needs a new kernel and, for
                         // the renderer, a new process.
                         log::warn!(target: "core", "the title relaunched into {xbe_path}, which is not supported yet");
+                        Phase::Relaunched(xbe_path)
                     }
                     TitleExit::Firmware { routine, launch_path, dashboard_missing } => {
                         log::info!(target: "core", "the title returned to the firmware (routine {routine}, launch path '{launch_path}'{})",
                             if dashboard_missing { ", for a dashboard that is not installed" } else { "" });
+                        Phase::Exited
                     }
                     TitleExit::Shutdown => {
                         log::info!(target: "core", "the title shut the console down");
+                        Phase::Exited
                     }
-                }
-                run.phase = Phase::Exited;
+                };
                 break;
             }
             RunOutcome::Fatal(report) => {

@@ -204,9 +204,31 @@ when they pass without checking anything:
 CI has no game data and no GPU, so a change to what those tests cover has
 to be run locally before it is done.
 
+## The compatibility lab
+
+`xbemu-lab` runs titles without a window: a whole collection unattended, or
+one title driven live by an agent or a person
+([its guide](https://github.com/emuforge/xbemu/tree/main/apps/xbemu-lab)).
+Use it to find the causes that stop the most titles and to check a fix
+against them. What it keeps is in `local/lab`, which git ignores and which is
+never published.
+
+Its results go to the
+[xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility)
+repository, a submodule at `compatibility/`. Nothing in the build needs it:
+
+```
+git submodule update --init compatibility            # the commit recorded here
+git submodule update --init --remote compatibility   # the latest of its main
+```
+
+Git records one commit of a submodule. `branch = main` in `.gitmodules` is
+what `--remote` follows; the recorded commit changes only when a commit here
+changes it, which no result needs.
+
 ## The documentation site
 
-<https://docs.xbemu.org> is this `docs/` folder built with
+<https://emuforge.org/xbemu/> is this `docs/` folder built with
 [mdBook](https://rust-lang.github.io/mdBook/), with the workspace's rustdoc
 under `/reference/`. To preview it:
 

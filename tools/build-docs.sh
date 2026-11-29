@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the documentation site as it is published at docs.xbemu.org, into
+# Builds the documentation site as it is published at emuforge.org/xbemu, into
 # target/site: the pages of docs/ (mdBook, book.toml) with the workspace's
 # rustdoc under reference/. Needs mdbook and the build's toolchain
 # (docs/development.md); tools/fetch-deps.sh must have run.

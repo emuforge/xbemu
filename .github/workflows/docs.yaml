@@ -1,7 +1,7 @@
 name: Docs
 
 # The documentation site and the developer reference (rustdoc), built on
-# every pull request and published from main to docs.xbemu.org.
+# every pull request and published from main to emuforge.org/xbemu.
 
 on:
   workflow_dispatch:

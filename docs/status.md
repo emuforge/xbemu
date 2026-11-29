@@ -22,6 +22,7 @@ A handful of titles have been run.
 | In-game menu | Guide button, F1 or Escape; pauses the title; settings are saved |
 | Savestates | ten slots a title, with pictures; a title can start from one (`--state`) |
 | Disc speed | console speed or fast loading, switchable while a title runs |
+| Compatibility lab | titles run without a window, a whole collection unattended or one driven live, and made into published results (`apps/xbemu-lab/README.md`). Replaying a recorded route is experimental. Live sessions need a Unix host |
 | Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; `host_performance = false` in `settings.txt` leaves the host as it is set |
 
 ## Titles
@@ -39,7 +40,8 @@ A handful of titles have been run.
 - Pad input is read while the window is unfocused.
 - Widescreen and the CPU backend apply at the next boot; the other settings
   apply while a title runs.
-- A title that relaunches into another executable ends the session.
+- A title that relaunches, into another executable or its own, ends the
+  session.
 - One title a process: the renderer and the APU cannot be torn down and
   started again.
 - `--frames` and `--screenshot-at` count window refreshes, not the title's

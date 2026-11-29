@@ -1,0 +1,4 @@
+[submodule "compatibility"]
+	path = compatibility
+	url = https://github.com/emuforge/xbemu-compatibility.git
+	branch = main

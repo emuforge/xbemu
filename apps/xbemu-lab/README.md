@@ -1,0 +1,134 @@
+# xbemu-lab (the compatibility lab)
+
+Runs titles without a window, to find out what they do: unattended over a
+whole collection, or live, driven by an agent or a person. What it finds
+is published through
+[xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility) and
+shown on [emuforge.org](https://emuforge.org/emulators/xbemu/).
+
+A front end like the standalone app: of the emulator's crates it uses
+`xb-core` alone. It has no `unsafe`. The parts that know nothing of the
+Xbox are [forge](https://github.com/emuforge/forge)'s. It opens no window, plays no sound and reads
+no gamepad. It needs a Vulkan driver with `VK_EXT_headless_surface` (Mesa's
+have it). Live sessions need a Unix host.
+
+```
+cargo build --release -p xbemu-lab
+target/release/xbemu-lab help
+cargo test -p xbemu-lab
+```
+
+## Over a collection
+
+```
+xbemu-lab sweep ~/games --jobs 4
+xbemu-lab summary
+xbemu-lab sweep ~/games --again relaunched
+```
+
+Each title runs in its own process for 45 seconds and is killed if it does
+not end. Once it shows a picture it is sent Start and A in turn, which is
+enough to get through many menus. A sweep takes the titles this build has
+not run, so one that was stopped goes on where it was; `--again` takes
+those whose last sweep ended a certain way, to check a fix.
+
+`summary` groups the failures by cause. Work on the cause with the most
+titles, not on titles one by one.
+
+More jobs do not change what a title does until the host runs out of
+processor or GPU, but they do change how fast it runs. **A sweep measures no
+speed**: measure a title's speed with nothing else running.
+
+## Live
+
+```
+xbemu-lab serve game.cci        # prints the session's folder; runs until quit
+xbemu-lab ask SESSION 'wait 9000; press start; wait 2000'
+```
+
+Each answer names a picture (`view`) of what the title now shows. **The
+title is paused between requests**, so time taken to look and think does
+not pass for it. A session ends by itself after 15 minutes without a
+request, or two hours.
+
+| Command | Does |
+|---|---|
+| `press BUTTONS [HOLD_MS [RUN_MS]]` | holds buttons joined by `+`, then runs (130 and 400 ms) |
+| `wait [MS]` | runs (1000 ms; 120000 at most) |
+| `settle [MAX_MS [STILL_MS]]` | runs until the picture keeps still (15000 and 1500 ms); a fade or a black screen between two others can keep still too |
+| `save [NAME]`, `load [NAME]` | a savestate in the session's folder; the name is letters and digits |
+| `mark [NAME]` | learns this screen as a point of the route (below) |
+| `prove [MS]` | measures whether input reaches the title (below) |
+| `quit` | ends the session |
+
+Buttons: `a b x y black white lt rt start back up down left right lthumb
+rthumb`, the sticks as `lsleft lsright lsup lsdown` and `rsleft rsright rsup
+rsdown`, and `none`.
+
+The console's hard disk stays in the session's folder. Many titles force a
+long introduction, a profile or both until there is a saved game, so reach
+a save once: the next session of that title starts from it. A profile alone
+may not be enough.
+
+## What counts as evidence
+
+`prove` makes a savestate and runs the title from it three times each with
+no input, with the left stick held left and held right. It is a proof when
+the pictures differ between inputs by clearly more than between runs with
+the same input. The title is then put back to where it was.
+
+- Prove while the player can act. A cutscene, a player knocked down or a
+  parked car rightly proves nothing: drive off first, then prove.
+- A menu answers the stick too. A proof says that input arrives; that it
+  was the game has to be seen. End the session, then say so:
+  `xbemu-lab vouch SESSION --by agent`.
+
+| Stage | Needs |
+|---|---|
+| `nothing` | |
+| `picture` | a picture; an unattended run never says more |
+| `responds` | a proof |
+| `in-game` | a proof, and an agent or a person who saw the game |
+
+Whether a title can be played is for players to say, and no stage.
+
+## Routes (experimental)
+
+`mark NAME` in a live session learns the screen that is shown, by what keeps
+still in it, and the session writes its `route.json`: wait for each screen
+marked, then do what was done next. `xbemu-lab replay IMAGE ROUTE --times 6`
+follows it from a new console and then leaves the title alone, to see
+whether it keeps going. A route gets to a point; it does not play. Mark
+every screen before pressing on, since a press that is only timed is the
+first thing to go wrong. A screen that moves too much, or keeps only its
+black bars still, is refused.
+
+## Publishing results
+
+```
+xbemu-lab pack local/batches/first --database compatibility
+```
+
+This writes a new folder with this build's runs: `<batch>.json`, and
+`<batch>.tar` with up to six pictures of each swept title. It needs a build
+of a commit, with no local changes, so that anyone can build it again; push
+the commit. Look at the pictures and the JSON. Then:
+
+1. Make a release `<batch>` in
+   [xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility)
+   with the tar.
+2. Open a pull request there that adds `results/<batch>.json`, and any title
+   `titles.json` lacks.
+
+Merging it publishes the pictures, and the hub and the site follow. A title
+whose `titles.json` entry has `"pictures": false` gets none.
+
+Everything else stays on this machine. `local/lab` (`--out`) has the names
+of your files, logs that name paths, and savestates, which hold a title's
+memory. A published run has a fixed set of fields
+([forge](https://github.com/emuforge/forge)'s `data.rs`): the title, its
+release, how far it got and how it ended. A batch adds the build and the
+kind of host: system, processor, and the graphics processor's PCI id.
+
+A sweep replaces its own earlier pictures and record of a title, and clears
+the console data it made for the run. It touches nothing else.

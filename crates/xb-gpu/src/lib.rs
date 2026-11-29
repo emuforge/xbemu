@@ -47,6 +47,7 @@
 //! all declared in [`ffi`].
 
 pub mod ffi;
+pub mod headless;
 pub mod host;
 pub mod nv2a;
 mod os;
@@ -64,6 +65,7 @@ use std::time::{Duration, Instant};
 use xb_types::irq::IrqHub;
 use xb_types::settings::{Aspect, Settings};
 
+pub use headless::HeadlessSurface;
 pub use host::{
     CpuRegs, DiscStats, GpuHost, StaleNeighbour, SurfaceProvider, VkInstance, VkSurfaceKHR,
 };

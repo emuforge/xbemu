@@ -11,6 +11,7 @@ title from a disc image and runs it. `Core` is the one API a front end uses.
 | `guest.rs` | the guest-CPU thread: choosing the CPU backend, building the machine, booting the title, the run loop |
 | `machine.rs` | the state every thread may reach (`Shared`) and the traits the leaf crates ask the machine to implement: `GpuHost`, `ApuHost`, `TrackerEvents`, `RelocateHooks`, the devices' clock and vblank counter; the shared copy of the guest's page table |
 | `bus.rs` | `xb_cpu::Bus` (registers by physical address, ports, the page-fault policy, the TSC) and `xb_kernel::Platform` |
+| `disc_info.rs` | what a disc image holds, without booting it |
 | `script.rs` | `XBEMU_SCRIPT`, a scripted session for automated runs |
 
 ## Public API
@@ -27,7 +28,11 @@ Core::screenshot(&self, path) -> bool          // .jpg, or a 32-bit BMP
 Core::surface_changed(&self)
 Core::settings(&self) -> Settings;  Core::set_settings(&self, Settings)
 Core::info(&self) -> SessionInfo { title, title_id, cpu_backend, fps }
+Core::counters(&self) -> Counters { flips, guest_cpu_ns }
 Core::shutdown(self)                           // also on drop
+
+disc_info(&Path) -> Result<DiscInfo, String>   // the title on an image, without booting it
+HeadlessSurface                                // a SurfaceProvider with no window
 ```
 
 `Core::frame` is called in a loop on the thread that owns the window's
@@ -109,7 +114,8 @@ Everything else applies while the title runs.
   kernel has no hold-until-flip wait.
 - `Apu::try_mmio_write`'s retry is not used: `xb_cpu::Bus::mmio_write` cannot
   ask for the store to run again, so a busy voice is waited for.
-- `TitleExit::Relaunch` (a title starting another XBE) ends the session: it
+- `TitleExit::Relaunch` (a title starting another XBE, or its own again) ends
+  the session with `CoreState::Relaunched`, which names the XBE: it
   needs a new kernel and, because the renderer cannot be created twice, a new
   process.
 - `Platform::smbus` answers 0 (the kernel answers the devices titles ask for).

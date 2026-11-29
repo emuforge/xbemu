@@ -302,6 +302,8 @@ pub(crate) enum Phase {
     Paused,
     /// The title left by itself.
     Exited,
+    /// The title asked for another executable, at this guest path.
+    Relaunched(String),
     /// The title cannot continue.
     Fatal(String),
     /// The thread ended because it was asked to.

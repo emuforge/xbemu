@@ -74,7 +74,7 @@ code.
 | `ci.yaml` | pull requests, pushes to `main` | formatting, clippy, the tests, the license check, the Linux and macOS builds; on `main`, the pre-release |
 | `build-linux.yaml` | called by `ci.yaml` | one Linux target's build and packages, as an artifact; checked by starting it on a bare system at the glibc floor |
 | `build-macos.yaml` | called by `ci.yaml` | the macOS build and disk image on a macOS runner, as an artifact; checked by starting the app from the disk image |
-| `docs.yaml` | pull requests, pushes to `main` | builds this site and the rustdoc; on `main`, publishes them to <https://docs.xbemu.org> |
+| `docs.yaml` | pull requests, pushes to `main` | builds this site and the rustdoc; on `main`, publishes them to <https://emuforge.org/xbemu/> |
 
 The checks and the build run inside the toolchain container
 (`tools/in-container.sh`), so a failure in CI is reproduced by the same
@@ -94,6 +94,6 @@ its check that nothing is missing. Its packaging goes in
 ## One-time setup of the repository
 
 - Pages: in the repository's settings, the source is "GitHub Actions" and
-  the custom domain is `docs.xbemu.org` (a DNS `CNAME` record from `docs`
+  the custom domain is `emuforge.org/xbemu` (a DNS `CNAME` record from `docs`
   to `emuforge.github.io`).
 - Actions needs no secrets: the workflows use the run's own token.

@@ -131,6 +131,7 @@ not, the kernel resumes with `RunFlags::exit_when_interruptible`.
 | `xb-menu` | in-game menu state and its RGBA overlay |
 | `xb-core` | the machine and the public API |
 | `apps/xbemu` | window, pads, audio output |
+| `apps/xbemu-lab` | the compatibility lab: titles without a window, unattended or driven live |
 
 ### Vendored C
 

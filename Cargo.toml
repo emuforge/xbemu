@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/emuforge/xbemu"
-homepage = "https://docs.xbemu.org"
+homepage = "https://emuforge.org/xbemu/"
 # Released as binaries from GitHub, not as crates.
 publish = false
 
