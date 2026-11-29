@@ -216,8 +216,8 @@ to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`, `mem`,
   while working stay out unless a decision rests on one, and then the
   decision carries it.
 - **Before every commit, `tools/check.sh` MUST pass.** It runs what CI runs:
-  formatting, clippy, the tests, `cargo deny`, and the docs site with its
-  rustdoc, where warnings are errors. A commit is not made on a subset of
+  formatting, clippy, the tests, `cargo deny`, the rustdoc, where warnings
+  are errors, and the check of `docs/`. A commit is not made on a subset of
   it. A change to macOS-only code is checked on a Mac too, since Linux does
   not compile it; a doc link to an item one platform lacks is written as
   plain code, not a link.

@@ -25,7 +25,3 @@
 - [MCPX APU](hw/mcpx-apu.md)
 - [USB and XID](hw/usb-xid.md)
 - [Legacy ports](hw/legacy-ports.md)
-
------------
-
-[Developer reference (rustdoc)](reference.md)

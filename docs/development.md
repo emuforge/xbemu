@@ -184,9 +184,9 @@ cargo test --workspace
 
 Before a commit, `tools/check.sh` runs everything CI checks, in its order:
 those three (formatting as `--check`), `cargo deny check`, and
-`tools/build-docs.sh`, whose rustdoc treats warnings as errors. A doc link
+the rustdoc, where warnings are errors, and `forge-docs check .`. A doc link
 to an item that exists on one platform only, such as a `cfg(target_os =
-"macos")` module, is broken on the others and fails the docs build: name it
+"macos")` module, is broken on the others and fails the rustdoc: name it
 in plain code (`` `macos` ``) rather than as a link. Most tests
 need nothing but the toolchain. Some need more and say so in a printed note
 when they pass without checking anything:
@@ -226,16 +226,27 @@ Git records one commit of a submodule. `branch = main` in `.gitmodules` is
 what `--remote` follows; the recorded commit changes only when a commit here
 changes it, which no result needs.
 
-## The documentation site
+## The documentation
 
-<https://emuforge.org/xbemu/> is this `docs/` folder built with
-[mdBook](https://rust-lang.github.io/mdBook/), with the workspace's rustdoc
-under `/reference/`. To preview it:
+<https://emuforge.org/emulators/xbemu/docs/> is this `docs/` folder. Only
+the Markdown is here: emuforge.org makes the pages, hourly. A new page is
+added to `docs/SUMMARY.md`. A page starts with its one `#` heading and has no
+HTML, and its links to other files are relative. To check them:
 
 ```
-cargo install mdbook --locked       # once
-mdbook serve --open                 # the pages, rebuilt as they change
-tools/build-docs.sh                 # the whole site as CI builds it, into target/site
+cargo install --locked --git https://github.com/emuforge/forge forge-docs   # once
+forge-docs check .
 ```
 
-A new page is added to `docs/SUMMARY.md`.
+### The developer reference
+
+The rustdoc of every crate in the workspace, private items included, is not
+published. To build it:
+
+```
+cargo doc --workspace --no-deps --document-private-items --locked
+```
+
+It is in `target/doc`, and `xb_core/index.html` there is the way in: it is
+the one API a front end uses. Each crate's `README.md` in the repository says
+what the crate owns and its invariants.

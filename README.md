@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/emuforge/xbemu/actions/workflows/ci.yaml"><img alt="CI" src="https://github.com/emuforge/xbemu/actions/workflows/ci.yaml/badge.svg?branch=main"></a>
   <a href="https://github.com/emuforge/xbemu/releases"><img alt="Pre-release" src="https://img.shields.io/github/v/release/emuforge/xbemu?include_prereleases&label=pre-release"></a>
-  <a href="https://emuforge.org/xbemu/"><img alt="Docs" src="https://img.shields.io/badge/docs-emuforge.org%2Fxbemu-8CE61C"></a>
+  <a href="https://emuforge.org/emulators/xbemu/docs/"><img alt="Docs" src="https://img.shields.io/badge/docs-emuforge.org-8CE61C"></a>
   <a href="COPYING"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
 </p>
 
@@ -16,7 +16,7 @@ dashboard to boot, because the console's kernel is reimplemented on the host.
 It is early. Linux x86-64 is the only platform so far; `docs/status.md` says
 what works today.
 
-- **Documentation and developer reference:** <https://emuforge.org/xbemu/>
+- **Documentation:** <https://emuforge.org/emulators/xbemu/docs/>
 - **Builds:** every commit to `main` publishes a pre-release on the
   [releases page](https://github.com/emuforge/xbemu/releases).
 - **Building from source:** [`docs/development.md`](docs/development.md)

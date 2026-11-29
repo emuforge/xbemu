@@ -15,8 +15,8 @@ of [the repository](https://github.com/emuforge/xbemu) at its `main` branch.
 - **[Architecture](architecture.md)**: how the core is put together.
 - **Hardware and formats**: reference pages for the parts of the console
   and the file formats the core implements.
-- **[Developer reference](reference/index.html)**: the rustdoc of every
-  crate, private items included.
+- **[Developer reference](development.md#the-developer-reference)**: how to
+  build the rustdoc of every crate, private items included.
 
 xbemu is derived from xbased, hakuX and xemu and is licensed under the GNU
 General Public License, version 3 or later. No game, BIOS or other console
