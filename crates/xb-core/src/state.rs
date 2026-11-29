@@ -133,6 +133,11 @@ pub fn info(bytes: &[u8]) -> Result<StateInfo, String> {
     open(bytes).map(|(info, _, _)| info)
 }
 
+/// Why neither is done for a title that changed the processor's own tables.
+/// They are not in a state: its memory would be put back without them.
+const EDITED_TABLES: &str =
+    "this title changes the processor's own tables, which savestates do not hold yet";
+
 /// Why a state of another build is refused.
 const OTHER_LAYOUT: &str = "the state is of a build that lays the console's memory out differently";
 
@@ -200,6 +205,9 @@ impl Machine {
 
     fn save_state(&mut self, store: Option<&std::path::Path>) -> Result<Saved, String> {
         let t0 = std::time::Instant::now();
+        if self.kernel.tables_edited() {
+            return Err(EDITED_TABLES.into());
+        }
         let shared = self.hw.shared.clone();
         let gpu = shared.gpu.get();
         if gpu.is_some_and(|g| !g.park()) {
@@ -242,6 +250,9 @@ impl Machine {
     /// A state's header and sections, if it can be loaded here. Nothing is
     /// changed.
     fn loadable(&self, bytes: &[u8]) -> Result<(StateInfo, Vec<u8>), String> {
+        if self.kernel.tables_edited() {
+            return Err(EDITED_TABLES.into());
+        }
         let (info, raw, has_disk) = open(bytes)?;
         if !has_disk {
             return Err("the state is from before states held the hard disk's cache".into());

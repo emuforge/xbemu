@@ -378,6 +378,7 @@ pub struct Kernel {
     pub(crate) pool: pool::Pool,
     pub(crate) ob: ob::State,
     pub(crate) ke: ke::State,
+    pub(crate) paging: crate::paging::Paging,
     pub(crate) timer: timer::State,
     pub(crate) intr: intr::State,
     pub(crate) seh_logged: u32,
@@ -463,6 +464,7 @@ impl Kernel {
             pool: pool::Pool::default(),
             ob: ob::State::default(),
             ke: ke::State::default(),
+            paging: crate::paging::Paging::new(cpu.title_tables()),
             timer: timer::State::default(),
             intr: intr::State::default(),
             seh_logged: 0,
@@ -482,6 +484,7 @@ impl Kernel {
     pub fn retire(mut self, cpu: &mut dyn xb_cpu::Cpu) {
         self.gm.unmap_all();
         self.gm.flush(cpu);
+        cpu.reset_tables();
     }
 
     /// Applies mapping changes the kernel made outside [`Kernel::run`] (the
@@ -943,6 +946,7 @@ impl Kernel {
     pub(crate) fn kcall(&mut self, p: &mut dyn Platform, ordinal: u32) {
         self.tick_time();
         self.clock_tick(p);
+        self.paging_refresh();
         let esp = self.esp();
         match ordinal {
             ORD_DPC_RETURN => return self.dpc_return(),
@@ -1027,6 +1031,10 @@ impl Kernel {
         }
         let r = match r {
             Ok(r) => r,
+            // The title maps that page itself: the call runs again.
+            Err(Fault { va, .. }) if self.paging_fault(va) => return,
+            // It loads that page itself when it is touched.
+            Err(Fault { va, write }) if self.paging_handler(va, write) => return,
             Err(Fault { va, write }) => {
                 // It touched a page the guest doesn't have, as the code it
                 // stands for would have: an access violation to the thread's

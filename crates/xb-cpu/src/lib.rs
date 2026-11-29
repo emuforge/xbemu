@@ -218,6 +218,25 @@ impl Kicker {
     }
 }
 
+/// The processor's tables that a title can edit, where they are the ones the
+/// processor uses.
+///
+/// The kernel reads them to do what the processor does with them by itself.
+/// Used on the guest-CPU thread, outside [`Cpu::run`].
+pub trait TitleTables: Send + Sync {
+    /// Directory entry `i` (0 to 1023) if the title wrote it, as it is in
+    /// memory. `None` for an entry of the backend's and for one that is not
+    /// present.
+    fn directory_entry(&self, i: u32) -> Option<u32>;
+
+    /// The title's page fault handler, if it put its own in the IDT.
+    fn page_fault_handler(&self) -> Option<u32>;
+
+    /// Whether the title changed the page directory or the IDT. A savestate
+    /// does not hold them.
+    fn are_edited(&self) -> bool;
+}
+
 /// One guest processor.
 ///
 /// The [`Mapper`] supertrait is how the kernel builds the guest's address
@@ -242,6 +261,32 @@ pub trait Cpu: Mapper + Send {
     /// any address in it returns [`Exit::Trap`] instead. The range needs no
     /// mapping. One range exists at a time.
     fn set_trap_range(&mut self, va: u32, len: u32);
+
+    /// The processor's tables, if it follows what a title writes to them.
+    /// `None`: a title cannot edit them.
+    fn title_tables(&self) -> Option<Arc<dyn TitleTables>> {
+        None
+    }
+
+    /// The title is gone, and with it what it changed of the processor's
+    /// tables and control registers.
+    fn reset_tables(&mut self) {}
+
+    /// Sets CR2, the address a page fault handler reads, for a fault that
+    /// the kernel takes to the title's ([`TitleTables::page_fault_handler`]).
+    fn set_fault_address(&mut self, _va: u32) {}
+
+    /// The title mapped this itself, in its own page tables. A backend whose
+    /// processor follows them has nothing to do.
+    fn map_title(&mut self, va: u32, pa: u32, len: u32, access: Access) {
+        self.map(va, pa, len, access);
+    }
+
+    /// The title's own mapping of `[va, va + len)` is gone, as
+    /// [`Cpu::map_title`] made it.
+    fn unmap_title(&mut self, va: u32, len: u32) {
+        self.unmap(va, len);
+    }
 
     /// Guest code in physical `[pa, pa + len)` was changed by the host (a
     /// loader patch, a savestate): cached translations of it must go.

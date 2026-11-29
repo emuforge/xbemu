@@ -83,8 +83,8 @@ and the register-level devices are new. In order:
 1. The devices and the APU end (a process has one APU). Motors stop.
 2. `Gpu::write_back`, then `Kernel::persisted`: the kept memory and a copy of
    RAM, with what the GPU drew.
-3. `Kernel::retire`: its mappings leave the CPU backend, and the drives finish
-   what they hold.
+3. `Kernel::retire`: its mappings leave the CPU backend, and so does what the
+   title changed of the processor's tables. The drives finish what they hold.
 4. `Gpu::title_stop`. From here nothing of the old title lands in RAM.
 5. The interrupt lines are lowered, every page is open and dirty, RAM is
    cleared, and translated code is dropped.

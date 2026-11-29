@@ -4,9 +4,31 @@
 //! [`HIDDEN_GPA`], outside RAM and outside every device range. It holds, in
 //! order: the page directory, the system page (GDT, two TSSs, IDT), the stub
 //! page, the double-fault stack, the trap page and all 1024 page tables.
-//! Every page-directory entry is present from the start, so the page tables
-//! form one flat array of 2^20 entries indexed by `va >> 12`; pages of it the
-//! guest never maps are never touched and cost no host memory.
+//! The page tables form one flat array of 2^20 entries indexed by
+//! `va >> 12`; pages of it the guest never maps are never touched and cost no
+//! host memory.
+//!
+//! # The directory is the title's too
+//!
+//! A title can read CR3 and edit the page directory, and KVM does not stop
+//! for either. So the directory that CR3 names is the one the processor
+//! uses, and what a title writes there counts as it does on a console. It is
+//! at [`DIRECTORY_PA`], a page of RAM to the guest: a slot of its own puts
+//! this page of the hidden memory over it. To the host RAM has another page
+//! there, so nothing of this backend gets into a savestate.
+//!
+//! What the titles that do this were seen to need of it:
+//!
+//! * RAM at `0x8000_0000` in 4 MiB entries, as the reference has it. Hitman
+//!   2 copies them to `0x0800_0000` and `0x8800_0000`, for two more views.
+//! * The tables at `0xC000_0000` and the directory at `0xC030_0000`: an
+//!   entry names the directory itself. Xbox Music Mixer edits entries there.
+//! * Entries of its own. Fable adds page tables that are in its RAM.
+//!
+//! An entry is this backend's while it has the value that this backend gave
+//! it. Any other value is the title's, and stays.
+
+use std::sync::Arc;
 
 use xb_types::mem::Access;
 
@@ -23,6 +45,17 @@ pub const SYSTEM_VA: u32 = 0xFFFE_0000;
 /// Length of the reserved range at [`SYSTEM_VA`].
 pub const SYSTEM_VA_LEN: u32 = 3 * PAGE;
 
+/// Where the page directory is to the guest, in the 64 KiB at the start of
+/// RAM that the kernel hands out to nobody.
+pub(crate) const DIRECTORY_PA: u32 = 0xF000;
+
+/// The directory entry that names the directory itself.
+const SELF_MAP: u32 = 0xC000_0000 >> 22;
+/// The first directory entry of the window on RAM.
+const WINDOW: u32 = 0x8000_0000 >> 22;
+/// What a 4 MiB entry maps.
+const LARGE: u32 = 1 << 22;
+
 const PD_OFF: u32 = 0;
 const SYS_OFF: u32 = PAGE;
 const STUB_OFF: u32 = 2 * PAGE;
@@ -33,6 +66,10 @@ const PT_OFF: u32 = 5 * PAGE;
 /// Page-table entry bits.
 const P: u32 = 1;
 const RW: u32 = 2;
+/// A directory entry that maps 4 MiB itself.
+const PS: u32 = 0x80;
+/// Global, which the reference's entries have.
+const G: u32 = 0x100;
 /// Accessed and dirty are preset so the processor never has to write them.
 const AD: u32 = 0x60;
 
@@ -75,7 +112,7 @@ const DF_STACK_VA: u32 = SYSTEM_VA + 2 * PAGE;
 pub(crate) const OPERAND_VA: u32 = DF_STACK_VA;
 
 /// The value of CR3: the page directory's guest-physical address.
-pub(crate) const CR3: u32 = HIDDEN_GPA + PD_OFF;
+pub(crate) const CR3: u32 = DIRECTORY_PA;
 
 /// Offsets of the registers a task switch saves in a 32-bit TSS.
 const TSS_CR3: u32 = 0x1C;
@@ -95,13 +132,92 @@ pub(crate) enum Target {
     Other,
 }
 
+/// The entry for the `i`th of this backend's own page tables.
+const fn table_entry(i: u32) -> u32 {
+    (HIDDEN_GPA + PT_OFF + i * PAGE) | P | RW | 0x20
+}
+
+/// The entry that maps the `i`th 4 MiB of the address space to the RAM behind
+/// the window there, if RAM is that long.
+fn window_entry(i: u32, ram_size: u32) -> Option<u32> {
+    let pa = i.checked_sub(WINDOW)?.checked_mul(LARGE)?;
+    (pa.checked_add(LARGE)? <= ram_size).then_some(pa | P | RW | AD | PS | G)
+}
+
+/// Whether directory entry `i` with the value `pde` is this backend's. One
+/// that is not present is, whoever cleared it.
+fn is_own(i: u32, pde: u32, ram_size: u32) -> bool {
+    // The processor sets the accessed and dirty bits of an entry.
+    let same = |own: u32| (pde ^ own) & !AD == 0;
+    let table = if i == SELF_MAP { DIRECTORY_PA | P | RW } else { table_entry(i) };
+    pde & P == 0 || same(table) || window_entry(i, ram_size).is_some_and(same)
+}
+
+/// The gate of vector `v` as this backend has it.
+fn gate(v: u32) -> [u8; 8] {
+    if v == 8 {
+        // Double fault: a task gate, so the handler runs on a stack that is
+        // known to work.
+        return [0, 0, SEL_DF_TSS as u8, 0, 0, 0x85, 0, 0];
+    }
+    let off = STUB_VA + v;
+    let (lo, hi) = ((off as u16).to_le_bytes(), ((off >> 16) as u16).to_le_bytes());
+    [lo[0], lo[1], SEL_CODE as u8, 0, 0, 0x8E, hi[0], hi[1]]
+}
+
+/// The tables as the kernel reads them (`xb_cpu::TitleTables`).
+pub(crate) struct EditedTables {
+    mem: Arc<Mmap>,
+    ram_size: u32,
+}
+
+impl EditedTables {
+    /// The gate of vector `v` as it is in memory.
+    fn gate(&self, v: u32) -> [u8; 8] {
+        assert!(v < 256);
+        let mut gate = [0u8; 8];
+        // SAFETY: the gate is inside the mapping that `mem` keeps, and the
+        // vCPU is stopped.
+        unsafe {
+            let at = self.mem.as_ptr().add((SYS_OFF + IDT_OFF + v * 8) as usize);
+            std::ptr::copy_nonoverlapping(at, gate.as_mut_ptr(), gate.len());
+        }
+        gate
+    }
+}
+
+impl xb_cpu::TitleTables for EditedTables {
+    fn directory_entry(&self, i: u32) -> Option<u32> {
+        assert!(i < 1024);
+        // SAFETY: an aligned word of the directory, which is inside the
+        // mapping that `mem` keeps. The processor may set bits in it.
+        let at = unsafe { self.mem.as_ptr().add((PD_OFF + i * 4) as usize).cast::<u32>() };
+        // SAFETY: as above.
+        let pde = unsafe { at.read_volatile() };
+        (!is_own(i, pde, self.ram_size)).then_some(pde)
+    }
+
+    fn page_fault_handler(&self) -> Option<u32> {
+        let gate = self.gate(14);
+        let handler = u32::from_le_bytes([gate[0], gate[1], gate[6], gate[7]]);
+        (handler != STUB_VA + 14).then_some(handler)
+    }
+
+    fn are_edited(&self) -> bool {
+        (0..1024).any(|i| self.directory_entry(i).is_some())
+            || (0..256).any(|v| self.gate(v) != gate(v))
+    }
+}
+
 /// The hidden slot and the bookkeeping for it.
 pub(crate) struct Tables {
-    mem: Mmap,
+    mem: Arc<Mmap>,
     ram_size: u32,
     /// For each RAM page, `va | 1` of the mapping made last (0: none). Turns
     /// the physical address of a write-tracking fault back into a virtual one.
     last_va: Vec<u32>,
+    /// For each directory entry, the present entries of its page table.
+    mapped: Vec<u16>,
     trap: (u32, u32),
     /// A present entry changed since the guest last ran: its TLB may hold
     /// the old translation.
@@ -111,17 +227,15 @@ pub(crate) struct Tables {
 impl Tables {
     /// Builds the tables for a guest with `ram_size` bytes of RAM.
     pub(crate) fn new(ram_size: u32) -> Result<Self, String> {
-        let mem = Mmap::anonymous(HIDDEN_LEN as usize)?;
+        let mem = Arc::new(Mmap::anonymous(HIDDEN_LEN as usize)?);
         let mut t = Self {
             mem,
             ram_size,
             last_va: vec![0; (ram_size / PAGE) as usize],
+            mapped: vec![0; 1024],
             trap: (0, 0),
             stale_tlb: false,
         };
-        for i in 0..1024 {
-            t.write_u32(PD_OFF + i * 4, (HIDDEN_GPA + PT_OFF + i * PAGE) | P | RW | 0x20);
-        }
         t.fill(STUB_OFF, HLT);
         t.fill(TRAP_OFF, HLT);
         t.write(STUB_OFF + (FLUSH_STUB_VA - STUB_VA), &[0x0F, 0x22, 0xD8, HLT]);
@@ -129,7 +243,85 @@ impl Tables {
         t.set_pte(STUB_VA, (HIDDEN_GPA + STUB_OFF) | P | AD);
         t.set_pte(DF_STACK_VA, (HIDDEN_GPA + DF_STACK_OFF) | P | RW | AD);
         t.write_system_page(0);
+        t.reset_directory();
+        // Nothing has run: there is nothing to flush.
+        t.stale_tlb = false;
         Ok(t)
+    }
+
+    /// The value for directory entry `i`: none where nothing is mapped, as a
+    /// title looks for a free entry (Fable stops if the one it chose is
+    /// taken), and 4 MiB of the window on RAM where all of it is mapped.
+    fn wanted_entry(&self, i: u32) -> u32 {
+        if i == SELF_MAP {
+            return DIRECTORY_PA | P | RW | AD;
+        }
+        if self.mapped[i as usize] == 0 {
+            return 0;
+        }
+        let whole = |&large: &u32| {
+            self.mapped[i as usize] == 1024
+                && (0..1024).all(|j| {
+                    let pte = self.read_u32(PT_OFF + (i * 1024 + j) * 4);
+                    pte == ((large & !(LARGE - 1)) + j * PAGE) | P | RW | AD
+                })
+        };
+        window_entry(i, self.ram_size).filter(whole).unwrap_or(table_entry(i))
+    }
+
+    /// Makes every directory entry this backend's: at first, and once a
+    /// title that could have changed some is gone.
+    pub(crate) fn reset_directory(&mut self) {
+        for i in 0..1024 {
+            let entry = self.wanted_entry(i);
+            self.write_u32(PD_OFF + i * 4, entry);
+        }
+        self.stale_tlb = true;
+    }
+
+    /// Brings the directory entries of `[va, va + len)` in line with the
+    /// page tables, but for the title's own.
+    fn fit_directory(&mut self, va: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        for i in va / LARGE..=va.saturating_add(len - 1) / LARGE {
+            let now = self.read_u32(PD_OFF + i * 4);
+            let want = self.wanted_entry(i);
+            if is_own(i, now, self.ram_size) && (now ^ want) & !AD != 0 {
+                self.write_u32(PD_OFF + i * 4, want);
+                // The processor caches present translations only.
+                self.stale_tlb |= now & P != 0;
+            }
+        }
+    }
+
+    /// After a page fault at `va`: puts back the directory entry there if it
+    /// is gone, though this backend maps that page. What a title maps itself
+    /// is not in these tables, so the title cleared one that is not its own.
+    ///
+    /// Hitman 2 copies the entries of 128 MiB for its views of RAM. A console
+    /// with 64 MiB has nothing in the second half of them, and nothing where
+    /// the copies go. The kernel's trap range is there.
+    pub(crate) fn restore_entry(&mut self, va: u32) -> bool {
+        let i = va >> 22;
+        if self.read_u32(PD_OFF + i * 4) & P != 0 || self.pte(va) & P == 0 {
+            return false;
+        }
+        let entry = self.wanted_entry(i);
+        self.write_u32(PD_OFF + i * 4, entry);
+        true
+    }
+
+    /// The directory for the kernel to read.
+    pub(crate) fn edited(&self) -> EditedTables {
+        EditedTables { mem: self.mem.clone(), ram_size: self.ram_size }
+    }
+
+    /// Host address and length of the slot at [`DIRECTORY_PA`], for KVM.
+    pub(crate) fn directory_slot(&self) -> (*mut u8, usize) {
+        // SAFETY: the directory is inside the mapping.
+        (unsafe { self.mem.as_ptr().add(PD_OFF as usize) }, PAGE as usize)
     }
 
     /// Host address and length of the hidden slot, for KVM.
@@ -168,17 +360,8 @@ impl Tables {
         }
         self.write(df + 0x66, &0x68u16.to_le_bytes());
 
-        for v in 0..256u32 {
-            let gate = if v == 8 {
-                // Double fault: a task gate, so the handler runs on a stack
-                // that is known to work.
-                [0, 0, SEL_DF_TSS as u8, 0, 0, 0x85, 0, 0]
-            } else {
-                let off = STUB_VA + v;
-                let (lo, hi) = ((off as u16).to_le_bytes(), ((off >> 16) as u16).to_le_bytes());
-                [lo[0], lo[1], SEL_CODE as u8, 0, 0, 0x8E, hi[0], hi[1]]
-            };
-            self.write(SYS_OFF + IDT_OFF + v * 8, &gate);
+        for v in 0..256 {
+            self.write(SYS_OFF + IDT_OFF + v * 8, &gate(v));
         }
     }
 
@@ -222,6 +405,8 @@ impl Tables {
         self.for_pages(old_va, old_len, |t, va| t.set_pte(va, 0));
         self.trap = (va, len);
         self.for_pages(va, len, |t, va| t.set_pte(va, (HIDDEN_GPA + TRAP_OFF) | P | AD));
+        self.fit_directory(old_va, old_len);
+        self.fit_directory(va, len);
     }
 
     /// `Mapper::map`.
@@ -242,6 +427,7 @@ impl Tables {
             t.set_pte(page_va, if flags == 0 { 0 } else { page_pa | flags });
             t.last_va[(page_pa / PAGE) as usize] = page_va | 1;
         });
+        self.fit_directory(va, len);
     }
 
     /// `Mapper::map_mmio`.
@@ -259,16 +445,47 @@ impl Tables {
             }
             t.set_pte(page_va, page_pa | P | RW | AD);
         });
+        self.fit_directory(va, len);
     }
 
     /// `Mapper::unmap`.
     pub(crate) fn unmap(&mut self, va: u32, len: u32) {
         self.for_pages(va, len, |t, va| t.set_pte(va, 0));
+        self.fit_directory(va, len);
     }
 
-    /// What the page holding `va` maps.
-    pub(crate) fn lookup(&self, va: u32) -> Target {
-        let pte = self.pte(va);
+    /// The entry the processor finds for `va`: this backend's, or the one in
+    /// a table of the title's. `ram` is the host's view of RAM.
+    fn walk(&self, va: u32, ram: &Mmap) -> u32 {
+        let pde = self.read_u32(PD_OFF + (va >> 22) * 4);
+        if is_own(va >> 22, pde, self.ram_size) && va >> 22 != SELF_MAP {
+            return self.pte(va);
+        }
+        if pde & P == 0 {
+            return 0;
+        }
+        if pde & PS != 0 {
+            return (pde & !(LARGE - 1)) | (va & (LARGE - PAGE)) | (pde & (P | RW));
+        }
+        let at = (pde & !0xFFF) + ((va >> 12) & 0x3FF) * 4;
+        let pte = if at & !0xFFF == DIRECTORY_PA {
+            self.read_u32(PD_OFF + (at & 0xFFF))
+        } else if at < self.ram_size {
+            // SAFETY: an aligned word inside the mapping of RAM, which is
+            // plain shared bytes; the vCPU is stopped.
+            unsafe { ram.as_ptr().add(at as usize).cast::<u32>().read_volatile() }
+        } else if at.wrapping_sub(HIDDEN_GPA) < HIDDEN_LEN {
+            self.read_u32(at - HIDDEN_GPA)
+        } else {
+            return 0;
+        };
+        // A store needs both to allow it (CR0.WP is set).
+        if pde & RW == 0 { pte & !RW } else { pte }
+    }
+
+    /// What the page holding `va` maps. `ram` is the host's view of RAM.
+    pub(crate) fn lookup(&self, va: u32, ram: &Mmap) -> Target {
+        let pte = self.walk(va, ram);
         if pte & P == 0 {
             Target::None
         } else if pte & !0xFFF < self.ram_size {
@@ -318,6 +535,8 @@ impl Tables {
             // The processor caches present translations only.
             self.stale_tlb |= old & P != 0;
             self.write_u32(off, value);
+            let mapped = &mut self.mapped[(va >> 22) as usize];
+            *mapped = *mapped + (value & P) as u16 - (old & P) as u16;
         }
     }
 

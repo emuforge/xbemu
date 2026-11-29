@@ -9,6 +9,12 @@ rationale: `docs/hw/cpu-kvm.md`.
 - The VM, its vCPU and the run loop (`src/linux/mod.rs`).
 - The guest's real page tables, GDT, IDT, exception stubs and trap page, kept
   in a hidden memory slot (`src/linux/tables.rs`).
+- The page directory at physical `0xF000`, a page of RAM to the guest, which
+  has a memory slot of its own over it. KVM does not stop for CR3, so the
+  directory that a title finds there is the one the processor uses, and what
+  a title changes in it counts. So do its changes to the IDT and the GDT.
+  `xb_cpu::TitleTables` is how the kernel reads them, and
+  `src/linux/tables.rs` says what each title needs of it.
 - MMX instructions with an operand-size prefix, which the console's processor
   ignores and the host's takes for SSE2's. One that faults because its operand
   is not aligned runs on an aligned copy, if its low 64 bits are MMX's result

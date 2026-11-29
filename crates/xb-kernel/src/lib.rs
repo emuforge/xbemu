@@ -33,6 +33,7 @@ mod kernel;
 mod loader;
 mod mm;
 mod ob;
+mod paging;
 mod platform;
 mod pool;
 mod ps;

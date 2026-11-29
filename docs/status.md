@@ -58,6 +58,12 @@ that people have watched:
 - One disc a process. A title restarts into any of its executables in the same
   process, but the renderer cannot be torn down, and the amount of RAM is the
   first executable's. The menu's Reset starts a new process.
+- A title that changes the processor's own tables (its page directory or its
+  interrupt table) runs with KVM alone: Fable, Fable: The Lost Chapters,
+  Hitman 2 and Xbox Music Mixer. The translator and the interpreter do not
+  follow them. Such a title has no savestates, as they do not hold the tables.
+- A title that runs code in ring 3 (Xbox Music Mixer) does so with KVM, but a
+  thread's ring is not kept when another thread runs.
 - `--frames` and `--screenshot-at` count window refreshes, not the title's
   frames.
 - A savestate holds the title's cache partitions but not its saved games

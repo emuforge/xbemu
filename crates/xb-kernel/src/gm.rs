@@ -39,6 +39,8 @@ enum MapOp {
     Map(u32, u32, u32, Access),
     Mmio(u32, u32, u32),
     Unmap(u32, u32),
+    MapTitle(u32, u32, u32, Access),
+    UnmapTitle(u32, u32),
 }
 
 /// Mapping changes waiting for the CPU backend, in order.
@@ -59,6 +61,23 @@ impl Mapper for MapQueue {
 
     fn unmap(&mut self, va: u32, len: u32) {
         self.ops.push(MapOp::Unmap(va, len));
+    }
+}
+
+/// The queue as the mapper for what a title mapped itself.
+struct TitleQueue<'a>(&'a mut MapQueue);
+
+impl Mapper for TitleQueue<'_> {
+    fn map(&mut self, va: u32, pa: u32, len: u32, access: Access) {
+        self.0.ops.push(MapOp::MapTitle(va, pa, len, access));
+    }
+
+    fn map_mmio(&mut self, va: u32, pa: u32, len: u32) {
+        self.0.map_mmio(va, pa, len);
+    }
+
+    fn unmap(&mut self, va: u32, len: u32) {
+        self.0.ops.push(MapOp::UnmapTitle(va, len));
     }
 }
 
@@ -109,6 +128,8 @@ impl GuestMem {
                 MapOp::Map(va, pa, len, access) => cpu.map(va, pa, len, access),
                 MapOp::Mmio(va, pa, len) => cpu.map_mmio(va, pa, len),
                 MapOp::Unmap(va, len) => cpu.unmap(va, len),
+                MapOp::MapTitle(va, pa, len, access) => cpu.map_title(va, pa, len, access),
+                MapOp::UnmapTitle(va, len) => cpu.unmap_title(va, len),
             }
         }
         for (pa, len) in self.maps.invalidate.drain(..) {
@@ -456,6 +477,23 @@ impl GuestMem {
     /// Maps a window (an alias of RAM that is not a page's own address).
     pub(crate) fn map_window(&mut self, va: u32, pa: u32, len: u32) -> bool {
         self.space.map_window(&mut self.maps, va, pa, len, Access::ReadWrite).is_ok()
+    }
+
+    /// The title mapped RAM itself: another view of it, as a window is. With
+    /// `pin` the pages stay where they are, as its tables name them.
+    pub(crate) fn map_title(&mut self, va: u32, pa: u32, len: u32, access: Access, pin: bool) {
+        let mut queue = TitleQueue(&mut self.maps);
+        if self.space.map_window(&mut queue, va, pa, len, access).is_err() {
+            return; // not RAM
+        }
+        for page in (pa..pa + len).step_by(PAGE_SIZE as usize).filter(|_| pin) {
+            self.phys.pin(page, true, 0);
+        }
+    }
+
+    /// The title's own mapping of `[va, va + len)` is gone.
+    pub(crate) fn unmap_title(&mut self, va: u32, len: u32) {
+        let _ = self.space.unmap(&mut TitleQueue(&mut self.maps), va, len);
     }
 
     /// Maps device registers.

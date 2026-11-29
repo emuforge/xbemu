@@ -587,6 +587,9 @@ pub(crate) fn thread_main(build_with: Build, booted: &Sender<Result<Booted, Stri
     unmark_guest_thread();
     let calls = machine.as_ref().map_or(0, |m| m.kernel.call_count());
     log::info!(target: "core", "the guest CPU stopped after {calls} kernel calls");
+    if machine.as_ref().is_some_and(|m| m.kernel.tables_edited()) {
+        log::info!(target: "core", "the title changed the processor's own tables");
+    }
     // The bus and the platform (the register-level devices and this
     // thread's reference to the APU), the kernel and the CPU end here.
 }

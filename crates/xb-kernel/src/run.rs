@@ -289,6 +289,9 @@ impl Kernel {
                 self.spin_wait(platform);
                 continue;
             }
+            if let Some(va) = self.paging.fault_address.take() {
+                cpu.set_fault_address(va);
+            }
             self.wake.take();
             let flags = RunFlags { exit_when_interruptible: self.irq_window };
             self.ticker.set_in_guest(true);

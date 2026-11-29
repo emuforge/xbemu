@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use xb_apu::{Apu, ApuHost};
-use xb_cpu::{Access, Bus, Context, Cpu, Exit, Kicker, Mapper, PageProtector, Regs, RunFlags};
+use xb_cpu::{
+    Access, Bus, Context, Cpu, Exit, Kicker, Mapper, PageProtector, Regs, RunFlags, TitleTables,
+};
 use xb_gpu::{CpuRegs, Gpu, GpuHost, MemEvents};
 use xb_kernel::{FrameHold, GuestClock, Handles, RunControl, WakeHandle};
 use xb_mem::{Ram, RelocateHooks, TrackerEvents, WriteTracker};
@@ -170,6 +172,16 @@ impl PageTable {
         }
     }
 
+    fn map(&self, va: u32, pa: u32, len: u32, access: Access) {
+        let flags = PT_PRESENT
+            | match access {
+                Access::None => PT_NOACCESS,
+                Access::Read => 0,
+                Access::ReadWrite => PT_WRITE,
+            };
+        self.set(va, len, |off| (pa + off) | flags);
+    }
+
     fn entry(&self, va: u32) -> u32 {
         self.entries[(va >> PAGE_SHIFT) as usize].load(Ordering::Acquire)
     }
@@ -232,13 +244,7 @@ impl MachineCpu {
 
 impl Mapper for MachineCpu {
     fn map(&mut self, va: u32, pa: u32, len: u32, access: Access) {
-        let flags = PT_PRESENT
-            | match access {
-                Access::None => PT_NOACCESS,
-                Access::Read => 0,
-                Access::ReadWrite => PT_WRITE,
-            };
-        self.shared.table.set(va, len, |off| (pa + off) | flags);
+        self.shared.table.map(va, pa, len, access);
         self.inner.map(va, pa, len, access);
     }
 
@@ -279,6 +285,28 @@ impl Cpu for MachineCpu {
 
     fn set_trap_range(&mut self, va: u32, len: u32) {
         self.inner.set_trap_range(va, len);
+    }
+
+    fn title_tables(&self) -> Option<Arc<dyn TitleTables>> {
+        self.inner.title_tables()
+    }
+
+    fn reset_tables(&mut self) {
+        self.inner.reset_tables();
+    }
+
+    fn set_fault_address(&mut self, va: u32) {
+        self.inner.set_fault_address(va);
+    }
+
+    fn map_title(&mut self, va: u32, pa: u32, len: u32, access: Access) {
+        self.shared.table.map(va, pa, len, access);
+        self.inner.map_title(va, pa, len, access);
+    }
+
+    fn unmap_title(&mut self, va: u32, len: u32) {
+        self.shared.table.set(va, len, |_| 0);
+        self.inner.unmap_title(va, len);
     }
 
     fn invalidate_code(&mut self, pa: u32, len: u32) {

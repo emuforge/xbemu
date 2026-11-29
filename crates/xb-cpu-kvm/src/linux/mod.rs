@@ -36,8 +36,8 @@ pub use self::kick::KICK_SIGNAL_OFFSET;
 use self::kick::KickState;
 use self::ram::{Mmap, PAGE, Protector};
 use self::tables::{
-    COPY_STUB_VA, CR3, DF_STUB_VA, FLUSH_STUB_END, FLUSH_STUB_VA, GDT_LIMIT, GDT_VA, IDT_VA,
-    SEL_CODE, SEL_DATA, SEL_FS, SEL_TSS, STUB_VA, TSS_VA, Tables, Target,
+    COPY_STUB_VA, CR3, DF_STUB_VA, DIRECTORY_PA, FLUSH_STUB_END, FLUSH_STUB_VA, GDT_LIMIT, GDT_VA,
+    IDT_VA, SEL_CODE, SEL_DATA, SEL_FS, SEL_TSS, STUB_VA, TSS_VA, Tables, Target,
 };
 pub use self::tables::{HIDDEN_GPA, HIDDEN_LEN, SYSTEM_VA, SYSTEM_VA_LEN};
 
@@ -51,8 +51,9 @@ const KVM_RUN: libc::c_ulong = 0xAE80;
 /// CR0: protected mode, paging, native x87 errors, and write protection in
 /// ring 0 so read-only mappings hold for the title.
 const CR0: u64 = 0x8001_0033;
-/// CR4: `OSFXSR` and `OSXMMEXCPT`, which SSE needs.
-const CR4: u64 = 0x0000_0600;
+/// CR4: `PSE` for 4 MiB pages (`tables.rs`), and `OSFXSR` and `OSXMMEXCPT`,
+/// which SSE needs.
+const CR4: u64 = 0x0000_0610;
 
 /// EFLAGS resume flag: set in the image the processor pushes for a fault,
 /// clear for a trap or `INT n`.
@@ -127,7 +128,10 @@ impl KvmCpu {
     ///
     /// A description of the KVM or mapping failure.
     pub fn new(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
-        if ram_size == 0 || !ram_size.is_multiple_of(PAGE) || ram_size > HIDDEN_GPA {
+        if ram_size <= DIRECTORY_PA + PAGE
+            || !ram_size.is_multiple_of(PAGE)
+            || ram_size > HIDDEN_GPA
+        {
             return Err(format!("unsupported guest RAM size {ram_size:#x}"));
         }
         let kvm = open_kvm()?;
@@ -142,9 +146,17 @@ impl KvmCpu {
         let protector = Arc::new(Protector::new(Mmap::shared(ram_fd, ram_size as usize)?));
         let tables = Tables::new(ram_size)?;
         let (hidden_ptr, hidden_len) = tables.slot();
+        // RAM on both sides of the page directory, which has a slot of its own
+        // over its page (`tables.rs`).
+        let (directory_ptr, directory_len) = tables.directory_slot();
+        let above = DIRECTORY_PA + PAGE;
+        // SAFETY: `above` is inside the protector's mapping (checked above).
+        let above_ptr = unsafe { protector.slot_ptr().add(above as usize) };
         let slots = [
-            (0u32, 0u64, protector.slot_ptr(), ram_size as usize),
+            (0u32, 0u64, protector.slot_ptr(), DIRECTORY_PA as usize),
             (1, u64::from(HIDDEN_GPA), hidden_ptr, hidden_len),
+            (2, u64::from(DIRECTORY_PA), directory_ptr, directory_len),
+            (3, u64::from(above), above_ptr, (ram_size - above) as usize),
         ];
         for (slot, gpa, ptr, len) in slots {
             let region = kvm_userspace_memory_region {
@@ -222,7 +234,7 @@ impl KvmCpu {
         Ok(Self {
             vcpu,
             vm,
-            slots: 2,
+            slots: 4,
             _kvm: kvm,
             run,
             tables,
@@ -540,7 +552,11 @@ impl KvmCpu {
             Ok(s) => s.cr2 as u32,
             Err(e) => return Some(Exit::Fatal(format!("KVM_GET_SREGS: {e}"))),
         };
-        let pa = match self.tables.lookup(address) {
+        if self.tables.restore_entry(address) {
+            self.census.why(Why::GuestPageFault, false);
+            return None;
+        }
+        let pa = match self.tables.lookup(address, &self.host_view) {
             Target::Ram { pa, .. } => Some(pa | (address & 0xFFF)),
             Target::None | Target::Other => None,
         };
@@ -670,7 +686,7 @@ impl KvmCpu {
             let mut va = op.va;
             let end = op.va.wrapping_add(op.len.max(1) - 1);
             loop {
-                if let Target::Ram { pa, .. } = self.tables.lookup(va) {
+                if let Target::Ram { pa, .. } = self.tables.lookup(va, &self.host_view) {
                     let access = self.protector.access(pa);
                     if access != Access::ReadWrite {
                         return Some((va, pa | (va & 0xFFF), access));
@@ -819,7 +835,7 @@ impl KvmCpu {
     fn emulation_failure(&mut self, bus: &mut dyn Bus) -> Option<Exit> {
         let eip = self.kregs().rip as u32;
         // The emulator cannot fetch code from a page the protector closed.
-        if let Target::Ram { pa, .. } = self.tables.lookup(eip)
+        if let Target::Ram { pa, .. } = self.tables.lookup(eip, &self.host_view)
             && self.protector.access(pa) == Access::None
             && bus.page_fault(eip, Some(pa | (eip & 0xFFF)), false) == FaultAction::Retry
         {
@@ -844,7 +860,7 @@ impl KvmCpu {
         let mut done = 0;
         while done < buf.len() {
             let at = va.wrapping_add(done as u32);
-            let Target::Ram { pa, .. } = self.tables.lookup(at) else {
+            let Target::Ram { pa, .. } = self.tables.lookup(at, &self.host_view) else {
                 return false;
             };
             let in_page = (PAGE - (at & 0xFFF)) as usize;
@@ -961,6 +977,32 @@ impl Cpu for KvmCpu {
     fn set_trap_range(&mut self, va: u32, len: u32) {
         self.tables.set_trap_range(va, len);
     }
+
+    fn title_tables(&self) -> Option<Arc<dyn xb_cpu::TitleTables>> {
+        Some(Arc::new(self.tables.edited()))
+    }
+
+    fn reset_tables(&mut self) {
+        self.tables.reset_directory();
+        // The next run starts with the system page (the IDT, the GDT) and the
+        // control registers as they were at first.
+        self.needs_reset = true;
+    }
+
+    fn set_fault_address(&mut self, va: u32) {
+        let set = self.vcpu.get_sregs().and_then(|mut s| {
+            s.cr2 = u64::from(va);
+            self.vcpu.set_sregs(&s)
+        });
+        if let Err(e) = set {
+            log::error!(target: "cpu", "setting CR2: {e}");
+        }
+    }
+
+    // The processor follows the title's own tables.
+    fn map_title(&mut self, _va: u32, _pa: u32, _len: u32, _access: Access) {}
+
+    fn unmap_title(&mut self, _va: u32, _len: u32) {}
 
     fn invalidate_code(&mut self, _pa: u32, _len: u32) {}
 

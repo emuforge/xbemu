@@ -165,6 +165,160 @@ fn a_prefixed_mmx_instruction_that_differs_from_sse2_still_faults() {
     assert_eq!(ctx.regs.eip, CODE_VA);
 }
 
+/// Maps all of RAM where the kernel does, which the titles that edit their
+/// page tables reach them through.
+fn map_windows(h: &mut Harness) {
+    for window in [testing::CONTIG_VA, 0xF000_0000] {
+        h.cpu.map(window, 0, testing::RAM_SIZE, Access::ReadWrite);
+    }
+}
+
+#[test]
+fn a_title_copies_the_windows_directory_entry_for_another_view_of_ram() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    map_windows(&mut h);
+    h.ram.write_u32(PAGE_A, 0x1234_5678);
+    // As Hitman 2 does it, for the first 4 MiB.
+    h.load(&[
+        0x0F, 0x20, 0xD8, // mov eax, cr3
+        0x25, 0x00, 0xF0, 0xFF, 0xFF, // and eax, 0xfffff000
+        0x0D, 0x00, 0x00, 0x00, 0x80, // or eax, 0x80000000
+        0x8B, 0x88, 0x00, 0x08, 0x00, 0x00, // mov ecx, [eax+0x800]
+        0x83, 0xE1, 0xEF, // and ecx, ~0x10
+        0x89, 0x88, 0x80, 0x00, 0x00, 0x00, // mov [eax+0x80], ecx
+        0x89, 0x88, 0x80, 0x08, 0x00, 0x00, // mov [eax+0x880], ecx
+        0x8B, 0x1E, // mov ebx, [esi]
+        0x89, 0x1F, // mov [edi], ebx
+        0xC3,
+    ]);
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::ESI] = 0x0800_0000 + PAGE_A;
+    ctx.regs.gpr[reg::EDI] = 0x8800_0000 + PAGE_A + 4;
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(ctx.regs.gpr[reg::ECX] & 0xFFC0_0083, 0x83, "4 MiB at 0, present and writable");
+    assert_eq!(h.ram.read_u32(PAGE_A + 4), 0x1234_5678);
+    assert_eq!(h.ram.read_u32(0xF000 + 0x80), 0, "the host's RAM has another page there");
+}
+
+#[test]
+fn a_reset_forgets_the_directory_entries_and_the_handlers_of_a_title() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    map_windows(&mut h);
+    let tables = h.cpu.title_tables().expect("KVM follows a title's tables");
+    assert!(!tables.are_edited() && tables.page_fault_handler().is_none());
+    // As Fable: SIDT, then its own handler in the gate of vector 14, and a
+    // directory entry.
+    h.load(&[
+        0x83, 0xEC, 0x08, // sub esp, 8
+        0x0F, 0x01, 0x0C, 0x24, // sidt [esp]
+        0x8B, 0x44, 0x24, 0x02, // mov eax, [esp+2]
+        0x83, 0xC4, 0x08, // add esp, 8
+        0x66, 0xC7, 0x40, 0x70, 0x34, 0x12, // mov word [eax+0x70], 0x1234
+        0x66, 0xC7, 0x40, 0x76, 0x01, 0x00, // mov word [eax+0x76], 1
+        0x0F, 0x20, 0xD8, // mov eax, cr3
+        0x0D, 0x00, 0x00, 0x00, 0x80, // or eax, 0x80000000
+        0x89, 0x90, 0x00, 0x02, 0x00, 0x00, // mov [eax+0x200], edx
+        0xC3,
+    ]);
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::EDX] = PAGE_A | 3;
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(tables.page_fault_handler(), Some(0x0001_1234));
+    assert_eq!(tables.directory_entry(0x80).map(|e| e & !0x60), Some(PAGE_A | 3));
+    assert!(tables.are_edited());
+
+    h.cpu.reset_tables();
+    h.load(&[0x8B, 0x1E, 0xC3]); // mov ebx, [esi]
+    h.restart(&mut ctx);
+    ctx.regs.gpr[reg::ESI] = testing::UNMAPPED_VA;
+    let exit = h.run(&mut ctx);
+    assert!(matches!(exit, Exit::Exception { vector: 14, .. }), "the backend's gate: {exit:?}");
+    assert!(!tables.are_edited() && tables.directory_entry(0x80).is_none());
+}
+
+#[test]
+fn a_directory_entry_of_the_backend_s_comes_back_when_a_title_clears_it() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    map_windows(&mut h);
+    // Clears the trap range's entry and flushes the TLB. The return goes
+    // there, as Hitman 2's next kernel call did.
+    let entry = 0x8000_F000 + (testing::TRAP_VA >> 22) * 4;
+    let [a, b, c, d] = entry.to_le_bytes();
+    let clear = [0xC7, 0x05, a, b, c, d, 0, 0, 0, 0]; // mov dword [entry], 0
+    let flush = [0x0F, 0x20, 0xD8, 0x0F, 0x22, 0xD8, 0xC3]; // mov eax, cr3; mov cr3, eax
+    h.load(&[&clear[..], &flush[..]].concat());
+    let mut ctx = h.context();
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(ctx.regs.eip, RETURN_VA);
+}
+
+#[test]
+fn a_title_adds_a_page_table_and_sees_it_through_the_self_map() {
+    const TABLE: u32 = testing::PAGE_B;
+    const VIEW: u32 = 0x2000_0000;
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    map_windows(&mut h);
+    h.ram.write_u32(TABLE + 4, PAGE_A | 3); // its second page
+    h.ram.write_u32(PAGE_A, 0xCAFE_F00D);
+    // As Fable does it, through the other window, with the TLB flushed.
+    h.load(&[
+        0x0F, 0x20, 0xD8, // mov eax, cr3
+        0x25, 0x00, 0xF0, 0xFF, 0xFF, // and eax, 0xfffff000
+        0x0D, 0x00, 0x00, 0x00, 0xF0, // or eax, 0xf0000000
+        0x89, 0x90, 0x00, 0x02, 0x00, 0x00, // mov [eax+0x200], edx
+        0x0F, 0x20, 0xD8, // mov eax, cr3
+        0x0F, 0x22, 0xD8, // mov cr3, eax
+        0x8B, 0x1E, // mov ebx, [esi]
+        0x8B, 0x0F, // mov ecx, [edi]
+        0xC3,
+    ]);
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::EDX] = TABLE | 3;
+    ctx.regs.gpr[reg::ESI] = VIEW + 0x1000;
+    ctx.regs.gpr[reg::EDI] = 0xC000_0000 + ((VIEW + 0x1000) >> 12) * 4;
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(ctx.regs.gpr[reg::EBX], 0xCAFE_F00D);
+    assert_eq!(ctx.regs.gpr[reg::ECX] & !0x60, PAGE_A | 3, "its entry, through the self-map");
+
+    // A write-tracking fault through the title's table is found.
+    let seen = testing::tracking_handler(&mut h);
+    h.cpu.protector().protect(PAGE_A, 0x1000, Access::Read);
+    h.load(&[0x89, 0x1E, 0xC3]); // mov [esi], ebx
+    h.restart(&mut ctx);
+    ctx.regs.gpr[reg::ESI] = VIEW + 0x1000;
+    ctx.regs.gpr[reg::EBX] = 7;
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(h.ram.read_u32(PAGE_A), 7);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen, [(Some(PAGE_A), true)]);
+}
+
+#[test]
+fn a_page_taken_from_the_window_is_gone_though_the_rest_was_one_entry() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    map_windows(&mut h);
+    h.load(&[0x8B, 0x1E, 0x8B, 0x0F, 0xC3]); // mov ebx, [esi]; mov ecx, [edi]
+    h.ram.write_u32(PAGE_A, 5);
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::ESI] = testing::CONTIG_VA + PAGE_A;
+    ctx.regs.gpr[reg::EDI] = testing::CONTIG_VA + PAGE_A;
+    h.run_to_return(&mut ctx).unwrap();
+    assert_eq!(ctx.regs.gpr[reg::EBX], 5);
+
+    h.cpu.unmap(testing::CONTIG_VA + PAGE_A, 0x1000);
+    h.restart(&mut ctx);
+    ctx.regs.gpr[reg::ESI] = testing::CONTIG_VA + PAGE_A + 0x1000;
+    ctx.regs.gpr[reg::EDI] = testing::CONTIG_VA + PAGE_A;
+    let gone = Exit::Exception { vector: 14, error_code: 0, address: testing::CONTIG_VA + PAGE_A };
+    assert_eq!(h.run(&mut ctx), gone);
+    assert_eq!(ctx.regs.eip, CODE_VA + 2, "the page beside it is still there");
+}
+
 #[test]
 fn reloading_fs_keeps_the_base() {
     let Some((mut cpu, ram)) = machine() else { return };
@@ -260,6 +414,45 @@ fn kicks_are_never_lost_or_duplicated_under_load() {
     other.join().unwrap();
     let (sent, seen) = (kicks.load(Ordering::SeqCst), acked.load(Ordering::SeqCst));
     assert!(sent == seen || sent == seen + 1, "sent {sent} kicks, saw {seen}");
+}
+
+#[test]
+fn a_kick_while_a_stub_runs_still_ends_the_run() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    h.load(snippets::SPIN);
+    let mut ctx = h.context();
+    let kicker = h.cpu.kicker();
+    let (go, round) = std::sync::mpsc::channel::<u32>();
+    let (late, saved) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        // At a moment a little later each round, so that some kicks come
+        // while the TLB is flushed. One that is lost is made up for, so that
+        // the test fails instead of going on forever.
+        while let Ok(n) = round.recv() {
+            for _ in 0..n % 4000 {
+                std::hint::spin_loop();
+            }
+            kicker.kick();
+            if saved.recv_timeout(Duration::from_secs(2)).is_err() {
+                kicker.kick();
+                return Some(n);
+            }
+        }
+        None
+    });
+    for n in 0..4000 {
+        // A mapping that changes: the next run starts with a flush.
+        let page = if n % 2 == 0 { PAGE_A } else { testing::PAGE_B };
+        h.cpu.map(testing::UNMAPPED_VA, page, 0x1000, Access::ReadWrite);
+        if go.send(n).is_err() {
+            break;
+        }
+        assert_eq!(h.cpu.run(&mut ctx, &mut h.bus, RunFlags::default()), Exit::Kicked);
+        let _ = late.send(());
+    }
+    drop(go);
+    assert_eq!(other.join().unwrap(), None, "a kick was lost in this round");
 }
 
 #[test]
@@ -422,45 +615,6 @@ fn an_exception_frame_can_be_pushed_onto_a_protected_stack_page() {
     assert_eq!(ctx.regs.eip, CODE_VA + 9);
     assert_eq!(ctx.regs.gpr[reg::ESP], STACK_TOP - 16);
     assert_eq!(faults_of(&seen), [(Some(stack_page), true)]);
-}
-
-#[test]
-fn a_kick_while_a_stub_runs_still_ends_the_run() {
-    let Some((mut cpu, ram)) = machine() else { return };
-    let mut h = Harness::new(&mut cpu, ram);
-    h.load(snippets::SPIN);
-    let mut ctx = h.context();
-    let kicker = h.cpu.kicker();
-    let (go, round) = std::sync::mpsc::channel::<u32>();
-    let (late, saved) = std::sync::mpsc::channel::<()>();
-    let other = std::thread::spawn(move || {
-        // At a moment a little later each round, so that some kicks come
-        // while the TLB is flushed. One that is lost is made up for, so that
-        // the test fails instead of going on forever.
-        while let Ok(n) = round.recv() {
-            for _ in 0..n % 4000 {
-                std::hint::spin_loop();
-            }
-            kicker.kick();
-            if saved.recv_timeout(Duration::from_secs(2)).is_err() {
-                kicker.kick();
-                return Some(n);
-            }
-        }
-        None
-    });
-    for n in 0..4000 {
-        // A mapping that changes: the next run starts with a flush.
-        let page = if n % 2 == 0 { PAGE_A } else { testing::PAGE_B };
-        h.cpu.map(testing::UNMAPPED_VA, page, 0x1000, Access::ReadWrite);
-        if go.send(n).is_err() {
-            break;
-        }
-        assert_eq!(h.cpu.run(&mut ctx, &mut h.bus, RunFlags::default()), Exit::Kicked);
-        let _ = late.send(());
-    }
-    drop(go);
-    assert_eq!(other.join().unwrap(), None, "a kick was lost in this round");
 }
 
 #[test]
