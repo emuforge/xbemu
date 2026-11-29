@@ -1373,9 +1373,16 @@ fn completion_rules_follow_the_handle_and_the_drive() {
     let hdd =
         |opts| open(&fs, &format!(r"{Z}\c.bin"), RW, CreateDisposition::Open, opts).unwrap().0;
     let (cached, direct, sync) = (hdd(0), hdd(options::FILE_NO_INTERMEDIATE_BUFFERING), hdd(SYNC));
-    assert!(!cached.read_completes_in_cache(0, 12));
-    // Through the cache: pends only with an event or APC; writes never (Breakdown).
-    assert!(cached.read_pends(0, 12, true) && !cached.read_pends(0, 12, false));
+    // Part of a sector comes from the cache, in the call, here too (Memorick)...
+    assert!(cached.read_completes_in_cache(0, 12));
+    assert!(cached.read_completes_in_cache(0x4EBCCD, 1_057_119));
+    assert!(!cached.read_pends(0, 12, true));
+    // ...and no whole sector or read past the cache does.
+    assert!(!cached.read_completes_in_cache(512, 1024));
+    assert!(!direct.read_completes_in_cache(0, 12));
+    // Whole sectors on a handle with the cache: pends only with an event or
+    // APC; writes never (Breakdown).
+    assert!(cached.read_pends(0, 512, true) && !cached.read_pends(0, 512, false));
     assert!(!cached.write_pends());
     // Past the cache: reads and writes pend (Sniper Elite).
     assert!(direct.no_buffering() && direct.read_pends(0, 512, false) && direct.write_pends());

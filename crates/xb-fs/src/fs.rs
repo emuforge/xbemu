@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::disc::{DISC_SECTOR, DiscTree, DiscVolume};
-use crate::host::{HostDisk, PARTITION_NUMBERS};
+use crate::host::{HDD_SECTOR, HostDisk, PARTITION_NUMBERS};
 use crate::ioctl::{Control, device_control};
 use crate::lock;
 use crate::name::{FATX_MAX_NAME, wildcard_match};
@@ -1102,14 +1102,20 @@ impl File {
 
     /// A read of `len` bytes at `offset` goes through the file system's
     /// cache, which reads in the caller's thread: it completes in the call,
-    /// overlapped or not. That is a disc read of part of a sector; only whole
-    /// sectors go to the drive. Wreckless reads a 12-byte header overlapped
-    /// and hangs if that read pends.
+    /// overlapped or not. That is a read of part of a sector; only whole
+    /// sectors go to a drive. Wreckless reads a 12-byte header from the disc
+    /// overlapped and hangs if that read pends. Memorick reads its level pack
+    /// from the cache drive in 11 parts that begin and end inside sectors.
+    /// If they pend, it waits for each on the file handle, which any of them
+    /// signals, and frees buffers that the drive still writes to.
     #[must_use]
     pub fn read_completes_in_cache(&self, offset: u64, len: u32) -> bool {
-        self.kind == DeviceKind::Disc
-            && !self.node.is_volume()
-            && (offset | u64::from(len)) & u64::from(DISC_SECTOR - 1) != 0
+        let sector = match self.kind {
+            DeviceKind::Disc if !self.node.is_volume() => DISC_SECTOR,
+            DeviceKind::HardDisk if self.is_hard_disk_file() && !self.no_buffering => HDD_SECTOR,
+            _ => return false,
+        };
+        (offset | u64::from(len)) & u64::from(sector - 1) != 0
     }
 
     /// A successful read of `len` bytes at `offset` returns `STATUS_PENDING`
