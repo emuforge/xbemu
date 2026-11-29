@@ -115,11 +115,16 @@ pub struct Nv2a<D: Decoder, C: Clock> {
     pub(crate) decoder: D,
     pub(crate) clock: C,
     irq: Arc<IrqHub>,
+    ram_size: u32,
     /// Makes "look at the registers, set the line" one step. The vblank and
     /// alarm threads, the decoder (a trap) and the guest (its handler
     /// clearing what it handled) each change a register and then evaluate the
     /// line; done apart, a line could be left low with an interrupt pending.
     irq_mu: Mutex<()>,
+    /// Held while the vblank thread calls into the decoder, and while the
+    /// decoder stops for a restart: a kick to one being torn down would use
+    /// a semaphore that is gone.
+    decoder_mu: Mutex<()>,
     /// The renderer consumes channel 0's FIFO.
     pub(crate) pbmode: AtomicBool,
     dac: Mutex<Dac>,
@@ -168,14 +173,15 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
     /// identification and `ram_size` bytes of memory.
     pub fn new(irq: Arc<IrqHub>, decoder: D, clock: C, ram_size: u32) -> Self {
         let regs = RegFile::new();
-        regs.store(reg::PMC_BOOT_0, 0x02A0_00A1);
-        regs.store(reg::PFB_CSTATUS, ram_size);
+        Self::power_on(&regs, ram_size);
         Self {
             regs,
             decoder,
             clock,
             irq,
+            ram_size,
             irq_mu: Mutex::new(()),
+            decoder_mu: Mutex::new(()),
             pbmode: AtomicBool::new(false),
             dac: Mutex::new(Dac { index: 0, comp: 0, rgb: [[0; 256]; 3] }),
             vblanks: AtomicU64::new(0),
@@ -206,6 +212,38 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
             pause_cv: Condvar::new(),
             stop: AtomicBool::new(false),
         }
+    }
+
+    /// The machine's RAM in bytes.
+    pub fn ram_size(&self) -> u32 {
+        self.ram_size
+    }
+
+    /// The registers that are not zero at power-on.
+    fn power_on(regs: &RegFile, ram_size: u32) {
+        regs.store(reg::PMC_BOOT_0, 0x02A0_00A1);
+        regs.store(reg::PFB_CSTATUS, ram_size);
+    }
+
+    /// The console restarts: `stop` ends the decoder, with the vertical
+    /// blank held off it, and everything the title set is as in a new front
+    /// end. The vblanks go on and keep their count, and the display's vsyncs
+    /// stay, as they are the host's. Call with the guest stopped. Returns
+    /// what `stop` does.
+    pub fn restart<T>(&self, stop: impl FnOnce() -> T) -> T {
+        let _held_off = lock(&self.decoder_mu);
+        let done = stop();
+        self.pbmode.store(false, Ordering::Release);
+        self.regs.clear();
+        Self::power_on(&self.regs, self.ram_size);
+        *lock(&self.dac) = Dac { index: 0, comp: 0, rgb: [[0; 256]; 3] };
+        *lock(&self.alarm) = Alarm { armed: false, rearm: true, due: 0 };
+        self.set_refresh(60);
+        self.set_av_mode(0);
+        self.set_av_title(0);
+        self.refresh_fifo();
+        self.update_irq();
+        done
     }
 
     // ---- the interrupt line ----
@@ -777,9 +815,12 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
         self.regs.fetch_or(reg::PCRTC_INTR_0, reg::PCRTC_VBLANK);
         self.vblanks.fetch_add(1, Ordering::Relaxed);
         self.update_irq();
-        if self.pb_mode() {
-            // The scanout shows the memory, flipped or not.
-            self.decoder.vblank();
+        {
+            let _not_restarting = lock(&self.decoder_mu);
+            if self.pb_mode() {
+                // The scanout shows the memory, flipped or not.
+                self.decoder.vblank();
+            }
         }
         let step = if due > prev { due - prev } else { self.frame_ns.load(Ordering::Relaxed) };
         self.late_skip(due, step)

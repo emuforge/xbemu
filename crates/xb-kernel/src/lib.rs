@@ -53,7 +53,9 @@ mod tests;
 pub use clock::{GuestClock, HoldEnd, HoldStats, RunControl, WakeHandle};
 pub use frame::FrameHold;
 pub use io::{DiskFile, DiskHash, DiskState, disk_hash_name};
-pub use kernel::{InitError, KERNEL_PA, KERNEL_VA, Kernel, KernelConfig, TRAP_LEN, TRAP_VA};
+pub use kernel::{
+    Handles, InitError, KERNEL_PA, KERNEL_VA, Kernel, KernelConfig, TRAP_LEN, TRAP_VA,
+};
 pub use loader::{BootError, BootInfo, BootOptions, Persisted, ram_size_for};
 pub use platform::{DisplayMode, NullPlatform, Platform};
 pub use run::{AvPack, ConsoleConfig, FatalReport, RunOutcome, TitleExit, video};

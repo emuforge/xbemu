@@ -22,6 +22,7 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | Input | up to four gamepads; the keyboard plays port 1. On macOS pads are read through Apple's GameController framework; an Xbox pad rumbles over Bluetooth but not on USB, where macOS does not pass rumble on |
 | In-game menu | Guide button, F1 or Escape; pauses the title; settings are saved |
 | Savestates | ten slots a title, with pictures; a title can start from one (`--state`) |
+| Restarts | a title restarts into another of its executables, or its own, in the same process (`XLaunchNewImage`), with its launch data, the memory it keeps and what else it left in RAM |
 | Disc speed | console speed or fast loading, switchable while a title runs |
 | Compatibility lab | titles run without a window, a whole collection unattended or one driven live, and made into published results (`apps/xbemu-lab/README.md`). Replaying a recorded route is experimental. Live sessions need a Unix host |
 | Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; `host_performance = false` in `settings.txt` leaves the host as it is set |
@@ -46,14 +47,18 @@ that people have watched:
 - Pad input is read while the window is unfocused.
 - Widescreen and the CPU backend apply at the next boot; the other settings
   apply while a title runs.
-- A title that relaunches, into another executable or its own, ends the
-  session.
-- One title a process: the renderer and the APU cannot be torn down and
-  started again.
+- A title that does nothing but restart is ended: after eight restarts in a
+  row that each come within three seconds and without a picture, the next one
+  ends the session. One that shows pictures is left to go on.
+- One disc a process. A title restarts into any of its executables in the same
+  process, but the renderer cannot be torn down, and the amount of RAM is the
+  first executable's. The menu's Reset starts a new process.
 - `--frames` and `--screenshot-at` count window refreshes, not the title's
   frames.
 - A savestate holds the title's cache partitions but not its saved games
-  nor the console's stored settings. A state from a build that laid the
+  nor the console's stored settings. It names the executable it is of, which is
+  booted first when another one runs; all of a disc's are kept under the title
+  that the disc boots into. A state from a build that laid the
   console's memory out differently is refused with a message.
 - The guest RAM import into Vulkan is used on Intel integrated GPUs only;
   other GPUs take a copy.
@@ -90,7 +95,7 @@ that are known: the rest of the list has not been checked point by point.
 | 3. Steps aside | there is no mode with the menu off and a front end in charge |
 | 4. Button mapping | it is fixed, and is the app's own |
 | 5. The base and settings | the base is xbemu's own features, apart from button mapping (4). Its settings are not a list of data that a front end can read. Widescreen applies at the next boot |
-| 6. Loading again | one title a process |
+| 6. Loading again | one disc a process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
 | 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |
 | 9. Tested in every mode | there is only one mode to test |

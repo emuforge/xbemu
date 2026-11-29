@@ -125,8 +125,9 @@ pub enum CoreState {
     ResetRequested,
     /// The title ended on its own (returned to the dashboard, rebooted).
     Exited,
-    /// The title asked for another executable, at this guest path, which is
-    /// not supported yet: the session is over.
+    /// The title did nothing but restart, over and over, last into this
+    /// guest path: the session is over. Other restarts go on by themselves
+    /// ([`Counters::restarts`]).
     Relaunched(String),
     /// The title cannot continue; the text says why.
     Fatal(String),
@@ -163,6 +164,8 @@ pub struct Counters {
     pub flips: u64,
     /// Host time the guest CPU's thread has run, nanoseconds.
     pub guest_cpu_ns: u64,
+    /// Times the title restarted into an executable, its own or another.
+    pub restarts: u32,
 }
 
 /// What the overlay texture holds now.
@@ -503,6 +506,8 @@ impl Core {
             return;
         }
         log::info!(target: "core", "settings changed: {}", describe_change(&old, &new));
+        // First: a restart reads them for the APU and the drives it makes.
+        *lock(&self.shared.settings) = new.clone();
         if let Some(gpu) = self.gpu() {
             gpu.apply_settings(&new);
             // The frame rate is the core's overlay, not the presenter's.
@@ -1191,6 +1196,7 @@ impl Core {
         Counters {
             flips: self.gpu().map_or(0, |g| g.stats().flips),
             guest_cpu_ns: machine::guest_thread_cpu_ns(),
+            restarts: self.shared.restarts.load(Ordering::Relaxed),
         }
     }
 

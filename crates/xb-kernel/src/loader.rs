@@ -77,13 +77,16 @@ pub struct BootOptions {
 
 /// Memory a title keeps across a quick reboot into another XBE
 /// (`MmPersistContiguousMemory`: Direct3D's saved display) and the address
-/// it left with `AvSetSavedDataAddress`.
+/// it left with `AvSetSavedDataAddress`, with all of RAM as it left it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Persisted {
     /// The kept ranges: physical address and bytes.
     pub ranges: Vec<(u32, Vec<u8>)>,
     /// `AvSetSavedDataAddress`'s address (0: none).
     pub av_saved: u32,
+    /// RAM as the title left it: its contiguous memory is not cleared for
+    /// the next one. Empty: every block starts as zeros.
+    pub ram: Vec<u8>,
 }
 
 /// The title could not be started.
@@ -155,20 +158,16 @@ pub fn ram_size_for(disc: Option<&Arc<dyn BlockSource>>) -> u32 {
 
 impl Kernel {
     /// After [`crate::RunOutcome::Exit`] with [`crate::TitleExit::Relaunch`]:
-    /// what the title kept for the next one, to pass in its
+    /// what the title leaves for the next one, to pass in its
     /// [`BootOptions::persisted`]. The machine first has the GPU write its
-    /// images of those ranges back to RAM (the ranges are
-    /// `MmPersistContiguousMemory`'s).
+    /// images back to RAM, and clears RAM before the next boot.
     #[must_use]
     pub fn persisted(&self) -> Persisted {
-        Persisted { ranges: self.mm_keep_collect(), av_saved: self.ex.av_saved }
-    }
-
-    /// The physical ranges [`Kernel::persisted`] will collect: address and
-    /// length.
-    #[must_use]
-    pub fn persisted_ranges(&self) -> Vec<(u32, u32)> {
-        self.mm_kept()
+        Persisted {
+            ranges: self.mm_keep_collect(),
+            av_saved: self.ex.av_saved,
+            ram: self.gm.all_ram(),
+        }
     }
 
     /// A guest stub for an xbdm.dll export a development build imports (the
@@ -417,9 +416,10 @@ impl Kernel {
         self.io_mount(opts.disc.clone(), &opts.hdd_root).map_err(BootError)?;
         // the last title's kept memory (D3D's saved display), where it was,
         // before anything else takes those pages
-        if let Some(p) = &opts.persisted {
+        if let Some(p) = opts.persisted {
             self.mm_keep_restore(&p.ranges);
             self.ex.av_saved = p.av_saved;
+            self.mm_last_ram(&p.ram);
         }
 
         // A relaunch (XLaunchNewImage): the XBE the launch data page names,

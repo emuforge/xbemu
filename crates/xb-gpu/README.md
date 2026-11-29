@@ -26,6 +26,12 @@ vendored code.
   teardown. `Gpu::new` fails the second time. `Gpu::shutdown` stops decoding,
   the timers and presentation and saves the shader caches; the Vulkan device
   stays until the process exits.
+- **Titles can follow each other in one `Gpu`.** `Gpu::write_back` puts what
+  the GPU drew in guest memory, `Gpu::title_stop` ends the decoder and sets the
+  registers as at power-on, and `Gpu::title_start` takes the next title. The
+  vblank thread goes on, so it calls the decoder under `decoder_mu`, which a
+  stop holds. The shader caches stay the first title's: what the later ones
+  add is prepared at its next start.
 - The RAM pointer given to `Gpu::new` and the `GpuHost` stay in use for the
   life of the process.
 - All foreign functions are declared in `src/ffi.rs`: what Rust calls in C,

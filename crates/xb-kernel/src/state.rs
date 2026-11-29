@@ -29,6 +29,13 @@ pub const STATE_LAYOUT: u32 = 1;
 /// The interrupt lines, for the hub's part.
 const LINES: [Irq; 7] = [Irq::Timer, Irq::Usb0, Irq::Gpu, Irq::Nic, Irq::Apu, Irq::Aci, Irq::Usb1];
 
+/// FNV-1a of `words`.
+fn layout_hash(words: impl Iterator<Item = u32>) -> u64 {
+    words
+        .flat_map(u32::to_le_bytes)
+        .fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
 impl Kernel {
     /// The identity of what this boot made that a state does not hold and
     /// its guest memory points into: [`STATE_LAYOUT`] and the addresses of
@@ -39,16 +46,23 @@ impl Kernel {
     /// running them into the ground.
     #[must_use]
     pub fn state_layout(&self) -> u64 {
-        let words = [STATE_LAYOUT, self.kpcr_va, self.gdt_va, self.tss_va]
+        layout_hash(self.kernel_words().chain([self.title.base, self.title.image_size]))
+    }
+
+    /// The part of [`Kernel::state_layout`] that is the same whichever XBE
+    /// runs: whether a state could load here once its XBE was booted.
+    #[must_use]
+    pub fn state_kernel_layout(&self) -> u64 {
+        layout_hash(self.kernel_words())
+    }
+
+    fn kernel_words(&self) -> impl Iterator<Item = u32> + '_ {
+        [STATE_LAYOUT, self.kpcr_va, self.gdt_va, self.tss_va]
             .into_iter()
             .chain(self.tramp_va.iter().copied())
             .chain(self.data_va.iter().copied())
             .chain(self.type_va.iter().copied())
             .chain([self.pool.first().0, self.pool.first().1])
-            .chain([self.title.base, self.title.image_size]);
-        words.flat_map(u32::to_le_bytes).fold(0xCBF2_9CE4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
-        })
     }
 
     /// Saves the kernel, or replaces it with the stream's. Call at a pause,
@@ -56,6 +70,9 @@ impl Kernel {
     /// brings the CPU up to date ([`Kernel::sync_cpu`]).
     pub fn state(&mut self, io: &mut StateIo) {
         let loading = io.loading();
+        if loading {
+            self.mm_last_ram_drop();
+        }
         io.section(*b"VM  ", 1, |io, _| {
             self.gm.state(io);
         });

@@ -392,6 +392,15 @@ impl WriteTracker {
         });
     }
 
+    /// Every page dirty, untracked and open again, as in a new tracker: the
+    /// console restarts and RAM is another title's. No event is sent, so the
+    /// consumer must have let go of the pages (its images over them are
+    /// worth nothing from here on).
+    pub fn reset(&self) {
+        self.transition(0..self.state.len(), false, |_| Some(0));
+        self.spurious.store(0, Ordering::Relaxed);
+    }
+
     /// A page's clean bit dropped and its access restored, after a first
     /// write.
     fn make_dirty(&self, page: usize) {
@@ -1089,5 +1098,19 @@ mod tests {
             assert_protection_matches(&t, &prot);
         }
         t.set_events(None);
+    }
+
+    #[test]
+    fn a_reset_opens_every_page_and_reports_it_written() {
+        let prot = Arc::new(MockProtector::new(4 * P));
+        let t = WriteTracker::new(4 * P, prot.clone());
+        t.test_and_clear(0, 3 * P);
+        t.landed(P, P);
+        t.noaccess(2 * P, 2 * P, true);
+        t.reset();
+        for pa in (0..4 * P).step_by(P as usize) {
+            assert!(t.open(pa) && t.dirty(pa) && !t.has_noaccess(pa));
+        }
+        assert_protection_matches(&t, &prot);
     }
 }

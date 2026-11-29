@@ -8,15 +8,20 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use xb_apu::{Apu, ApuOptions, AudioSink, GuestRam};
 use xb_cpu::Cpu;
 use xb_devices::{Aci, Nic, Ohci, PadPorts, Ports};
 use xb_formats::block::BlockSource;
-use xb_gpu::{Gpu, GpuConfig, SurfaceProvider};
-use xb_kernel::{BootOptions, ConsoleConfig, Kernel, KernelConfig, RunOutcome, TitleExit};
+use xb_gpu::{Gpu, GpuConfig, MemEvents, SurfaceProvider};
+use xb_kernel::{
+    BootInfo, BootOptions, ConsoleConfig, Handles, Kernel, KernelConfig, Persisted, RunOutcome,
+    TitleExit,
+};
 use xb_mem::{Ram, WriteTracker};
 use xb_types::irq::IrqHub;
 use xb_types::mem::PhysMem;
@@ -24,8 +29,8 @@ use xb_types::settings::{CpuBackend, Settings};
 
 use crate::bus::{Devices, MISC_BASE, MachineBus, MachinePlatform};
 use crate::machine::{
-    CpuShared, KernelHandles, MachineCpu, Phase, Relocate, Shared, ToRenderer, lock,
-    mark_guest_thread, unmark_guest_thread,
+    CpuShared, MachineCpu, Phase, Relocate, Shared, ToRenderer, lock, mark_guest_thread,
+    unmark_guest_thread,
 };
 
 /// The end of the device windows the machine maps: the KVM backend keeps the
@@ -96,16 +101,74 @@ fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
     }
 }
 
-/// The machine as the guest-CPU thread holds it.
-pub(crate) struct Machine {
+/// What stays when the console restarts into another XBE: the CPU backend,
+/// the renderer (a process can create it once) and what `Shared` holds, with
+/// what is needed to boot again.
+pub(crate) struct Hardware {
     pub(crate) shared: Arc<Shared>,
     pub(crate) cpu: MachineCpu,
+    handles: Handles,
+    /// The renderer's callbacks, for the kernel's page moves.
+    renderer_events: Arc<OnceLock<MemEvents>>,
+    console: ConsoleConfig,
+    disc: Arc<dyn BlockSource>,
+    hdd_root: PathBuf,
+    audio: Arc<dyn AudioSink>,
+    pads: PadPorts,
+    /// The title the disc boots into, whatever XBE of it runs later: its
+    /// savestates are kept under this one.
+    pub(crate) title_id: u32,
+    pub(crate) title: String,
+    /// The XBE the disc boots into, as the kernel named it.
+    pub(crate) first_xbe: String,
+}
+
+/// The machine as the guest-CPU thread holds it: the hardware, and what is
+/// made anew for each XBE.
+pub(crate) struct Machine {
+    pub(crate) hw: Hardware,
     pub(crate) kernel: Kernel,
     pub(crate) bus: MachineBus,
     platform: MachinePlatform,
-    /// The running title, for a savestate's header.
-    pub(crate) title_id: u32,
-    pub(crate) title: String,
+    /// The XBE that runs, as the kernel named it.
+    pub(crate) xbe: String,
+    started: Instant,
+    /// The pictures shown before this XBE.
+    flips: u64,
+    restarts: Restarts,
+}
+
+/// What a restart boots.
+pub(crate) enum Next {
+    /// The XBE a title's launch data page names, with the page and what the
+    /// title left in memory.
+    Launch(Vec<u8>),
+    /// This XBE, for a savestate of it to be loaded over.
+    State(String),
+}
+
+/// A title that restarts within this, without a picture, does so at once.
+const AT_ONCE: Duration = Duration::from_secs(3);
+
+/// The restarts at once, one after the other, that are still taken. Titles
+/// chain a launcher or two; one that goes on like this does not get anywhere.
+const MAX_AT_ONCE: u32 = 8;
+
+/// Counts a title's restarts at once, to end one that does nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Restarts {
+    at_once: u32,
+}
+
+impl Restarts {
+    /// The XBE restarts after it ran for `ran`. False if it is to end. One
+    /// that showed a picture is getting somewhere, however soon it
+    /// restarts: a player who presses a button at once in each menu of Halo
+    /// 2's map pack goes back and forth between two executables.
+    fn allow(&mut self, ran: Duration, showed: bool) -> bool {
+        self.at_once = if ran < AT_ONCE && !showed { self.at_once + 1 } else { 0 };
+        self.at_once <= MAX_AT_ONCE
+    }
 }
 
 /// Overrides `Settings::fast_disc` for this run: `console` (reads take the
@@ -137,27 +200,16 @@ pub(crate) fn disc_speed_forced() -> bool {
     std::env::var(DISC_SPEED_ENV).is_ok_and(|text| xb_fs::TimingMode::from_name(&text).is_some())
 }
 
-fn build(b: Build) -> Result<(Machine, Booted), String> {
+/// Makes the hardware. Nothing is booted yet.
+fn hardware(b: Build) -> Result<Hardware, String> {
     let ram = b.ram;
     let cpu_shared = Arc::new(CpuShared::new());
     let mut cpu = MachineCpu::new(make_cpu(b.settings.cpu, &ram)?, cpu_shared.clone());
-    let backend = cpu.name();
     let tracker = Arc::new(WriteTracker::new(ram.size(), cpu.protector()));
     let hub = Arc::new(IrqHub::new());
-
-    let renderer_events = Arc::new(OnceLock::new());
-    let mut cfg = KernelConfig::new(ram.clone(), hub.clone());
-    // XBEMU_WAIT_LOOPS=off (to compare): the title's wait loops run as guest code.
-    cfg.wait_loops = std::env::var("XBEMU_WAIT_LOOPS").as_deref() != Ok("off");
-    cfg.tracker = Some(tracker.clone());
-    cfg.relocate_hooks =
-        Box::new(Relocate { tracker: tracker.clone(), events: renderer_events.clone() });
-    cfg.console = ConsoleConfig::from_settings(&b.settings);
-    cfg.console.device_timing = disc_speed_from_env().or(Some(disc_speed(b.settings.fast_disc)));
-    let mut kernel = Kernel::new(cfg, &mut cpu).map_err(|e| format!("the kernel: {e}"))?;
-    let wake = kernel.wake_handle();
+    let handles = Handles::default();
     hub.set_kick(Box::new({
-        let wake = wake.clone();
+        let wake = handles.wake.clone();
         move || wake.wake()
     }));
     let shared = Arc::new(Shared::new(
@@ -165,17 +217,13 @@ fn build(b: Build) -> Result<(Machine, Booted), String> {
         tracker.clone(),
         cpu_shared,
         hub.clone(),
-        KernelHandles {
-            clock: kernel.clock(),
-            wake,
-            control: kernel.control(),
-            frame: kernel.frame_hold(),
-        },
+        handles.clone(),
+        b.settings.clone(),
     ));
 
     // The renderer keeps the RAM mapping for the rest of the process; this
     // handle is never dropped so the mapping never goes.
-    let forever: &'static Ram = Box::leak(Box::new(ram.clone()));
+    let forever: &'static Ram = Box::leak(Box::new(ram));
     let mut gpu_cfg = GpuConfig::from_settings(&b.settings, &b.cache_dir);
     // The frame rate is drawn by the core's own overlay (`xb-menu`).
     gpu_cfg.show_fps = false;
@@ -184,58 +232,17 @@ fn build(b: Build) -> Result<(Machine, Booted), String> {
     // thread until the process ends; the mapping is shared memory, which
     // tolerates the renderer's accesses racing with the guest's.
     let gpu = unsafe {
-        Gpu::new(
-            shared.clone(),
-            forever.as_ptr(),
-            forever.size(),
-            hub.clone(),
-            gpu_cfg,
-            Some(b.surface),
-        )
+        Gpu::new(shared.clone(), forever.as_ptr(), forever.size(), hub, gpu_cfg, Some(b.surface))
     }
     .map_err(|e| format!("the GPU: {e}"))?;
     let events = gpu.mem_events();
+    let renderer_events = Arc::new(OnceLock::new());
     let _ = renderer_events.set(events);
     tracker.set_events(Some(Arc::new(ToRenderer(events))));
     if shared.gpu.set(gpu).is_err() {
         return Err("the GPU exists twice".into());
     }
     let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
-
-    let options =
-        ApuOptions { volume: f32::from(b.settings.volume) / 100.0, ..ApuOptions::default() };
-    // SAFETY: the pointer is the RAM mapping's, valid for `size` bytes and
-    // page aligned; `shared` holds a `Ram` handle for as long as the APU
-    // (which `Core::shutdown` drops before it lets go of `shared`) exists.
-    let guest_ram = unsafe { GuestRam::new(ram.as_ptr(), ram.size()) };
-    let apu = Arc::new(
-        Apu::new(guest_ram, hub.clone(), shared.clone(), b.audio, &options)
-            .map_err(|e| format!("the APU: {e}"))?,
-    );
-    *lock(&shared.apu) = Some(apu.clone());
-
-    let mem: Arc<dyn PhysMem> = Arc::new(ram.clone());
-    let clock = {
-        let clock = kernel.clock();
-        Arc::new(move || clock.now_ns())
-    };
-    let dev = Rc::new(RefCell::new(Devices::new(
-        Ohci::new(mem.clone(), hub.clone(), clock.clone(), b.pads),
-        Aci::new(mem, hub.clone()),
-        Nic::new(hub),
-        Ports::new(clock, shared.clone()),
-    )));
-
-    // The device windows, identity mapped: the NV2A, and above it one run
-    // for the APU, AC'97, USB and NIC with the catch-all register file
-    // between them, as the reference registers them.
-    for (base, len) in
-        [(xb_gpu::NV2A_MMIO_BASE, xb_gpu::NV2A_MMIO_SIZE), (MISC_BASE, DEVICE_END - MISC_BASE)]
-    {
-        if !kernel.map_device(base, base, len) {
-            return Err(format!("the device window at {base:08x} cannot be mapped"));
-        }
-    }
 
     // Registers whose reads are plain memory are read by the guest without
     // leaving it, where the backend can do that.
@@ -251,74 +258,262 @@ fn build(b: Build) -> Result<(Machine, Booted), String> {
         log::info!(target: "core", "register reads without an exit: {n} NV2A ranges, {} KiB", bytes >> 10);
     }
 
-    let info = kernel
-        .boot(
-            &mut cpu,
-            BootOptions { disc: Some(b.disc), hdd_root: b.hdd_root, ..BootOptions::default() },
-        )
-        .map_err(|e| e.0)?;
-    if !info.unimplemented.is_empty() {
-        log::info!(target: "core", "the title imports {} kernel functions that are not implemented: {}",
-            info.unimplemented.len(), info.unimplemented.join(", "));
-    }
-    // The renderer reads the XBE's headers through the page table.
-    kernel.sync_cpu(&mut cpu);
-    gpu.title_start().map_err(|e| format!("the renderer: {e}"))?;
-    apu.start();
-    log::info!(
-        target: "core",
-        "booted '{}' ({:08x}) from {}: entry {:08x}, {} MiB of RAM, {backend} CPU",
-        info.title_name, info.title_id, info.xbe_path, info.entry, ram.size() >> 20
-    );
-
-    let booted = Booted {
-        shared: shared.clone(),
-        title: info.title_name,
-        title_id: info.title_id,
-        cpu_backend: backend,
-    };
-    let bus = MachineBus::new(shared.clone(), apu.clone(), dev.clone());
-    let platform = MachinePlatform::new(shared.clone(), apu, dev);
-    let (title_id, title) = (booted.title_id, booted.title.clone());
-    Ok((Machine { shared, cpu, kernel, bus, platform, title_id, title }, booted))
+    Ok(Hardware {
+        shared,
+        cpu,
+        handles,
+        renderer_events,
+        console: ConsoleConfig::from_settings(&b.settings),
+        disc: b.disc,
+        hdd_root: b.hdd_root,
+        audio: b.audio,
+        pads: b.pads,
+        title_id: 0,
+        title: String::new(),
+        first_xbe: String::new(),
+    })
 }
 
-/// The run loop: guest code until the front end stops it or the title ends.
-fn run(m: &mut Machine) {
+impl Hardware {
+    /// Boots an XBE on the hardware, which holds nothing of another: the
+    /// kernel, the APU and the register-level devices are new. `xbe` and the
+    /// rest are [`BootOptions`]'.
+    fn start(
+        mut self,
+        xbe: Option<String>,
+        launch_page: Option<Vec<u8>>,
+        persisted: Option<Persisted>,
+        restarts: Restarts,
+    ) -> Result<(Machine, BootInfo), String> {
+        let shared = self.shared.clone();
+        let (ram, hub) = (shared.ram.clone(), shared.hub.clone());
+        let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
+
+        let mut cfg = KernelConfig::new(ram.clone(), hub.clone());
+        // XBEMU_WAIT_LOOPS=off (to compare): the title's wait loops run as guest code.
+        cfg.wait_loops = std::env::var("XBEMU_WAIT_LOOPS").as_deref() != Ok("off");
+        cfg.tracker = Some(shared.tracker.clone());
+        cfg.relocate_hooks = Box::new(Relocate {
+            tracker: shared.tracker.clone(),
+            events: self.renderer_events.clone(),
+        });
+        cfg.console = self.console.clone();
+        let fast_disc = lock(&shared.settings).fast_disc;
+        cfg.console.device_timing = disc_speed_from_env().or(Some(disc_speed(fast_disc)));
+        cfg.handles = self.handles.clone();
+        let mut kernel = Kernel::new(cfg, &mut self.cpu).map_err(|e| format!("the kernel: {e}"))?;
+
+        // The device windows, identity mapped: the NV2A, and above it one run
+        // for the APU, AC'97, USB and NIC with the catch-all register file
+        // between them, as the reference registers them.
+        for (base, len) in
+            [(xb_gpu::NV2A_MMIO_BASE, xb_gpu::NV2A_MMIO_SIZE), (MISC_BASE, DEVICE_END - MISC_BASE)]
+        {
+            if !kernel.map_device(base, base, len) {
+                return Err(format!("the device window at {base:08x} cannot be mapped"));
+            }
+        }
+
+        let info = kernel
+            .boot(
+                &mut self.cpu,
+                BootOptions {
+                    disc: Some(self.disc.clone()),
+                    hdd_root: self.hdd_root.clone(),
+                    xbe_path: xbe,
+                    launch_page,
+                    persisted,
+                },
+            )
+            .map_err(|e| e.0)?;
+        if !info.unimplemented.is_empty() {
+            log::info!(target: "core", "the title imports {} kernel functions that are not implemented: {}",
+                info.unimplemented.len(), info.unimplemented.join(", "));
+        }
+        // The renderer reads the XBE's headers through the page table.
+        kernel.sync_cpu(&mut self.cpu);
+        gpu.title_start().map_err(|e| format!("the renderer: {e}"))?;
+
+        let (bus, platform) = self.devices()?;
+        log::info!(
+            target: "core",
+            "booted '{}' ({:08x}) from {}: entry {:08x}, {} MiB of RAM, {} CPU",
+            info.title_name, info.title_id, info.xbe_path, info.entry, ram.size() >> 20,
+            self.cpu.name()
+        );
+        let xbe = info.xbe_path.clone();
+        let (started, flips) = (Instant::now(), self.flips());
+        Ok((Machine { hw: self, kernel, bus, platform, xbe, started, flips, restarts }, info))
+    }
+
+    /// The pictures shown so far, by every XBE.
+    fn flips(&self) -> u64 {
+        self.shared.gpu.get().map_or(0, |g| g.stats().flips)
+    }
+
+    /// The APU and the register-level devices, as at power-on.
+    fn devices(&self) -> Result<(MachineBus, MachinePlatform), String> {
+        let shared = &self.shared;
+        let (ram, hub) = (&shared.ram, &shared.hub);
+        let options = ApuOptions { volume: shared.volume(), ..ApuOptions::default() };
+        // SAFETY: the pointer is the RAM mapping's, valid for `size` bytes and
+        // page aligned; `shared` holds a `Ram` handle for as long as the APU
+        // (which `Core::shutdown` drops before it lets go of `shared`, and
+        // `drop_devices` before another is made) exists.
+        let guest_ram = unsafe { GuestRam::new(ram.as_ptr(), ram.size()) };
+        let apu = Arc::new(
+            Apu::new(guest_ram, hub.clone(), shared.clone(), self.audio.clone(), &options)
+                .map_err(|e| format!("the APU: {e}"))?,
+        );
+        *lock(&shared.apu) = Some(apu.clone());
+        // The volume changed since it was read.
+        apu.set_volume(shared.volume());
+        // At a pause (a savestate of another XBE) it stays held until the
+        // front end's thread resumes it.
+        if lock(&shared.run).phase == Phase::Paused && !apu.pause() {
+            log::warn!(target: "core", "restart: the APU's frame thread did not park");
+        }
+        apu.start();
+
+        let mem: Arc<dyn PhysMem> = Arc::new(ram.clone());
+        let clock = {
+            let clock = self.handles.clock.clone();
+            Arc::new(move || clock.now_ns())
+        };
+        let dev = Rc::new(RefCell::new(Devices::new(
+            Ohci::new(mem.clone(), hub.clone(), clock.clone(), self.pads.clone()),
+            Aci::new(mem, hub.clone()),
+            Nic::new(hub.clone()),
+            Ports::new(clock, shared.clone()),
+        )));
+        let bus = MachineBus::new(shared.clone(), apu.clone(), dev.clone());
+        Ok((bus, MachinePlatform::new(shared.clone(), apu, dev)))
+    }
+
+    /// Ends the APU and the register-level devices. A process has one APU,
+    /// so this waits for the front end's thread to be done with it.
+    fn drop_devices(&self, bus: MachineBus, platform: MachinePlatform) -> Result<(), String> {
+        drop((bus, platform));
+        let Some(apu) = lock(&self.shared.apu).take() else { return Ok(()) };
+        // Nobody else can take it from here on.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&apu) > 1 {
+            if Instant::now() >= deadline {
+                return Err("the APU is still in use".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(apu);
+        self.pads.stop_rumble();
+        Ok(())
+    }
+}
+
+impl Machine {
+    /// The console restarts and boots `next`. The machine is gone if that
+    /// fails, and the text says why. Outside [`Kernel::run`] only.
+    ///
+    /// As on the console RAM is kept, so the GPU's images go back to it
+    /// first. The order matters: nothing of the old title may write to RAM
+    /// once it is cleared for the next.
+    pub(crate) fn restart(self, next: Next) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let Self { mut hw, kernel, bus, platform, restarts, .. } = self;
+        let shared = hw.shared.clone();
+        let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
+        hw.drop_devices(bus, platform)?;
+        let (xbe, page, persisted) = match next {
+            Next::Launch(page) => {
+                if !gpu.write_back() {
+                    log::warn!(target: "core", "restart: the GPU's images did not come back; memory is kept as it stands");
+                }
+                (None, Some(page), Some(kernel.persisted()))
+            }
+            Next::State(xbe) => (Some(xbe), None, None),
+        };
+        // The drives finish what they hold, so the saved games are whole
+        // before the next title opens them.
+        kernel.retire(&mut hw.cpu);
+        if !gpu.title_stop() {
+            return Err("the renderer did not stop for the restart".into());
+        }
+        shared.hub.lower_all();
+        // The renderer lets go of the pages before they are open again.
+        let size = shared.ram.size();
+        shared.tracker.set_dirty(0, size);
+        shared.tracker.reset();
+        shared.ram.fill(0, 0, size as usize);
+        hw.cpu.invalidate_code(0, size);
+
+        let (machine, info) = hw.start(xbe, page, persisted, restarts)?;
+        shared.restarts.fetch_add(1, Ordering::Relaxed);
+        log::info!(target: "core", "restarted into {} in {:.0} ms", info.xbe_path,
+            t0.elapsed().as_secs_f64() * 1e3);
+        Ok(machine)
+    }
+}
+
+fn build(b: Build) -> Result<(Machine, Booted), String> {
+    let hw = hardware(b)?;
+    let (mut machine, info) = hw.start(None, None, None, Restarts::default())?;
+    machine.hw.title_id = info.title_id;
+    machine.hw.title.clone_from(&info.title_name);
+    machine.hw.first_xbe.clone_from(&machine.xbe);
+    let booted = Booted {
+        shared: machine.hw.shared.clone(),
+        title: info.title_name,
+        title_id: info.title_id,
+        cpu_backend: machine.hw.cpu.name(),
+    };
+    Ok((machine, booted))
+}
+
+/// The run loop: guest code until the front end stops it or the title ends
+/// without another to boot. `None` if a restart failed.
+fn run(mut m: Machine) -> Option<Machine> {
+    let shared = m.hw.shared.clone();
+    let failed = |why: String| {
+        log::error!(target: "core", "{why}");
+        lock(&shared.run).phase = Phase::Fatal(why);
+        shared.run_cv.notify_all();
+    };
     // RDTSC counts guest time from the first instruction on, whichever
     // backend runs it (KVM's guest reads the processor's own counter).
-    m.cpu.set_tsc(m.shared.tsc());
+    m.hw.cpu.set_tsc(shared.tsc());
     loop {
-        let outcome = m.kernel.run(&mut m.cpu, &mut m.bus, &mut m.platform);
-        let mut run = lock(&m.shared.run);
+        let outcome = m.kernel.run(&mut m.hw.cpu, &mut m.bus, &mut m.platform);
+        let mut run = lock(&shared.run);
         match outcome {
             RunOutcome::Paused => {
                 run.phase = Phase::Paused;
-                m.shared.run_cv.notify_all();
+                shared.run_cv.notify_all();
                 while run.want_pause && !run.quit {
                     if let Some(job) = run.state_job.take() {
                         // A savestate, taken or put back while everything
                         // stands still.
                         drop(run);
-                        m.state_job(job);
-                        run = lock(&m.shared.run);
+                        m = match m.state_job(job) {
+                            Ok(m) => m,
+                            Err(why) => {
+                                failed(why);
+                                return None;
+                            }
+                        };
+                        run = lock(&shared.run);
                         continue;
                     }
-                    run = m
-                        .shared
-                        .run_cv
-                        .wait(run)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    run =
+                        shared.run_cv.wait(run).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 if run.quit {
                     run.phase = Phase::Stopped;
                     break;
                 }
                 run.phase = Phase::Running;
-                m.shared.run_cv.notify_all();
+                shared.run_cv.notify_all();
                 // Guest time stood still for the pause, or a state moved
                 // it: the processor's own counter follows.
-                m.cpu.set_tsc(m.shared.tsc());
+                m.hw.cpu.set_tsc(shared.tsc());
             }
             RunOutcome::Stopped => {
                 if run.quit {
@@ -326,14 +521,29 @@ fn run(m: &mut Machine) {
                     break;
                 }
             }
+            RunOutcome::Exit(TitleExit::Relaunch { xbe_path, launch_page }) => {
+                let showed = m.hw.flips() != m.flips;
+                if !m.restarts.allow(m.started.elapsed(), showed) {
+                    log::error!(target: "core", "the title restarts again and again without a picture (now into {xbe_path})");
+                    run.phase = Phase::Relaunched(xbe_path);
+                    break;
+                }
+                // The phase stays `Running`: a pause asked for meanwhile is
+                // the next kernel's to take.
+                drop(run);
+                log::info!(target: "core", "the title restarts into {xbe_path}");
+                m = match m.restart(Next::Launch(launch_page)) {
+                    Ok(m) => m,
+                    Err(why) => {
+                        failed(format!("the title restarted into {xbe_path}, which failed: {why}"));
+                        return None;
+                    }
+                };
+                m.hw.cpu.set_tsc(shared.tsc());
+            }
             RunOutcome::Exit(exit) => {
                 run.phase = match exit {
-                    TitleExit::Relaunch { xbe_path, .. } => {
-                        // Booting another XBE needs a new kernel and, for
-                        // the renderer, a new process.
-                        log::warn!(target: "core", "the title relaunched into {xbe_path}, which is not supported yet");
-                        Phase::Relaunched(xbe_path)
-                    }
+                    TitleExit::Relaunch { xbe_path, .. } => Phase::Relaunched(xbe_path),
                     TitleExit::Firmware { routine, launch_path, dashboard_missing } => {
                         log::info!(target: "core", "the title returned to the firmware (routine {routine}, launch path '{launch_path}'{})",
                             if dashboard_missing { ", for a dashboard that is not installed" } else { "" });
@@ -353,14 +563,15 @@ fn run(m: &mut Machine) {
             }
         }
     }
-    m.shared.run_cv.notify_all();
+    shared.run_cv.notify_all();
+    Some(m)
 }
 
 /// The guest-CPU thread's body. Sends the boot's result once, then runs the
 /// title until asked to stop.
 pub(crate) fn thread_main(build_with: Build, booted: &Sender<Result<Booted, String>>) {
     mark_guest_thread();
-    let mut machine = match build(build_with) {
+    let machine = match build(build_with) {
         Ok((machine, info)) => {
             if booted.send(Ok(info)).is_err() {
                 return;
@@ -372,9 +583,33 @@ pub(crate) fn thread_main(build_with: Build, booted: &Sender<Result<Booted, Stri
             return;
         }
     };
-    run(&mut machine);
+    let machine = run(machine);
     unmark_guest_thread();
-    log::info!(target: "core", "the guest CPU stopped after {} kernel calls", machine.kernel.call_count());
+    let calls = machine.as_ref().map_or(0, |m| m.kernel.call_count());
+    log::info!(target: "core", "the guest CPU stopped after {calls} kernel calls");
     // The bus and the platform (the register-level devices and this
     // thread's reference to the APU), the kernel and the CPU end here.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_that_only_restarts_is_ended_and_one_that_runs_is_not() {
+        let mut r = Restarts::default();
+        assert!((0..MAX_AT_ONCE).all(|_| r.allow(Duration::from_millis(40), false)));
+        assert!(!r.allow(Duration::from_millis(40), false));
+
+        // A launcher before each game of a collection, all day long.
+        let mut r = Restarts::default();
+        for _ in 0..10 * MAX_AT_ONCE {
+            assert!(r.allow(Duration::from_millis(40), false));
+            assert!(r.allow(AT_ONCE, false));
+        }
+
+        // Somebody who is quick in menus.
+        let mut r = Restarts::default();
+        assert!((0..10 * MAX_AT_ONCE).all(|_| r.allow(Duration::from_secs(1), true)));
+    }
 }

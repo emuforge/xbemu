@@ -45,7 +45,8 @@ These do their work, in this kernel's way:
   launch data page naming an XBE on the disc or the hard disk (or asking an
   installed dashboard for one of its pages) is `TitleExit::Relaunch` with the
   page: the kernel can't reboot in place, and the machine boots the next XBE
-  with a new kernel. Anything else is `TitleExit::Firmware`.
+  with a new kernel that has the last one's handles. A new contiguous block
+  has what the last title left in its pages, the first time they are taken. Anything else is `TitleExit::Firmware`.
   `HalInitiateShutdown` is `TitleExit::Shutdown`.
 - `AvSetDisplayMode` hands the mode, format, pitch and frame buffer to the
   machine with the refresh rate (50 Hz for a mode with bit 30, else 60) and

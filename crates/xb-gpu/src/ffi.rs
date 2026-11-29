@@ -115,6 +115,8 @@ unsafe extern "C" {
     pub(crate) fn hle_pb_rescale(timeout_ns: u64) -> bool;
     pub(crate) fn hle_pb_park(at_flip: bool, timeout_ns: u64) -> bool;
     pub(crate) fn hle_pb_unpark();
+    pub(crate) fn hle_pbd_keep(pa: u32, len: u32);
+    pub(crate) fn hle_pbd_keep_wait(timeout_ns: u64) -> bool;
     pub(crate) fn hle_pb_state_bytes(out: *mut u8, cap: usize) -> usize;
     pub(crate) fn hle_pb_state_put(bytes: *const u8, len: usize) -> bool;
     fn hle_pb_kick();

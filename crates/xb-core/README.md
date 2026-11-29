@@ -71,6 +71,35 @@ condition variable).
 5. `Kernel::boot`, `Kernel::sync_cpu` (so the renderer can read the XBE's
    headers through the page table), `Gpu::title_start`, `Apu::start`.
 
+## A title restarts
+
+`TitleExit::Relaunch` (`XLaunchNewImage`) boots the XBE that the launch data
+page names, on the guest-CPU thread and in the same process
+(`Machine::restart`). `Hardware` stays: the CPU backend, the write tracker,
+the renderer and the kernel's handles, so `Shared` is as it was and a pause or
+a stop asked for meanwhile is the next kernel's to take. The kernel, the APU
+and the register-level devices are new. In order:
+
+1. The devices and the APU end (a process has one APU). Motors stop.
+2. `Gpu::write_back`, then `Kernel::persisted`: the kept memory and a copy of
+   RAM, with what the GPU drew.
+3. `Kernel::retire`: its mappings leave the CPU backend, and the drives finish
+   what they hold.
+4. `Gpu::title_stop`. From here nothing of the old title lands in RAM.
+5. The interrupt lines are lowered, every page is open and dirty, RAM is
+   cleared, and translated code is dropped.
+6. The boot above, from the kernel on, with the launch data page and what was
+   kept. Guest time starts at 0.
+
+A restart that fails is fatal. One more than `MAX_AT_ONCE` in a row, each
+within `AT_ONCE` of the last and without a picture, ends the session with `CoreState::Relaunched`.
+`Counters::restarts` counts them.
+
+A savestate names its XBE. If another one runs, loading boots the state's
+first, the same way but with nothing kept. What can be checked before that is
+checked first, so that a refused state leaves the title as it was. `title_id`
+in a state's header, and the slots' folder, are the disc's first title's.
+
 ## Invariants
 
 - **The CPU backend, the kernel and the register-level devices are touched
@@ -114,10 +143,6 @@ Everything else applies while the title runs.
   kernel has no hold-until-flip wait.
 - `Apu::try_mmio_write`'s retry is not used: `xb_cpu::Bus::mmio_write` cannot
   ask for the store to run again, so a busy voice is waited for.
-- `TitleExit::Relaunch` (a title starting another XBE, or its own again) ends
-  the session with `CoreState::Relaunched`, which names the XBE: it
-  needs a new kernel and, because the renderer cannot be created twice, a new
-  process.
 - `Platform::smbus` answers 0 (the kernel answers the devices titles ask for).
 - `GpuHost::disc_stats` and `code_changed` keep their defaults.
 - Hosts other than Linux x86-64: `guest::make_cpu` and the monotonic clock in

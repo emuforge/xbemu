@@ -2,7 +2,7 @@
 
 The base is xbased 1.2.12 with one later fix (`README.md`).
 `crates/xb-gpu/build.rs` defines `XBEMU_HOST=1`. Changes 1 to 13 and 17
-to 20 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
+to 21 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
 with it); without the define those compile as xbased's do. Changes 14 to 16 are not
 yet held to that: not all of their lines are inside the `#if`. Two C files
 were added, both xbemu's own, under `shim/` (change 7).
@@ -381,6 +381,15 @@ compiler reorder and approximate float operations, which changes what a
 title's shaders compute. The setting goes through the instance rather than
 the environment because the renderer starts after other threads are
 running.
+
+## 21. The decoder's buffers are freed when a title stops
+
+- `hw/xbox/hle/pb/pbdraw.c`, `hle_pbd_stop`: frees what `hle_pbd_start`
+  allocates (`idx`, `idx16`, `tex`, `imm` and `inl`).
+
+Why: xbased starts a new process for each XBE that a title restarts into.
+xbemu starts the next one in the same process, and each `hle_pbd_start`
+leaked the last one's buffers.
 
 ## Not patches, but worth knowing
 

@@ -224,6 +224,14 @@ impl PadPorts {
         self.0.epoch.load(Ordering::Acquire)
     }
 
+    /// Turns every motor off: the console restarts, and the title that
+    /// started them cannot stop them.
+    pub fn stop_rumble(&self) {
+        for slot in self.slots().iter_mut() {
+            slot.rumble = Rumble::default();
+        }
+    }
+
     fn take_rumble(&self, port: usize, data: &[u8]) {
         if let Some(rumble) = report::decode_output(data) {
             self.slots()[port].rumble = rumble;

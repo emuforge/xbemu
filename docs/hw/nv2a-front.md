@@ -180,8 +180,9 @@ guest time. `stale_access` gives the page back itself by calling
 `MemEvents` is inert until `Gpu::new` has initialized the renderer, so the
 tracker can be wired before the GPU exists.
 
-Not relayed: `hle_pbd_keep` / `hle_pbd_keep_wait` (memory a title persists
-for the next title it launches, `MmPersistContiguousMemory`).
+`Gpu::write_back` is `hle_pbd_keep` over all of RAM and `hle_pbd_keep_wait`:
+what a title leaves for the next one it launches, with what it persists
+(`MmPersistContiguousMemory`).
 
 ## Lifecycle
 
@@ -197,7 +198,11 @@ for the next title it launches, `MmPersistContiguousMemory`).
    and turns push-buffer mode on. Errors come back as `Fatal`.
 4. The kernel's `AvSetDisplayMode` calls `Gpu::av_set_display_mode`.
 5. The front end's presenting thread loops on `Presenter::present(w, h)`.
-6. `Gpu::shutdown()` after the guest CPU has stopped.
+6. When the title restarts into an XBE: `Gpu::write_back()`, then
+   `Gpu::title_stop()`, which parks the decoder before it ends it. The
+   registers are as at power-on, and step 3 follows. `hle_title_start` does
+   nothing for the XBE that already runs, so the stop is never left out.
+7. `Gpu::shutdown()` after the guest CPU has stopped.
 
 ## Presentation
 

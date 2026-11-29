@@ -91,6 +91,27 @@ fn the_renderer_starts_on_the_host_gpu_and_shuts_down_cleanly() {
     std::thread::sleep(Duration::from_millis(60));
     assert!(gpu.vblank_count() > held, "vblanks resume");
 
+    // The console restarts, into the same XBE and more than once: each time
+    // the registers are as at power-on and the renderer takes the title anew.
+    for _ in 0..3 {
+        gpu.mmio_write(reg::PCRTC_START, 4, 0x1234_0000);
+        gpu.mmio_write(reg::PCRTC_INTR_EN_0, 4, 1);
+        gpu.mmio_write(reg::PMC_INTR_EN_0, 4, 1);
+        let before = gpu.vblank_count();
+        assert!(gpu.write_back());
+        assert!(gpu.title_stop());
+        assert_eq!(gpu.mmio_read(reg::PCRTC_START, 4), 0);
+        assert_eq!(gpu.mmio_read(reg::PGRAPH_FIFO, 4), 0, "no decoder");
+        assert_eq!(gpu.mmio_read(reg::PFB_CSTATUS, 4), common::RAM_SIZE);
+        assert_eq!(gpu.av_mode(), 0);
+        assert_eq!(irq.pending() & Irq::Gpu.mask(), 0);
+        assert_eq!(gpu.title_start().expect("the title starts again").title_id, common::TITLE_ID);
+        assert_eq!(gpu.mmio_read(reg::PGRAPH_FIFO, 4), 1, "a new decoder");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(gpu.vblank_count() > before, "the vblanks go on");
+    }
+    assert!(gpu.write_back(), "the new decoder answers");
+
     let stats = gpu.stats();
     assert!(stats.vblanks > 0);
     assert_eq!(stats.frames, 0, "no frame without a push buffer");

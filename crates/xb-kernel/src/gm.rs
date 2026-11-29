@@ -116,7 +116,14 @@ impl GuestMem {
         }
     }
 
-    /// Whether mapping changes wait for the CPU.
+    /// Queues the removal of every mapping, device windows too.
+    pub(crate) fn unmap_all(&mut self) {
+        for half in [0, 1 << 31] {
+            let done = self.space.unmap(&mut self.maps, half, 1 << 31);
+            debug_assert!(done.is_ok(), "half of the address space is a valid range");
+        }
+    }
+
     /// The mappings, the page allocator and the pages freed since the
     /// machine was last told, in a savestate. Loading, the changes to the
     /// CPU's view queue up as any mapping change does.
@@ -127,6 +134,7 @@ impl GuestMem {
         self.freed.state(io);
     }
 
+    /// Whether mapping changes wait for the CPU.
     pub(crate) fn dirty_maps(&self) -> bool {
         !self.maps.ops.is_empty() || !self.maps.invalidate.is_empty()
     }
@@ -158,6 +166,16 @@ impl GuestMem {
                 t.host_load(pa, len);
             }
         }
+    }
+
+    /// A copy of all of RAM. Pages the guest may not read get what the GPU
+    /// has for them first.
+    pub(crate) fn all_ram(&self) -> Vec<u8> {
+        let size = self.ram.size();
+        if let Some(t) = &self.tracker {
+            t.host_load(0, size);
+        }
+        self.ram.read_vec(0, size as usize).unwrap_or_default()
     }
 
     // ------------------------------------------------------------ queries

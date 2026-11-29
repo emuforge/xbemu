@@ -39,7 +39,8 @@
 //!
 //! The renderer keeps its state in C globals and has no teardown (its render
 //! thread is detached and the Vulkan device lives until the process exits),
-//! so a process can create one `Gpu`. [`Gpu::shutdown`] stops the title's
+//! so a process can create one `Gpu`. Titles can follow each other in it
+//! ([`Gpu::title_stop`], [`Gpu::title_start`]). [`Gpu::shutdown`] stops the title's
 //! decoding, the timers and presentation and saves the shader caches; it
 //! does not free the device.
 //!
@@ -540,6 +541,78 @@ impl Gpu {
         }
     }
 
+    /// Writes what the GPU drew back to guest memory, the last writer last,
+    /// for the title that comes after this one: a console that restarts
+    /// keeps RAM. Call with the guest CPU stopped, before
+    /// [`Gpu::title_stop`]. False if the decoder did not come round in two
+    /// seconds; memory is then as it stands.
+    pub fn write_back(&self) -> bool {
+        if !self.shared.started.load(Ordering::Acquire) {
+            return true;
+        }
+        // SAFETY: callable from any thread once the renderer runs; the
+        // request is served by the decode thread, idle or stalled, and the
+        // wait only polls for that and for the GPU.
+        unsafe {
+            if !ffi::hle_pb_active() {
+                return true;
+            }
+            ffi::hle_pbd_keep(0, self.shared.nv.ram_size());
+            ffi::hle_pbd_keep_wait(2_000_000_000)
+        }
+    }
+
+    /// Ends the title for a restart: the decoder stops, the GPU finishes,
+    /// and the registers are as at power-on. The Vulkan device stays, and so
+    /// does the last picture until the next title shows one. Call with the
+    /// guest CPU stopped, and [`Gpu::title_start`] once the next title is in
+    /// memory. From then on nothing of this title lands in guest memory.
+    /// False if the decoder or the GPU did not finish in two seconds: its
+    /// work could still land there, and no other title can start.
+    ///
+    /// The next title starts anew even if it is the same XBE, which
+    /// `hle_title_start` alone would take for the one that runs.
+    pub fn title_stop(&self) -> bool {
+        let s = self.shared;
+        if !s.started.load(Ordering::Acquire) {
+            return true;
+        }
+        // Parking sends what the decoder gathered and waits for the last of
+        // it. The timeline alone does not know of commands that the render
+        // thread has not submitted yet.
+        if !self.park() {
+            return false;
+        }
+        s.nv.restart(|| {
+            // SAFETY: `hle_init` ran. `hle_title_stop` ends the parked decode
+            // thread and joins it; the request to park is then withdrawn.
+            // The guest is stopped (the caller's contract) and `restart`
+            // holds the vertical blank off, the one other caller that kicks
+            // the decoder.
+            unsafe {
+                ffi::hle_title_stop();
+                ffi::hle_pb_unpark();
+            }
+            Self::drain()
+        })
+    }
+
+    /// Waits up to two seconds, with the decoder stopped, for the render
+    /// thread and the GPU to finish what it queued.
+    fn drain() -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // SAFETY: plain getters, any thread.
+        while unsafe {
+            ffi::hle_back_running() && ffi::hle_tl_completed() < ffi::hle_tl_submitted()
+        } {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
     /// Saves the GPU's state, or replaces it with the stream's: the
     /// register front end and the decoder's (the vendored records, as
     /// bytes; a state of another build of them fails). The decoder must be
@@ -727,13 +800,7 @@ impl Gpu {
         // SAFETY: plain getter.
         if unsafe { ffi::hle_back_running() } && !s.fatal_set.load(Ordering::Acquire) {
             // The render thread finishes what the decoder queued, then idles.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            // SAFETY: timeline getters, any thread.
-            while unsafe { ffi::hle_tl_completed() < ffi::hle_tl_submitted() }
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            Self::drain();
             // SAFETY: the decoder is gone and the render thread has no
             // commands, so nothing else touches the cache's bookkeeping; the
             // write itself is the one the renderer's own save worker does off

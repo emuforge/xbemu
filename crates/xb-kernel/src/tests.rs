@@ -1043,6 +1043,42 @@ fn the_run_loop_dispatches_traps_and_stops_or_pauses_on_request() {
 }
 
 #[test]
+fn a_restart_keeps_the_handles_and_takes_every_mapping_away() {
+    use crate::testing::{MapCall, MockCpu, kernel_with};
+    let handles = crate::Handles::default();
+    let (clock, control) = (handles.clock.clone(), handles.control.clone());
+    let t = kernel_with(|cfg| cfg.handles = handles.clone());
+    clock.set_now(5_000_000_000);
+    let mut cpu = MockCpu::default();
+    let mut old = t.k;
+    assert!(old.map_device(0xFD00_0000, 0xFD00_0000, 0x1000));
+    old.sync_cpu(&mut cpu);
+    let mapped: u64 = cpu
+        .maps
+        .iter()
+        .map(|m| match *m {
+            MapCall::Map(_, _, len, _) | MapCall::Mmio(_, _, len) => u64::from(len),
+            MapCall::Unmap(..) => 0,
+        })
+        .sum();
+    assert_ne!(mapped, 0);
+    cpu.maps.clear();
+    // Asked for while no kernel runs: the next one takes it.
+    control.request_pause();
+    old.retire(&mut cpu);
+    assert!(cpu.maps.iter().all(|m| matches!(m, MapCall::Unmap(..))));
+    let device = |m: &MapCall| matches!(*m, MapCall::Unmap(va, len) if 0xFD00_0000 - va < len);
+    assert!(cpu.maps.iter().any(device), "the device window too");
+
+    let next = kernel_with(|cfg| cfg.handles = handles);
+    assert_eq!(clock.now_ns(), 0, "the same clock, at 0");
+    let (mut k, mut cpu, mut p) = (next.k, next.cpu, next.p);
+    let out = k.run(&mut cpu, &mut NullBus, &mut p);
+    assert!(matches!(out, RunOutcome::Paused), "{out:?}");
+    assert_eq!(cpu.runs, 0);
+}
+
+#[test]
 fn an_idle_kernel_returns_for_a_pause_and_resumes_its_wait() {
     let mut t = testing::kernel();
     let ev = t.event(1, false);

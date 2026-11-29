@@ -381,7 +381,7 @@ fn summary(out: &Path) {
         if r.outcome != Outcome::Running {
             let why = match r.outcome {
                 Outcome::Fatal | Outcome::BootError => forge_lab::report::signature(&r.why),
-                Outcome::Relaunched => "asked for another executable".to_owned(),
+                Outcome::Relaunched => "did nothing but restart".to_owned(),
                 _ => String::new(),
             };
             causes.entry((r.outcome.name(), why)).or_default().push(&r.title);

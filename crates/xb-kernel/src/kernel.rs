@@ -220,6 +220,46 @@ pub struct KernelConfig {
     /// Wait out on the host the loops proven to wait (`spin.rs`; the
     /// default). Off, they run as guest code: to compare.
     pub wait_loops: bool,
+    /// What other threads hold of the kernel. When the console restarts
+    /// into another XBE, the last kernel's, which must be gone.
+    pub handles: Handles,
+}
+
+/// What other threads hold of a kernel. A kernel made with the last one's
+/// keeps them valid across a quick reboot: a pause or a stop asked for
+/// meanwhile is still taken, and guest time starts over at 0.
+#[derive(Clone)]
+pub struct Handles {
+    /// The guest's clock.
+    pub clock: GuestClock,
+    /// Brings the guest-CPU thread back to the kernel.
+    pub wake: WakeHandle,
+    /// Asks [`Kernel::run`] to stop or pause.
+    pub control: RunControl,
+    /// The renderer's hold on a thread until a flip.
+    pub frame: crate::frame::FrameHold,
+}
+
+impl Default for Handles {
+    fn default() -> Self {
+        let wake = WakeHandle::new();
+        Self {
+            clock: GuestClock::new(),
+            control: RunControl::new(wake.clone()),
+            wake,
+            frame: crate::frame::FrameHold::default(),
+        }
+    }
+}
+
+impl Handles {
+    /// Ready for the next kernel: the time is 0 and no thread is held for a
+    /// flip. The last kernel is outside [`Kernel::run`], so time stands still.
+    fn restart(self) -> Self {
+        self.clock.set_now(0);
+        self.frame.restore(self.frame.flips(), false);
+        self
+    }
 }
 
 /// The longest host wait for a proven wait loop before it is proven again:
@@ -266,6 +306,7 @@ impl KernelConfig {
             console: ConsoleConfig::default(),
             fast_paths: true,
             wait_loops: true,
+            handles: Handles::default(),
         }
     }
 }
@@ -374,16 +415,14 @@ impl Kernel {
         if ram_size < (16 << 20) {
             return Err(InitError(format!("{} KiB of RAM is too little", ram_size >> 10)));
         }
-        let clock = GuestClock::new();
-        let wake = WakeHandle::new();
-        let control = RunControl::new(wake.clone());
+        let Handles { clock, wake, control, frame: flip_hold } = cfg.handles.restart();
         let ticker = Ticker::new(clock.clone(), wake.clone());
         let mut k = Self {
             gm: GuestMem::new(cfg.ram, cfg.tracker, cfg.relocate_hooks),
             clock,
             wake,
             control,
-            flip_hold: crate::frame::FrameHold::default(),
+            flip_hold,
             ticker,
             hub: cfg.irq,
             console: cfg.console,
@@ -435,6 +474,14 @@ impl Kernel {
         cpu.set_trap_range(TRAP_VA, TRAP_LEN);
         k.gm.flush(cpu);
         Ok(k)
+    }
+
+    /// Ends this kernel for a restart: takes every mapping it made, device
+    /// windows too, out of the CPU backend. The drives finish what they hold
+    /// as it is dropped.
+    pub fn retire(mut self, cpu: &mut dyn xb_cpu::Cpu) {
+        self.gm.unmap_all();
+        self.gm.flush(cpu);
     }
 
     /// Applies mapping changes the kernel made outside [`Kernel::run`] (the

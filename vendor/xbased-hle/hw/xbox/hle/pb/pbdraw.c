@@ -434,6 +434,20 @@ void hle_pbd_stop(void)
     hle_barrier_set_guard_fill(NULL);
     hle_barrier_set_stale(0, 0, NULL);
     g_pd.on = false;
+#if defined(XBEMU_HOST)
+    /* xbemu: what hle_pbd_start makes, as a title can be followed by
+     * another in this process */
+    g_free(g_pd.idx);
+    g_free(g_pd.idx16);
+    g_free(g_pd.tex);
+    g_free(g_pd.imm);
+    g_free(g_pd.inl);
+    g_pd.idx = NULL;
+    g_pd.idx16 = NULL;
+    g_pd.tex = NULL;
+    g_pd.imm = NULL;
+    g_pd.inl = NULL;
+#endif
 }
 
 uint64_t hle_pbd_overlays(void)

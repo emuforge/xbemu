@@ -38,7 +38,7 @@ use xb_cpu::Cpu;
 use xb_kernel::{DiskHash, DiskState};
 use xb_types::state::{MAGIC, StateIo, Stateful, check};
 
-use crate::guest::Machine;
+use crate::guest::{Machine, Next};
 
 /// What the front end's thread asks of the guest-CPU thread at a pause.
 pub(crate) enum StateJob {
@@ -73,10 +73,17 @@ pub struct StateInfo {
     /// (`xb_kernel::Kernel::state_layout`): it loads only into one with the
     /// same. 0: a state from before states carried it.
     pub layout: u64,
+    /// The XBE that ran, as the kernel named it: one title can have several.
+    /// Empty: a state from before states carried it, which is of the XBE the
+    /// disc boots into.
+    pub xbe: String,
+    /// The part of `layout` that is not the XBE's
+    /// (`xb_kernel::Kernel::state_kernel_layout`). 0: as for `xbe`.
+    pub kernel_layout: u64,
 }
 
-/// The header's version: 2 added `layout`.
-const HEAD_VERSION: u32 = 2;
+/// The header's version: 2 added `layout`, 3 `xbe` and `kernel_layout`.
+const HEAD_VERSION: u32 = 3;
 
 /// The section that holds the hard disk, after the header.
 const DISK: [u8; 4] = *b"DISK";
@@ -91,6 +98,10 @@ impl StateInfo {
         self.guest_ns.state(io);
         if v >= 2 {
             self.layout.state(io);
+        }
+        if v >= 3 {
+            self.xbe.state(io);
+            self.kernel_layout.state(io);
         }
     }
 }
@@ -122,38 +133,74 @@ pub fn info(bytes: &[u8]) -> Result<StateInfo, String> {
     open(bytes).map(|(info, _, _)| info)
 }
 
+/// Why a state of another build is refused.
+const OTHER_LAYOUT: &str = "the state is of a build that lays the console's memory out differently";
+
+/// Whether two paths name the same XBE: without a device a path is on the
+/// disc, and case does not matter.
+fn same_xbe(a: &str, b: &str) -> bool {
+    fn on_device(path: &str) -> String {
+        let path = path.to_ascii_lowercase();
+        path.strip_prefix(r"\device\cdrom0").map_or_else(|| path.clone(), str::to_owned)
+    }
+    on_device(a) == on_device(b)
+}
+
 impl Machine {
-    /// Runs a job at a pause.
-    pub(crate) fn state_job(&mut self, job: StateJob) {
+    /// Runs a job at a pause. A state of another XBE of the title than the
+    /// one that runs boots that one first; if that fails the machine is
+    /// gone, and the text says why.
+    pub(crate) fn state_job(mut self, job: StateJob) -> Result<Self, String> {
         match job {
             StateJob::Save(store, reply) => {
                 let _ = reply.send(self.save_state(store.as_deref()));
             }
             StateJob::Load(bytes, store, reply) => {
-                let _ = reply.send(self.load_state(&bytes, store.as_deref()));
+                let (info, raw) = match self.loadable(&bytes) {
+                    Ok(state) => state,
+                    Err(why) => {
+                        let _ = reply.send(Err(why));
+                        return Ok(self);
+                    }
+                };
+                let xbe = if info.xbe.is_empty() { &self.hw.first_xbe } else { &info.xbe };
+                if !same_xbe(xbe, &self.xbe) {
+                    log::info!(target: "core", "the state is of {xbe}, and {} runs", self.xbe);
+                    let xbe = xbe.clone();
+                    self = match self.restart(Next::State(xbe)) {
+                        Ok(machine) => machine,
+                        Err(why) => {
+                            let why = format!("the state's executable did not boot: {why}");
+                            let _ = reply.send(Err(why.clone()));
+                            return Err(why);
+                        }
+                    };
+                }
+                let _ = reply.send(self.load_state(&info, raw, store.as_deref()));
             }
         }
+        Ok(self)
     }
 
     /// Every section, either way; the decoder is parked.
     fn sections(&mut self, io: &mut StateIo) {
-        io.section(*b"RAM ", 1, |io, _| self.shared.ram.state(io));
+        io.section(*b"RAM ", 1, |io, _| self.hw.shared.ram.state(io));
         if io.failed().is_some() {
             return;
         }
         self.kernel.state(io);
         io.section(*b"DEVS", 2, |io, v| self.bus.devices_state(io, v));
-        if let Some(gpu) = self.shared.gpu.get() {
+        if let Some(gpu) = self.hw.shared.gpu.get() {
             gpu.state(io);
         }
-        if let Some(apu) = self.shared.apu() {
+        if let Some(apu) = self.hw.shared.apu() {
             apu.state(io);
         }
     }
 
     fn save_state(&mut self, store: Option<&std::path::Path>) -> Result<Saved, String> {
         let t0 = std::time::Instant::now();
-        let shared = self.shared.clone();
+        let shared = self.hw.shared.clone();
         let gpu = shared.gpu.get();
         if gpu.is_some_and(|g| !g.park()) {
             return Err("the renderer did not stop for the state".into());
@@ -163,11 +210,13 @@ impl Machine {
             let hashes = disk.hashes();
             let mut io = StateIo::save();
             let mut info = StateInfo {
-                title_id: self.title_id,
-                title: self.title.clone(),
-                ram_size: self.shared.ram.size(),
-                guest_ns: self.shared.clock.now_ns(),
+                title_id: self.hw.title_id,
+                title: self.hw.title.clone(),
+                ram_size: self.hw.shared.ram.size(),
+                guest_ns: self.hw.shared.clock.now_ns(),
                 layout: self.kernel.state_layout(),
+                xbe: self.xbe.clone(),
+                kernel_layout: self.kernel.state_kernel_layout(),
             };
             io.section(*b"HEAD", HEAD_VERSION, |io, v| info.state(io, v));
             io.section(DISK, DISK_VERSION, |io, _| disk.state(io));
@@ -190,37 +239,56 @@ impl Machine {
         Ok(Saved { bytes, disk })
     }
 
-    fn load_state(
-        &mut self,
-        bytes: &[u8],
-        store: Option<&std::path::Path>,
-    ) -> Result<Vec<String>, String> {
-        let t0 = std::time::Instant::now();
+    /// A state's header and sections, if it can be loaded here. Nothing is
+    /// changed.
+    fn loadable(&self, bytes: &[u8]) -> Result<(StateInfo, Vec<u8>), String> {
         let (info, raw, has_disk) = open(bytes)?;
         if !has_disk {
             return Err("the state is from before states held the hard disk's cache".into());
         }
-        if info.title_id != self.title_id {
+        if info.title_id != self.hw.title_id {
             return Err(format!(
                 "the state is of '{}' ({:08x}), not of the running title",
                 info.title, info.title_id
             ));
         }
-        if info.layout != self.kernel.state_layout() {
-            return Err(if info.layout == 0 {
+        if info.layout == 0 {
+            return Err(
                 "the state is from before states said which build's memory layout they are of"
-                    .to_owned()
-            } else {
-                "the state is of a build that lays the console's memory out differently".to_owned()
-            });
+                    .into(),
+            );
         }
-        if info.ram_size != self.shared.ram.size() {
+        // Of another XBE only the kernel's part can be compared before that
+        // one is booted. A state without it is of the disc's first XBE.
+        let same = if info.kernel_layout == 0 {
+            !same_xbe(&self.hw.first_xbe, &self.xbe) || info.layout == self.kernel.state_layout()
+        } else {
+            info.kernel_layout == self.kernel.state_kernel_layout()
+        };
+        if !same {
+            return Err(OTHER_LAYOUT.into());
+        }
+        if info.ram_size != self.hw.shared.ram.size() {
             return Err(format!(
                 "the state is of a machine with {} MiB of RAM",
                 info.ram_size >> 20
             ));
         }
-        let shared = self.shared.clone();
+        Ok((info, raw))
+    }
+
+    /// Loads a state that is [`Machine::loadable`] into the XBE it is of.
+    fn load_state(
+        &mut self,
+        info: &StateInfo,
+        raw: Vec<u8>,
+        store: Option<&std::path::Path>,
+    ) -> Result<Vec<String>, String> {
+        let t0 = std::time::Instant::now();
+        if info.layout != self.kernel.state_layout() {
+            return Err(OTHER_LAYOUT.into());
+        }
+        let shared = self.hw.shared.clone();
         let gpu = shared.gpu.get();
         if gpu.is_some_and(|g| !g.park()) {
             return Err("the renderer did not stop for the state".into());
@@ -245,9 +313,9 @@ impl Machine {
         };
         self.sections(&mut io);
         // The CPU's view of the mappings, and of guest code it translated.
-        self.kernel.sync_cpu(&mut self.cpu);
-        self.cpu.invalidate_code(0, self.shared.ram.size());
-        self.shared.tracker.set_dirty(0, self.shared.ram.size());
+        self.kernel.sync_cpu(&mut self.hw.cpu);
+        self.hw.cpu.invalidate_code(0, self.hw.shared.ram.size());
+        self.hw.shared.tracker.set_dirty(0, self.hw.shared.ram.size());
         if let Some(gpu) = gpu {
             gpu.unpark();
         }
@@ -289,9 +357,24 @@ mod tests {
             ram_size: 64 << 20,
             guest_ns: 40_500_000_000,
             layout: 0x1234_5678_9ABC_DEF0,
+            xbe: r"\Device\CdRom0\second.xbe".into(),
+            kernel_layout: 0x0FED_CBA9_8765_4321,
         };
         let bytes = bytes_of(|io| io.section(*b"HEAD", HEAD_VERSION, |io, v| now.state(io, v)));
         assert_eq!(info(&bytes).unwrap(), now);
+
+        // Version 2, from before a title could restart: of its first XBE.
+        let bytes = bytes_of(|io| {
+            io.section(*b"HEAD", 2, |io, _| {
+                io.io(&mut 0x4D53_0002u32);
+                io.io(&mut String::from("Fuzion Frenzy"));
+                io.io(&mut (64u32 << 20));
+                io.io(&mut 40_500_000_000u64);
+                io.io(&mut 0x1234_5678_9ABC_DEF0u64);
+            });
+        });
+        let first = StateInfo { xbe: String::new(), kernel_layout: 0, ..now };
+        assert_eq!(info(&bytes).unwrap(), first);
 
         // Version 1, as the first builds wrote it: the four fields only.
         let bytes = bytes_of(|io| {
@@ -303,7 +386,16 @@ mod tests {
             });
         });
         let old = info(&bytes).unwrap();
-        assert_eq!(old, StateInfo { layout: 0, ..now });
+        assert_eq!(old, StateInfo { layout: 0, ..first });
+    }
+
+    #[test]
+    fn an_xbe_on_the_disc_is_the_same_with_or_without_the_device() {
+        assert!(same_xbe(r"\default.xbe", r"\Device\CdRom0\Default.xbe"));
+        assert!(!same_xbe(r"\default.xbe", r"\Device\CdRom0\game.xbe"));
+        let update = r"\Device\Harddisk0\Partition1\default.xbe";
+        assert!(same_xbe(update, update));
+        assert!(!same_xbe(r"\default.xbe", update));
     }
 
     #[test]
@@ -329,7 +421,7 @@ mod tests {
         io.section(*b"HEAD", HEAD_VERSION, |io, ver| v.state(io, ver));
         assert_eq!(
             io.shape_hash(),
-            0x8FD3_67C7_B13F_812C,
+            0x832D_45AF_2496_617A,
             "the saved layout changed. Older states would be misread: give the section a new version, \
              read the old one where it differs, then record {:#018x} here",
             io.shape_hash()

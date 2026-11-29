@@ -259,6 +259,16 @@ fn mask(size: u8) -> u64 {
 }
 
 impl RegFile {
+    /// Every register zero. The memory stays where it is.
+    pub fn clear(&self) {
+        for w in self.words() {
+            // A page nobody wrote is not made to exist by a store.
+            if w.load(Ordering::Relaxed) != 0 {
+                w.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The register file in a savestate, as its 4 KiB pages that are not
     /// all zero: the count, then each one's index and words (as the
     /// reference keeps it).

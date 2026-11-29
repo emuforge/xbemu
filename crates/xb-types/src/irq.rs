@@ -80,6 +80,11 @@ impl IrqHub {
         self.pending.fetch_and(!line.mask(), Ordering::AcqRel);
     }
 
+    /// Deasserts every line: the devices that asserted them are gone.
+    pub fn lower_all(&self) {
+        self.pending.store(0, Ordering::Release);
+    }
+
     /// Asserts or deasserts `line`.
     pub fn set(&self, line: Irq, asserted: bool) {
         if asserted { self.raise(line) } else { self.lower(line) }
@@ -114,5 +119,8 @@ mod tests {
         assert_eq!(hub.pending(), 0);
         hub.raise(Irq::Gpu);
         assert_eq!(kicks.load(Ordering::SeqCst), 2);
+        hub.raise(Irq::Apu);
+        hub.lower_all();
+        assert_eq!(hub.pending(), 0);
     }
 }

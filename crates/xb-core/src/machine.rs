@@ -10,9 +10,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use xb_apu::{Apu, ApuHost};
 use xb_cpu::{Access, Bus, Context, Cpu, Exit, Kicker, Mapper, PageProtector, Regs, RunFlags};
 use xb_gpu::{CpuRegs, Gpu, GpuHost, MemEvents};
-use xb_kernel::{FrameHold, GuestClock, RunControl, WakeHandle};
+use xb_kernel::{FrameHold, GuestClock, Handles, RunControl, WakeHandle};
 use xb_mem::{Ram, RelocateHooks, TrackerEvents, WriteTracker};
 use xb_types::irq::IrqHub;
+use xb_types::settings::Settings;
 use xb_types::{PAGE_SHIFT, PAGE_SIZE};
 
 /// Locks `m`, going on with the data if a thread panicked holding it.
@@ -302,7 +303,7 @@ pub(crate) enum Phase {
     Paused,
     /// The title left by itself.
     Exited,
-    /// The title asked for another executable, at this guest path.
+    /// The title does nothing but restart, last into this guest path.
     Relaunched(String),
     /// The title cannot continue.
     Fatal(String),
@@ -363,6 +364,10 @@ pub(crate) struct Shared {
     pub(crate) run: Mutex<RunState>,
     pub(crate) run_cv: Condvar,
     pub(crate) counters: Counters,
+    /// The settings in effect, for what a restart makes anew.
+    pub(crate) settings: Mutex<Settings>,
+    /// Times the title restarted into an XBE, its own or another.
+    pub(crate) restarts: AtomicU32,
     /// Nesting depth of `guest_hold` (guest-CPU thread only).
     holds: AtomicU32,
     /// The outermost hold stopped the guest's clock.
@@ -371,23 +376,16 @@ pub(crate) struct Shared {
     pub(crate) hold_wanted: AtomicBool,
 }
 
-/// The kernel's handles the machine's other threads use.
-pub(crate) struct KernelHandles {
-    pub(crate) clock: GuestClock,
-    pub(crate) wake: WakeHandle,
-    pub(crate) control: RunControl,
-    pub(crate) frame: FrameHold,
-}
-
 impl Shared {
     pub(crate) fn new(
         ram: Ram,
         tracker: Arc<WriteTracker>,
         cpu: Arc<CpuShared>,
         hub: Arc<IrqHub>,
-        kernel: KernelHandles,
+        kernel: Handles,
+        settings: Settings,
     ) -> Self {
-        let KernelHandles { clock, wake, control, frame } = kernel;
+        let Handles { clock, wake, control, frame } = kernel;
         Self {
             ram,
             tracker,
@@ -407,6 +405,8 @@ impl Shared {
             }),
             run_cv: Condvar::new(),
             counters: Counters::default(),
+            settings: Mutex::new(settings),
+            restarts: AtomicU32::new(0),
             holds: AtomicU32::new(0),
             hold_wanted: AtomicBool::new(true),
             hold_on: AtomicBool::new(false),
@@ -416,6 +416,11 @@ impl Shared {
     /// The APU, if the machine still has one.
     pub(crate) fn apu(&self) -> Option<Arc<Apu>> {
         lock(&self.apu).clone()
+    }
+
+    /// The volume in effect, 0.0 to 1.0.
+    pub(crate) fn volume(&self) -> f32 {
+        f32::from(lock(&self.settings).volume) / 100.0
     }
 
     /// The TSC of the console's 733 MHz processor at guest time `ns`.

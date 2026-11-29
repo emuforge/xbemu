@@ -13,11 +13,12 @@
 //! faults to the title), as the reference does; every other protection is
 //! recorded only and the pages stay read-write.
 //!
-//! Not here: the reference's file of the last title's RAM for a relaunch (a
-//! block always starts zeroed) and its files of the kept memory:
-//! [`Kernel::mm_keep_collect`] and [`Kernel::mm_keep_restore`] hand the ranges
-//! to and from the machine instead.
+//! Across a quick reboot the reference keeps the last title's RAM and the
+//! kept memory in files. Here [`Kernel::persisted`] hands both to the machine
+//! and the next boot takes them back ([`LastRam`],
+//! [`Kernel::mm_keep_restore`]).
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use xb_mem::{Access, ContigRequest};
@@ -96,6 +97,8 @@ struct Block {
 /// The memory manager's state.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The last title's RAM, until its pages are taken.
+    last_ram: LastRam,
     /// Virtual memory pages committed and decommitted (stats).
     pub commits: u64,
     pub decommits: u64,
@@ -436,7 +439,7 @@ impl Kernel {
         };
         self.mm.failed = 0;
         let va = CONTIG_WINDOW | pa;
-        self.gm.kfill(va, 0, size);
+        self.contig_fill(pa, size);
         // An aligned block below another leaves the pages its alignment
         // skipped free between them, and virtual memory takes the highest
         // free pages: the block takes them too. On the console the blocks
@@ -639,6 +642,7 @@ impl Kernel {
     // ----------------------------------------- memory kept for the next title
 
     /// The kept ranges' physical addresses and sizes.
+    #[cfg(test)]
     pub(crate) fn mm_kept(&self) -> Vec<(u32, u32)> {
         self.mm.kept.iter().map(|&(va, len)| (va & !CONTIG_WINDOW, len)).collect()
     }
@@ -648,6 +652,28 @@ impl Kernel {
     pub(crate) fn mm_keep_drop(&mut self, va: u32) {
         if let Some(i) = self.mm.kept.iter().position(|k| k.0 == va) {
             self.mm.kept.swap_remove(i);
+        }
+    }
+
+    /// RAM as the last title left it, for this one's contiguous blocks.
+    pub(crate) fn mm_last_ram(&mut self, ram: &[u8]) {
+        self.mm.last_ram = LastRam::new(ram, self.gm.ram_size());
+    }
+
+    /// Forgets the last title's RAM (a savestate's memory replaces it).
+    pub(crate) fn mm_last_ram_drop(&mut self) {
+        self.mm.last_ram = LastRam::default();
+    }
+
+    /// The contents of a new contiguous block at physical `pa`: each page
+    /// is what the last title left there, the first time it is taken, and
+    /// zeros otherwise.
+    fn contig_fill(&mut self, pa: u32, size: u32) {
+        self.gm.kfill(CONTIG_WINDOW | pa, 0, size);
+        for p in (pa..pa + size).step_by(PAGE_SIZE as usize) {
+            if let Some(page) = self.mm.last_ram.take(p) {
+                self.gm.kwrite(CONTIG_WINDOW | p, &page);
+            }
         }
     }
 
@@ -706,6 +732,33 @@ impl Kernel {
             self.mm.kept.push((va, len));
             log::info!(target: "kernel", "kept memory {va:08x}+{len} restored");
         }
+    }
+}
+
+/// RAM as the last title left it at its quick reboot. The console keeps RAM
+/// over one and does not clear a contiguous block. Test Drive's race
+/// executable sets up its frame buffers where its menu's were and draws its
+/// loading screen over the menu's last frame without clearing them. Here each
+/// XBE boots afresh, so the first contiguous block over a page gets it back.
+/// Pages of zeros are not kept, and a page taken is let go.
+#[derive(Default)]
+struct LastRam(HashMap<u32, Box<[u8]>>);
+
+impl LastRam {
+    /// Nothing is kept of a machine with another amount of RAM.
+    fn new(ram: &[u8], ram_size: u32) -> Self {
+        if ram.len() != ram_size as usize {
+            return Self::default();
+        }
+        let (pages, _) = ram.as_chunks::<{ PAGE_SIZE as usize }>();
+        let pages = (0..).step_by(PAGE_SIZE as usize).zip(pages);
+        let used = pages.filter(|(_, page)| page.iter().any(|&b| b != 0));
+        Self(used.map(|(pa, page)| (pa, page.as_slice().into())).collect())
+    }
+
+    /// The page at `pa`, if it is still the last title's; it is taken.
+    fn take(&mut self, pa: u32) -> Option<Box<[u8]>> {
+        self.0.remove(&(pa & !(PAGE_SIZE - 1)))
     }
 }
 
@@ -1652,6 +1705,36 @@ mod tests {
         assert_eq!(t.k.gm.phys.free_pages(), free - 3);
         assert_eq!(t.call32("MmClaimGpuInstanceMemory", &[0x2_0000, 0]), end);
         assert_eq!(t.k.gm.phys.free_pages(), free - 3);
+    }
+
+    #[test]
+    fn a_contiguous_block_is_what_the_last_title_left_there_once() {
+        let mut t = setup();
+        let va = t.k.mm_contig_alloc(3 * PAGE_SIZE);
+        assert_ne!(va, 0);
+        // The middle page stays zeros.
+        t.k.gm.kfill(va, 0xA5, PAGE_SIZE);
+        t.k.gm.kfill(va + 2 * PAGE_SIZE, 0x5A, PAGE_SIZE);
+        let ram = t.k.persisted().ram;
+        assert_eq!(ram.len(), t.k.gm.ram_size() as usize);
+
+        let mut n = setup();
+        n.k.mm_last_ram(&ram);
+        assert_eq!(n.k.mm_contig_alloc(3 * PAGE_SIZE), va, "the same place in an equal kernel");
+        let page = |n: &TestKernel, i: u32| n.k.gm.read_vec(va + i * PAGE_SIZE, PAGE_SIZE).unwrap();
+        assert!(page(&n, 0).iter().all(|&b| b == 0xA5));
+        assert!(page(&n, 1).iter().all(|&b| b == 0));
+        assert!(page(&n, 2).iter().all(|&b| b == 0x5A));
+        // Freed and taken again, it is this title's own memory: cleared.
+        n.call32("MmFreeContiguousMemory", &[va]);
+        assert_eq!(n.k.mm_contig_alloc(3 * PAGE_SIZE), va);
+        assert!((0..3).all(|i| page(&n, i).iter().all(|&b| b == 0)));
+        // Of another machine's RAM, or after a savestate's memory: nothing.
+        n.k.mm_last_ram(&ram[PAGE_SIZE as usize..]);
+        assert!(n.k.mm.last_ram.0.is_empty());
+        n.k.mm_last_ram(&ram);
+        n.k.mm_last_ram_drop();
+        assert!(n.k.mm.last_ram.0.is_empty());
     }
 
     #[test]

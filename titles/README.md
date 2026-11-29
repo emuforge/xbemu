@@ -25,6 +25,7 @@ Then run the tests as usual: `cargo test --workspace`.
 |---|---|---|---|
 | `halo-ce` | Halo: Combat Evolved (USA) | `4D530004` | `xb-kernel` `tests/title_boot.rs`, `xb-core` `tests/title_session.rs`, the title's known values in `xb-formats` `tests/game_image.rs` |
 | `fuzion-frenzy` | Fuzion Frenzy (USA) | `4D530002` | `xb-core` `tests/title_draws.rs` |
+| `chicago-enforcer` | Chicago Enforcer (USA) | `4B420005` | `xb-core` `tests/title_restart.rs` |
 
 The title ID is checked, so a wrong image under a key fails its test with a
 message and does no harm.
