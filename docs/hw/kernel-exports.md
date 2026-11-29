@@ -74,6 +74,7 @@ first dword pointing past itself), then the thread's frames.
 | `0x11000` | the IDT for a backend that has none: 256 interrupt gates to the kernel. A title's own page fault handler (vector 14) runs; its handlers of other vectors do not |
 | `0x11800` | a GDT image as the Xbox kernel's (null, code 08, data 10, TSS 18, KPCR 20 and 28), `0x11900` a TSS image: data only. With KVM, `SIDT` and `SGDT` give the backend's own tables; with the others, these |
 | `0x12000 .. 0x13000` | exports that run as guest code, then stubs (`fixups.rs`, xbdm stubs) |
+| `0x14000 .. 0x18000` | the pages mapped over the top of every thread's stack |
 
 Physical pages `0x10000 .. 0x30000` belong to the kernel; the rest of the
 area is ordinary free memory, as on the console once the kernel's INIT

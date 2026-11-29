@@ -479,6 +479,11 @@ impl GuestMem {
         self.space.map_window(&mut self.maps, va, pa, len, Access::ReadWrite).is_ok()
     }
 
+    /// A view made with `map_window` is gone. Its RAM is not freed.
+    pub(crate) fn unmap_window(&mut self, va: u32, len: u32) {
+        let _ = self.space.unmap(&mut self.maps, va, len);
+    }
+
     /// The title mapped RAM itself: another view of it, as a window is. With
     /// `pin` the pages stay where they are, as its tables name them.
     pub(crate) fn map_title(&mut self, va: u32, pa: u32, len: u32, access: Access, pin: bool) {

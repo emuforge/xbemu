@@ -79,6 +79,8 @@ const K_GDT: u32 = 0x11800;
 const K_TSS: u32 = 0x11900;
 const K_FAST: u32 = 0x12000; // exports run as guest code
 const K_FAST_END: u32 = 0x13000;
+/// The four pages that are mapped over every thread's stack (ps.rs).
+pub(crate) const STACK_OVER_PA: u32 = KERNEL_PA + 0x14000;
 /// The physical pages the kernel keeps of its area. The rest is free memory,
 /// as the Xbox kernel's area is once its INIT section is let go: Halo lays
 /// out its game state from 0x61000, and D3D's second page of visibility-test

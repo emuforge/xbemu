@@ -583,7 +583,63 @@ fn a_new_thread_starts_under_its_fx_save_area_and_tls() {
     assert_eq!(th.ctx.regs.eip, 0x3000);
     assert_eq!([t.r32(sp + 4), t.r32(sp + 8)], [0x2000, 0x99]);
     assert!(t.k.gm.mapped(th.stack_base + 0x3000), "zeroed pages over the stack's top");
-    assert_eq!(t.r32(obj + 0x12C), th.id, "UniqueThread");
+    assert_eq!(t.k.ob_lookup(t.r32(obj + 0x12C)).map(|h| h.0), Some(obj), "UniqueThread");
+}
+
+#[test]
+fn a_thread_s_id_is_a_handle_to_it_until_it_ends() {
+    let mut t = testing::kernel();
+    let main = t.k.current.unwrap();
+    let out = t.alloc(16);
+    t.call("PsCreateSystemThreadEx", &[out, 0, 0x8000, 0, out + 4, 0x2000, 0x99, 0, 0, 0]);
+    let (handle, id) = (t.r32(out), t.r32(out + 4));
+    assert_ne!(handle, id, "two handles");
+    let thread = t.k.ob_lookup(handle).unwrap();
+    assert_eq!(t.k.ob_lookup(id), Some(thread));
+    assert_eq!(t.r32(thread.0 + 0x12C), id, "UniqueThread");
+    // GetExitCodeThread's call, with the id
+    let ty = t.k.type_va[crate::kernel::ObType::Thread as usize];
+    assert_eq!(t.call32("ObReferenceObjectByHandle", &[id, ty, out + 8]), 0);
+    assert_eq!(t.r32(out + 8), thread.0);
+    // and with the id once the thread has ended
+    t.k.threads[main].priority = 7;
+    let w = t.k.thread_of(thread.0).unwrap();
+    assert_eq!(t.switch(), w);
+    t.k.set_eip(Kernel::trap(ORD_THREAD_RETURN));
+    t.entry(Exit::Trap);
+    assert_eq!(t.k.current, Some(main));
+    let invalid = t.call32("ObReferenceObjectByHandle", &[id, ty, out + 8]);
+    assert_eq!(invalid, crate::kernel::STATUS_INVALID_HANDLE);
+    assert_eq!(t.k.ob_lookup(handle), Some(thread), "its other handle stays");
+}
+
+#[test]
+fn a_thread_takes_the_ram_of_its_stack_and_no_more() {
+    let mut t = testing::kernel();
+    let main = t.k.current.unwrap();
+    let out = t.alloc(16);
+    // The first thread may grow the pool.
+    t.call("PsCreateSystemThreadEx", &[out, 0, 0x8000, 0, 0, 0x2000, 0, 1, 0, 0]);
+    let free = t.k.gm.phys.free_pages();
+    for (asked, pages) in [(0x1_0000, 16), (0x8001, 9), (0x100, 3)] {
+        let before = t.k.gm.phys.free_pages();
+        let args = [out, 0, asked, 0x24, 0, 0x2000, 0, 0, 0, 0];
+        assert_eq!(t.call32("PsCreateSystemThreadEx", &args), 0);
+        assert_eq!(before - t.k.gm.phys.free_pages(), pages, "asked for {asked:x}");
+        let (thread, _) = t.k.ob_lookup(t.r32(out)).unwrap();
+        let w = t.k.thread_of(thread).unwrap();
+        let top = t.k.threads[w].stack_base;
+        assert_eq!(t.r32(top + 0x3FFC), 0, "what is over it can be read");
+        // It ends: its stack is free, and the pages over it are still there
+        // for the next one.
+        t.k.threads[main].priority = 7;
+        assert_eq!(t.switch(), w);
+        t.k.set_eip(Kernel::trap(ORD_THREAD_RETURN));
+        t.entry(Exit::Trap);
+        assert!(!t.k.gm.mapped(top));
+        assert_eq!(t.k.gm.phys.free_pages(), free);
+        assert!(t.k.gm.phys.is_used(crate::kernel::STACK_OVER_PA), "still the kernel's");
+    }
 }
 
 // ------------------------------------------------------ frame-latency hold

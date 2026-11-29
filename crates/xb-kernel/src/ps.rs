@@ -25,8 +25,8 @@ use xb_types::{PAGE_SIZE, align_up};
 use crate::apc::{Apc, ApcChain};
 use crate::gm::KResult;
 use crate::kernel::{
-    Args, GPU_WINDOW, Kernel, ORD_THREAD_RETURN, ObType, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_HANDLE, STATUS_SUCCESS,
+    Args, GPU_WINDOW, Kernel, ORD_THREAD_RETURN, ObType, STACK_OVER_PA,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
 };
 use crate::platform::Platform;
 use crate::seh::SehLevel;
@@ -76,7 +76,7 @@ const STACK_GUARD: u32 = 0x10000;
 const DEFAULT_STACK: u32 = 0x10000;
 /// The least the kernel makes (nboxkrnl kernel.hpp).
 const KERNEL_STACK_SIZE: u32 = 0x3000;
-/// Zeroed pages over a thread's stack top.
+/// Pages over a thread's stack top ([`STACK_OVER_PA`]).
 const STACK_OVER: u32 = 0x4000;
 const DEFAULT_PRIORITY: i32 = 8;
 
@@ -227,11 +227,30 @@ impl Kernel {
         self.gm.kw32(head + 4, head);
     }
 
-    /// STACK_OVER's pages over a stack's top, those not mapped yet, zeroed.
+    /// STACK_OVER's pages over a stack's top, those not mapped yet. They are
+    /// the kernel's, and the same ones for every stack: a title that takes
+    /// all the RAM but what its threads need on a console has none for them
+    /// (NFL 2K3, with 28 threads).
     fn stack_over_map(&mut self, top: u32) {
-        for p in (top..top + STACK_OVER).step_by(PAGE_SIZE as usize) {
-            if !self.gm.space.is_mapped(p) {
-                self.gm.alloc_at(p, PAGE_SIZE);
+        for at in (0..STACK_OVER).step_by(PAGE_SIZE as usize) {
+            if !self.gm.space.is_mapped(top + at) {
+                self.gm.map_window(top + at, STACK_OVER_PA + at, PAGE_SIZE);
+            }
+        }
+    }
+
+    /// The pages over a stack's top are gone with it. In a savestate from
+    /// before they were shared, they are RAM of its own, which is freed.
+    fn stack_over_unmap(&mut self, top: u32) {
+        for va in (top..top + STACK_OVER).step_by(PAGE_SIZE as usize) {
+            match self.gm.space.translate(va) {
+                Some(pa) if (STACK_OVER_PA..STACK_OVER_PA + STACK_OVER).contains(&pa) => {
+                    self.gm.unmap_window(va, PAGE_SIZE);
+                }
+                Some(_) => {
+                    self.gm.free_at(va, PAGE_SIZE);
+                }
+                None => {}
             }
         }
     }
@@ -307,21 +326,26 @@ impl Kernel {
         // from there with a negative TLS index. Without the save area a
         // title's frames sat 0x210 bytes nearer the top than on the console:
         // Silent Hill 2 reads 0x170 bytes over its stack pointer near the
-        // bottom of its calls. The kernel makes no stack under
+        // bottom of its calls. All of it is in the size that was asked for,
+        // in whole pages, and the kernel makes no stack under
         // KERNEL_STACK_SIZE (Splinter Cell - Double Agent asks for less than
-        // a page).
+        // a page). Cxbx-Reloaded's PsCreateSystemThreadEx has the same size.
         let tls = align_up(tls_size, 4);
         let want = if stack_size != 0 { stack_size } else { DEFAULT_STACK };
-        let size = align_up(want + FX_SAVE_AREA + tls + 16, PAGE_SIZE).max(KERNEL_STACK_SIZE);
+        let size = align_up(want, PAGE_SIZE).max(KERNEL_STACK_SIZE);
+        if tls > size - FX_SAVE_AREA - 16 {
+            log::error!(target: "kernel", "ps: {tls} bytes of TLS do not fit in a stack of {size}");
+            return None;
+        }
         let base = self.stack_alloc(size)?;
         let top = base + size;
         let tib = top - FX_SAVE_AREA;
 
-        // Pages over the top, zeroed: on the console a title's thread starts
+        // Pages over the top, zeros unless a title writes there: on the console a title's thread starts
         // under more of the kernel's and XAPI's frames, and a read past the
         // top lands in memory there (Dave Mirra Freestyle BMX 2 indexes an
         // array on its stack with a stray byte, 0x80 bytes over the top;
-        // Shin Sangoku Musou 3 up to 0x3030 bytes). They go with the stack.
+        // Shin Sangoku Musou 3 up to 0x3030 bytes).
         self.stack_over_map(top);
         // the top page's: a slot may come back used
         let _ = self.gm.fill(tib, 0, FX_SAVE_AREA);
@@ -371,7 +395,13 @@ impl Kernel {
             exception_list: 0xFFFF_FFFF,
             ..Thread::default()
         };
-        self.gm.kw32(et + ET_UNIQUE_THREAD, id);
+        // The id that a title gets is a handle to the thread, of its own,
+        // which is closed as the thread ends (Cxbx-Reloaded). Finding Nemo
+        // waits for its loader with GetExitCodeThread on the id, until that
+        // fails. `id` is for the log and for I/O: a handle's number can be
+        // another thread's later.
+        let unique = self.ob_handle(et, ObType::Thread);
+        self.gm.kw32(et + ET_UNIQUE_THREAD, unique);
         Some(ti)
     }
 
@@ -704,7 +734,8 @@ impl Kernel {
             // threads per movie and load), the slot can hold a new thread.
             // Its ETHREAD stays, signaled, for whoever still holds a handle.
             let (limit, base) = (self.threads[c].stack_limit, self.threads[c].stack_base);
-            self.gm.free_at(limit, base + STACK_OVER - limit);
+            self.gm.free_at(limit, base - limit);
+            self.stack_over_unmap(base);
             self.stack_free(limit, base - limit);
             self.threads[c] = Thread::default();
         }
@@ -738,6 +769,13 @@ impl Kernel {
         let et = t.ethread;
         self.gm.kw32(et + ET_EXIT_STATUS, status);
         self.gm.kw32(et + KT_SIGNAL_STATE, 1); // the thread object is signaled
+        // Its id is not a handle any more. A title may have closed it, and
+        // in an older savestate it was none.
+        let unique = self.gm.kr32(et + ET_UNIQUE_THREAD);
+        if self.ob_lookup(unique) == Some((et, ObType::Thread)) {
+            self.ob_close(unique);
+        }
+        self.gm.kw32(et + ET_UNIQUE_THREAD, 0);
         self.resched = true;
     }
 
@@ -878,7 +916,8 @@ fn ps_create_system_thread_ex(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -
         k.gm.w32(a[0], h)?;
     }
     if a[4] != 0 {
-        k.gm.w32(a[4], id)?;
+        let unique = k.gm.r32(et + ET_UNIQUE_THREAD)?;
+        k.gm.w32(a[4], unique)?;
     }
     Ok(u64::from(STATUS_SUCCESS))
 }
