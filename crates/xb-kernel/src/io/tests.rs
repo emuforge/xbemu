@@ -622,10 +622,17 @@ fn an_overlapped_read_pends_and_completes_through_the_poll_with_its_event_set() 
     assert_eq!(fx.r32(obj + FO_EVENT + 4), 1);
 
     // Part of a sector goes through the cache and completes in the call
-    // (Wreckless); a read past the end fails at once and leaves the
+    // (Wreckless), whose thread waits for the drive; a read past the end fails at once and leaves the
     // IoStatusBlock alone (Forza).
     let (iosb, zero) = (fx.iosb(), fx.put(&0u64.to_le_bytes()));
-    let st = fx.tk.call32("NtReadFile", &[h, ev, 0, 0, iosb, buf, 12, zero]);
+    let ti = fx.thread();
+    fx.tk.call32("NtReadFile", &[h, ev, 0, 0, iosb, buf, 12, zero]);
+    assert_eq!(fx.tk.k.threads[ti].state, ThreadState::Waiting);
+    fx.tk.k.threads[ti].ctx = fx.tk.k.frame;
+    fx.pump("the cached read", |fx| fx.tk.k.threads[ti].state == ThreadState::Ready);
+    fx.tk.k.frame = fx.tk.k.threads[ti].ctx;
+    fx.tk.k.threads[ti].state = ThreadState::Running;
+    let st = fx.tk.k.frame.regs.gpr[reg::EAX];
     assert_eq!((st, fx.status(iosb)), (STATUS_SUCCESS, (STATUS_SUCCESS, 12)));
     assert_eq!(fx.bytes(buf, 12), data[..12]);
     let (iosb, end) = (fx.iosb(), fx.put(&u64::from(MAP_LEN).to_le_bytes()));
@@ -683,7 +690,7 @@ fn a_synchronous_read_waits_out_the_drives_time_with_its_thread_parked() {
     let mut fx = fixture();
     fx.tk.k.io_title_timing(0x4D53_0004, "Halo"); // the drives' own time
     let timing = fx.tk.k.io.timing;
-    assert!(timing.enabled);
+    assert!(timing.sync_transfer);
     let h = fx.open(&format!(r"{CD}\maps\a10.map"), READ, FILE_OPEN, SYNC);
     let data = pattern(MAP_LEN as usize, 5);
     const LEN: u32 = 0x8_0000;
@@ -776,18 +783,34 @@ fn the_drives_statistics_charge_a_timed_read_its_drive_time() {
 }
 
 #[test]
-fn the_fast_disc_speed_spares_a_synchronous_read_the_drives_time_except_for_a_title_that_needs_it()
-{
-    // Chosen fast, Halo's short synchronous read completes in its call.
+fn the_fast_disc_speed_waits_for_the_request_alone_except_for_a_title_that_needs_the_drives_time() {
+    // Chosen fast, Halo's read still makes its thread wait, so that others
+    // run, but for no longer than the request however much is read.
     let mut fx = fixture();
     fx.tk.k.console.device_timing = Some(TimingMode::Off);
     fx.tk.k.io_title_timing(0x4D53_0004, "Halo");
-    assert!(!fx.tk.k.io.timing.enabled);
+    let timing = fx.tk.k.io.timing;
+    assert!(!timing.sync_transfer);
     let h = fx.open(&format!(r"{CD}\maps\a10.map"), READ, FILE_OPEN, SYNC);
-    let (buf, iosb) = (fx.mem(4096), fx.iosb());
-    let st = fx.tk.call32("NtReadFile", &[h, 0, 0, 0, iosb, buf, 4096, 0]);
-    assert_eq!(st, STATUS_SUCCESS);
-    assert_eq!(fx.status(iosb), (STATUS_SUCCESS, 4096));
+    const LEN: u32 = 0x8_0000;
+    let (buf, iosb) = (fx.mem(LEN), fx.iosb());
+    let ti = fx.thread();
+    let issued = fx.tk.k.now();
+    let st = fx.tk.call32("NtReadFile", &[h, 0, 0, 0, iosb, buf, LEN, 0]);
+    assert_eq!((st, fx.tk.k.threads[ti].state), (STATUS_PENDING, ThreadState::Waiting));
+    fx.tk.k.threads[ti].ctx = fx.tk.k.frame;
+    fx.pump("the fast read", |fx| fx.tk.k.threads[ti].state == ThreadState::Ready);
+    let request = timing.sync_cost(DeviceKind::Disc, 0).as_nanos() as u64;
+    assert_eq!(fx.tk.k.io.stats[DISC].charged_ns, request);
+    assert!(request != 0 && fx.tk.k.now() >= issued + request);
+    assert_eq!(fx.status(iosb), (STATUS_SUCCESS, LEN));
+
+    // What the cache holds still completes in the call.
+    fx.tk.k.frame = fx.tk.k.threads[ti].ctx;
+    fx.tk.k.threads[ti].state = ThreadState::Running;
+    let off = fx.put(&0x1000u64.to_le_bytes());
+    let st = fx.tk.call32("NtReadFile", &[h, 0, 0, 0, iosb, buf, 4096, off]);
+    assert_eq!((st, fx.tk.k.threads[ti].state), (STATUS_SUCCESS, ThreadState::Running));
 
     // KotOR II keeps the drives' own time whatever was chosen.
     let mut fx = fixture();

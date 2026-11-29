@@ -3,10 +3,13 @@
 //!
 //! This crate only computes; the kernel waits.
 //!
-//! Why it matters: at a PC's speed a load runs without its thread ever
-//! waiting, so a title's lower-priority threads do not run until it is done.
-//! Morrowind starts its loading screen's thread as a cell load begins and
-//! froze leaving a building when the load finished first.
+//! Why it matters: at a PC's speed a load would run without its thread ever
+//! waiting, so a title's lower-priority threads would not run until it is
+//! done. Morrowind starts its loading screen's thread as a cell load begins
+//! and froze leaving a building when the load finished first. Tiger Woods 06
+//! and 07 crashed as they started, and NHL 2K6 and 2K7 stopped at a loading
+//! screen. So a read that goes to a drive
+//! always makes its thread wait, and the speed only says for how long.
 
 use std::time::Duration;
 
@@ -34,8 +37,9 @@ impl DeviceRate {
 /// How closely I/O follows the console's drive speeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TimingMode {
-    /// Synchronous reads take no drive time. Overlapped reads still take the
-    /// quarter-speed cost: they must land a little later than the call.
+    /// Synchronous reads take a quarter of the drives' time for a request
+    /// and none for the transfer. Overlapped reads take the quarter-speed
+    /// cost: they must land a little later than the call.
     Off,
     /// A quarter of the drives' time.
     Quarter,
@@ -61,12 +65,13 @@ impl TimingMode {
     }
 }
 
-/// The drives' speeds and whether synchronous I/O waits for them.
+/// The drives' speeds and what of them a synchronous read takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceTiming {
-    /// Synchronous reads the file system's cache does not hold wait for the
-    /// drive. Overlapped reads always take their cost.
-    pub enabled: bool,
+    /// A synchronous read the file system's cache does not hold takes the
+    /// transfer's time as well as the request's. Overlapped reads always
+    /// take both.
+    pub sync_transfer: bool,
     /// The DVD drive.
     pub disc: DeviceRate,
     /// The hard disk.
@@ -89,11 +94,13 @@ impl DeviceTiming {
     #[must_use]
     pub const fn for_mode(mode: TimingMode) -> Self {
         match mode {
-            TimingMode::Console => {
-                Self { enabled: true, disc: Self::CONSOLE_DISC, hard_disk: Self::CONSOLE_HARD_DISK }
-            }
+            TimingMode::Console => Self {
+                sync_transfer: true,
+                disc: Self::CONSOLE_DISC,
+                hard_disk: Self::CONSOLE_HARD_DISK,
+            },
             TimingMode::Off | TimingMode::Quarter => Self {
-                enabled: matches!(mode, TimingMode::Quarter),
+                sync_transfer: matches!(mode, TimingMode::Quarter),
                 disc: DeviceRate { request_us: 125, kb_per_s: 27600 },
                 hard_disk: DeviceRate { request_us: 50, kb_per_s: 80000 },
             },
@@ -122,12 +129,10 @@ impl DeviceTiming {
 
     /// The drive's time for a transfer of `bytes` on a device of `kind`.
     ///
-    /// An overlapped read always takes it, timing enabled or not: Total
-    /// Immersion Racing polls its first video's read once right after issuing
-    /// it and breaks if the data is already there. A synchronous read takes it
-    /// only when [`enabled`](Self::enabled) and the file's cached window does
-    /// not hold the bytes ([`File::cache_fill`](crate::File::cache_fill)
-    /// gives the byte count to charge).
+    /// An overlapped read always takes it: Total Immersion Racing polls its
+    /// first video's read once right after issuing it and breaks if the data
+    /// is already there. A synchronous read takes
+    /// [`sync_cost`](Self::sync_cost).
     #[must_use]
     pub fn cost(&self, kind: DeviceKind, bytes: u32) -> Duration {
         match kind {
@@ -136,12 +141,21 @@ impl DeviceTiming {
         }
     }
 
+    /// The time a synchronous read takes that the file's cached window does
+    /// not hold ([`File::cache_fill`](crate::File::cache_fill) gives the byte
+    /// count to charge). It is never zero: the thread has to wait for others
+    /// to run (the module's documentation).
+    #[must_use]
+    pub fn sync_cost(&self, kind: DeviceKind, bytes: u32) -> Duration {
+        self.cost(kind, if self.sync_transfer { bytes } else { 0 })
+    }
+
     /// The line the reference logs when timing is set.
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
             "console timing {}: disc {} us + {} kB/s, hard disk {} us + {} kB/s",
-            if self.enabled { "on" } else { "off" },
+            if self.sync_transfer { "on" } else { "off" },
             self.disc.request_us,
             self.disc.kb_per_s,
             self.hard_disk.request_us,
@@ -215,8 +229,8 @@ mod tests {
                 assert!(q * 4 <= f && f <= q * 4 + 4, "{kind:?} {bytes}: {f} vs {q}");
             }
         }
-        assert!(quarter.enabled);
-        assert!(!DeviceTiming::for_mode(TimingMode::Off).enabled);
+        assert!(quarter.sync_transfer);
+        assert!(!DeviceTiming::for_mode(TimingMode::Off).sync_transfer);
     }
 
     #[test]
@@ -225,9 +239,20 @@ mod tests {
         assert_eq!(TimingMode::from_name(" Fast\n"), Some(TimingMode::Off));
         assert_eq!(TimingMode::from_name("quarter"), Some(TimingMode::Quarter));
         assert_eq!(TimingMode::from_name("warp"), None);
-        // fast: synchronous reads do not wait, overlapped ones still land later
-        let fast = DeviceTiming::for_mode(TimingMode::Off);
-        assert!(!fast.enabled && !fast.cost(DeviceKind::Disc, 2048).is_zero());
+    }
+
+    #[test]
+    fn the_fast_speed_waits_for_the_request_however_long_the_read() {
+        let (fast, quarter) =
+            (DeviceTiming::for_mode(TimingMode::Off), DeviceTiming::for_mode(TimingMode::Quarter));
+        for kind in [DeviceKind::Disc, DeviceKind::HardDisk] {
+            let request = fast.sync_cost(kind, 2048);
+            assert!(!request.is_zero());
+            assert_eq!(fast.sync_cost(kind, 64 << 20), request);
+            assert!(quarter.sync_cost(kind, 2048) > request);
+            // Overlapped reads land later by their length too.
+            assert_eq!(fast.cost(kind, 1 << 20), quarter.cost(kind, 1 << 20));
+        }
     }
 
     #[test]

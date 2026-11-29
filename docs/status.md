@@ -23,7 +23,7 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | In-game menu | Guide button, F1 or Escape; pauses the title; settings are saved |
 | Savestates | ten slots a title, with pictures; a title can start from one (`--state`) |
 | Restarts | a title restarts into another of its executables, or its own, in the same process (`XLaunchNewImage`), with its launch data, the memory it keeps and what else it left in RAM |
-| Disc speed | console speed or fast loading, switchable while a title runs |
+| Disc speed | console speed or fast loading, switchable while a title runs. A read that goes to a drive makes its thread wait at either speed: fast loading leaves out the transfer's time |
 | Compatibility lab | titles run without a window, a whole collection unattended or one driven live, and made into published results (`apps/xbemu-lab/README.md`). Replaying a recorded route is experimental. Live sessions need a Unix host |
 | Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; `host_performance = false` in `settings.txt` leaves the host as it is set |
 

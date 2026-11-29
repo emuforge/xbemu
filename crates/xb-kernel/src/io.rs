@@ -1083,10 +1083,11 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
         n = (size - off).min(u64::from(len)) as u32;
         runs_cut(&mut runs, n);
         resident_runs(k, &runs)?;
-        // console timing: a synchronous read the cache doesn't hold waits for the drive
+        // A synchronous read the cache doesn't hold waits for the drive, at
+        // any speed: the other threads run meanwhile.
         let timing = k.io.timing;
         let kind = file.device_kind();
-        let drive = timing.enabled && !is_async && can_block(k) && !file.cache_holds(off, n);
+        let drive = !is_async && can_block(k) && !file.cache_holds(off, n);
         let later = is_async || drive || (n >= SYNC_LATER_MIN && can_block(k));
         // An overlapped read always takes the drive's time, console timing
         // or not: it lands a little later than the call, as on the Xbox.
@@ -1095,7 +1096,7 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
         let cost = if is_async {
             timing.cost(kind, n)
         } else if drive {
-            timing.cost(kind, file.cache_fill(off, n))
+            timing.sync_cost(kind, file.cache_fill(off, n))
         } else {
             Duration::ZERO
         };
