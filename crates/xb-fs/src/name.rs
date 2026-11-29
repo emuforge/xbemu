@@ -8,11 +8,18 @@ pub const FATX_MAX_NAME: usize = 42;
 /// Matches `name` against a directory enumeration's mask, ignoring ASCII
 /// case: `*` is any run of characters (none too), `?` exactly one.
 ///
-/// This is the whole of it: no DOS rules, so `*.*` needs a dot in the name.
-/// Riddick deletes its save's fillers with `_filler???`, which must not match
-/// anything else.
+/// One DOS rule: a mask that ends with `*.` is also for names without a dot.
+/// Trivial Pursuit: Unhinged finds its languages, which are folders, with
+/// `d:\Data\*.`, and without one it says that the disc is dirty. There are no
+/// others, so `*.*` needs a dot in the name. Riddick deletes its save's
+/// fillers with `_filler???`, which must not match anything else.
 #[must_use]
 pub fn wildcard_match(mask: &str, name: &str) -> bool {
+    let no_extension = mask.strip_suffix('.').filter(|m| m.ends_with('*') && !name.contains('.'));
+    plain_match(mask, name) || no_extension.is_some_and(|mask| plain_match(mask, name))
+}
+
+fn plain_match(mask: &str, name: &str) -> bool {
     let (m, n): (Vec<char>, Vec<char>) = (mask.chars().collect(), name.chars().collect());
     // `star`: the last `*` seen and the name position it was tried at.
     let (mut mi, mut ni, mut star) = (0, 0, None);
@@ -191,6 +198,10 @@ mod tests {
         assert!(wildcard_match("*.*", "a.b"));
         assert!(!wildcard_match("*.*", "noext"));
         assert!(wildcard_match("*", "noext"));
+        assert!(wildcard_match("*.", "English - UK"));
+        assert!(wildcard_match("E*.", "english") && !wildcard_match("E*.", "French"));
+        assert!(wildcard_match("*.", "dot.") && !wildcard_match("*.", "a.b"));
+        assert!(!wildcard_match("a.", "a"));
     }
 
     #[test]
