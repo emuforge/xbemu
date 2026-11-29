@@ -1208,7 +1208,9 @@ fn write_data(k: &mut Kernel, a: &Args, data: Vec<u8>, va: u32, later: bool) -> 
     // - Redeemer took its settings' write as failed; and Breakdown, which
     // copies a level's blocks to the cache drive in 16 KiB overlapped writes
     // with an event, took WriteFile's ERROR_IO_PENDING as a failed copy.
-    let pends = if file.is_async() { file.no_buffering() } else { can_block(k) };
+    // One that makes the file longer completes in the call too.
+    let overlapped_pends = file.write_pends(off, len);
+    let pends = if file.is_async() { overlapped_pends } else { can_block(k) };
     let mut rq = Request {
         write: true,
         off,
@@ -1240,7 +1242,7 @@ fn write_data(k: &mut Kernel, a: &Args, data: Vec<u8>, va: u32, later: bool) -> 
     };
     log::trace!(target: "fs", "write {} +{off:x} {len} from {va:08x} -> {st:08x}", file.path());
     file.advance(at, off + u64::from(n));
-    k.io_finish(&file, a, st, n, file.no_buffering()) // cached: in the call
+    k.io_finish(&file, a, st, n, overlapped_pends)
 }
 
 /// NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset)

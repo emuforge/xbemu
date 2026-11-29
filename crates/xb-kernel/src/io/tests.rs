@@ -125,6 +125,14 @@ impl Fx {
     }
 
     /// An IO_STATUS_BLOCK no call has written.
+    /// Sets a file's size, as Sniper Elite does: its overlapped writes past
+    /// the cache pend, as they do not make it longer.
+    fn set_size(&mut self, h: u32, size: u64) {
+        let (iosb, info) = (self.iosb(), self.put(&size.to_le_bytes()));
+        let st = self.tk.call32("NtSetInformationFile", &[h, iosb, info, 8, 20]);
+        assert_eq!(st, STATUS_SUCCESS);
+    }
+
     fn iosb(&mut self) -> u32 {
         let va = self.mem(8);
         self.tk.k.gm.w32(va, UNTOUCHED).unwrap();
@@ -863,6 +871,7 @@ fn overlapped_requests_complete_in_the_order_they_were_issued_across_the_drives(
         options::FILE_NO_INTERMEDIATE_BUFFERING,
     );
     assert_eq!(st, STATUS_SUCCESS);
+    fx.set_size(disk, 4096);
     let (buf, zero) = (fx.pages(2), fx.put(&0u64.to_le_bytes()));
     let (read, write) = (fx.iosb(), fx.iosb());
     let ti = fx.thread();
@@ -893,6 +902,34 @@ fn overlapped_requests_complete_in_the_order_they_were_issued_across_the_drives(
 }
 
 #[test]
+fn an_overlapped_write_that_makes_the_file_longer_is_done_in_the_call() {
+    let mut fx = fixture();
+    // ESPN Winter X Games Snowboarding 2002: a new file, past the cache, with
+    // neither event nor APC. Then a block at its end.
+    let (st, _, h) = fx.create(
+        0,
+        &format!(r"{E}\grow.bin"),
+        RW,
+        share::ALL,
+        FILE_CREATE,
+        options::FILE_NO_INTERMEDIATE_BUFFERING,
+    );
+    assert_eq!(st, STATUS_SUCCESS);
+    let data = pattern(4096, 5);
+    let (src, iosb) = (fx.put(&data), fx.iosb());
+    for at in [0u64, 2048] {
+        let at = fx.put(&at.to_le_bytes());
+        let st = fx.tk.call32("NtWriteFile", &[h, 0, 0, 0, iosb, src, 4096, at]);
+        assert_eq!((st, fx.status(iosb)), (STATUS_SUCCESS, (STATUS_SUCCESS, 4096)));
+    }
+    assert_eq!(fx.e.file_bytes("grow.bin").unwrap(), [&data[..2048], &data[..]].concat());
+    // Now it is inside the file.
+    let zero = fx.put(&0u64.to_le_bytes());
+    let st = fx.tk.call32("NtWriteFile", &[h, 0, 0, 0, iosb, src, 4096, zero]);
+    assert_eq!(st, STATUS_PENDING);
+}
+
+#[test]
 fn a_close_waits_for_the_files_requests_in_flight() {
     let mut fx = fixture();
     // Oddworld: Stranger's Wrath writes overlapped and unbuffered and closes
@@ -906,6 +943,7 @@ fn a_close_waits_for_the_files_requests_in_flight() {
         options::FILE_NO_INTERMEDIATE_BUFFERING,
     );
     assert_eq!(st, STATUS_SUCCESS);
+    fx.set_size(h, 512);
     let data = pattern(512, 7);
     let (src, iosb, zero) = (fx.put(&data), fx.iosb(), fx.put(&0u64.to_le_bytes()));
     let st = fx.tk.call32("NtWriteFile", &[h, 0, 0, 0, iosb, src, 512, zero]);
@@ -1004,6 +1042,7 @@ fn scatter_and_gather_work_on_the_pages_their_array_names() {
         options::FILE_NO_INTERMEDIATE_BUFFERING,
     );
     assert_eq!(st, STATUS_SUCCESS);
+    fx.set_size(h, u64::from(2 * PAGE_SIZE + 100));
     let src = fx.pages(3);
     let data = pattern(3 * PAGE_SIZE as usize, 11);
     fx.tk.k.gm.write(src, &data).unwrap();

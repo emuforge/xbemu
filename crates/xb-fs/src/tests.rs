@@ -1383,10 +1383,15 @@ fn completion_rules_follow_the_handle_and_the_drive() {
     // Whole sectors on a handle with the cache: pends only with an event or
     // APC; writes never (Breakdown).
     assert!(cached.read_pends(0, 512, true) && !cached.read_pends(0, 512, false));
-    assert!(!cached.write_pends());
+    assert!(!cached.write_pends(0, 512));
     // Past the cache: reads and writes pend (Sniper Elite).
-    assert!(direct.no_buffering() && direct.read_pends(0, 512, false) && direct.write_pends());
-    assert!(!sync.read_pends(0, 512, true) && !sync.write_pends());
+    assert!(
+        direct.no_buffering() && direct.read_pends(0, 512, false) && direct.write_pends(0, 4096)
+    );
+    // A write that makes the file longer is done in the call (ESPN Winter X Games).
+    assert!(!direct.write_pends(4096, 512) && !direct.write_pends(0, 4097));
+    assert!(!direct.write_pends(u64::MAX, 512));
+    assert!(!sync.read_pends(0, 512, true) && !sync.write_pends(0, 512));
 
     // Console timing's cache window: the pages of the last drive read.
     assert!(!sync.cache_holds(0, 1));

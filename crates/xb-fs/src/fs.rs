@@ -1140,9 +1140,17 @@ impl File {
     /// disk. Sniper Elite waits for `ERROR_IO_PENDING` on those; a write
     /// through the cache completes in the call whatever event or APC it has
     /// (Breakdown takes a pending one for a failed copy).
+    ///
+    /// So does one that makes the file longer, as on Windows: ESPN Winter X
+    /// Games Snowboarding 2002 writes its cache files from empty, takes a
+    /// pending write for a failed one and issues it again each frame, with a
+    /// black screen. Sniper Elite sets its file's size first.
     #[must_use]
-    pub fn write_pends(&self) -> bool {
-        self.is_async && self.no_buffering && self.is_hard_disk_file()
+    pub fn write_pends(&self, offset: u64, len: u32) -> bool {
+        self.is_async
+            && self.no_buffering
+            && self.is_hard_disk_file()
+            && offset.saturating_add(u64::from(len)) <= self.size()
     }
 
     /// Console timing: the file system's cache holds the `len` bytes at
