@@ -5,7 +5,8 @@ going.
 
 xbemu is early. Linux x86-64 is the first platform; macOS on Apple silicon
 builds and runs a title through MoltenVK, not yet at full speed everywhere.
-A handful of titles have been run.
+What titles do
+on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 
 ## What works
 
@@ -27,13 +28,18 @@ A handful of titles have been run.
 
 ## Titles
 
+[emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/) has each
+title's newest result, with pictures, and
+[what stops titles](https://emuforge.org/emulators/xbemu/compatibility/problems/),
+most of all that a title relaunches. These results are automatic: they say that
+a title shows a picture and keeps running, and not how well it plays. Titles
+that people have watched:
+
 | Title | State |
 |---|---|
 | Halo: Combat Evolved | in game at full speed |
 | Fuzion Frenzy | in game, close to full speed |
 | Tiger Woods PGA Tour 2004 | in game at full speed |
-| Halo 2 | reaches its title screen |
-| Ninja Gaiden Black | boots, shows no picture |
 
 ## Limitations
 
