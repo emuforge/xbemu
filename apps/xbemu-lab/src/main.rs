@@ -462,18 +462,13 @@ fn vouch(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// The pictures to publish of a sweep: spread over it, with the last.
+/// The pictures to publish of a sweep, as forge chooses them.
 fn pictures(folder: &Path) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = (0..)
+    let all: Vec<PathBuf> = (0..)
         .map(|n| folder.join(format!("scene{n:02}.jpg")))
         .take_while(|path| path.is_file())
         .collect();
-    let most = usize::from(data::PICTURES);
-    if all.len() > most {
-        let last = all.len() - 1;
-        all = (0..most).map(|n| all[n * last / (most - 1)].clone()).collect();
-    }
-    all
+    all[data::chosen(all.len())].to_vec()
 }
 
 fn pack(args: &Args) -> Result<(), String> {
@@ -565,9 +560,8 @@ mod tests {
             std::fs::write(dir.join(format!("scene{n:02}.jpg")), "").unwrap();
         }
         let chosen = pictures(&dir);
-        assert_eq!(chosen.len(), usize::from(data::PICTURES));
-        assert!(chosen[0].ends_with("scene00.jpg") && chosen[5].ends_with("scene19.jpg"));
-        assert!(chosen.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(chosen.len(), data::SHOWN);
+        assert!(chosen[0].ends_with("scene10.jpg") && chosen[1].ends_with("scene11.jpg"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
