@@ -115,7 +115,7 @@ not, the kernel resumes with `RunFlags::exit_when_interruptible`.
 
 | Crate | Owns |
 |---|---|
-| `xb-types` | shared vocabulary |
+| `xb-types` | shared vocabulary; savestates are encoded by forge's `forge-state` |
 | `xb-formats` | CCI, XDVDFS, XBE parsing |
 | `xb-testkit` | test support: finds the game images in the titles stash |
 | `xb-mem` | RAM, page table, physical page allocator, write tracking |

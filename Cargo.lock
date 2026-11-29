@@ -546,12 +546,17 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=ae1a6d5882552cedb4c16de7172e98704a74dbc4#ae1a6d5882552cedb4c16de7172e98704a74dbc4"
+source = "git+https://github.com/emuforge/forge?rev=547759b36f2b0df034151d801f376788922c9ef9#547759b36f2b0df034151d801f376788922c9ef9"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "forge-state"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=547759b36f2b0df034151d801f376788922c9ef9#547759b36f2b0df034151d801f376788922c9ef9"
 
 [[package]]
 name = "futures"
@@ -2640,6 +2645,9 @@ version = "0.1.0"
 [[package]]
 name = "xb-types"
 version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
 
 [[package]]
 name = "xbemu"

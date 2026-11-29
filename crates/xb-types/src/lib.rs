@@ -1,8 +1,8 @@
 //! Shared vocabulary of the xbemu core: addresses, pad state, settings,
 //! interrupt lines and the memory traits the CPU backends implement.
 //!
-//! This crate sits at the bottom of the workspace. It depends on nothing and
-//! holds only what two or more crates must agree on.
+//! This crate sits at the bottom of the workspace. It depends only on forge's
+//! savestate encoding, and holds only what two or more crates must agree on.
 #![forbid(unsafe_code)]
 
 pub mod irq;
@@ -11,6 +11,8 @@ pub mod pad;
 pub mod settings;
 pub mod state;
 pub mod thread;
+
+pub use forge_state::state_fields;
 
 /// Size of a guest page. The Xbox's Pentium III uses 4 KiB pages (4 MiB large
 /// pages exist only in the kernel's own mappings, which this core models as
