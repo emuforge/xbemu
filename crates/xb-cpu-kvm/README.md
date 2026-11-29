@@ -9,6 +9,11 @@ rationale: `docs/hw/cpu-kvm.md`.
 - The VM, its vCPU and the run loop (`src/linux/mod.rs`).
 - The guest's real page tables, GDT, IDT, exception stubs and trap page, kept
   in a hidden memory slot (`src/linux/tables.rs`).
+- MMX instructions with an operand-size prefix, which the console's processor
+  ignores and the host's takes for SSE2's. One that faults because its operand
+  is not aligned runs on an aligned copy, if its low 64 bits are MMX's result
+  (`src/linux/mmx.rs`). The others are not told apart: they run as SSE2's, or
+  fault.
 - The `PageProtector` used for write tracking: `mprotect` on the mapping
   behind the RAM slot (`src/linux/ram.rs`), and the operand decoder that
   locates the faulting page (`src/linux/decode.rs`).

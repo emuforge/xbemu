@@ -68,7 +68,11 @@ pub(crate) const DF_STUB_VA: u32 = STUB_VA + 0x100;
 pub(crate) const FLUSH_STUB_VA: u32 = STUB_VA + 0x200;
 /// Where `FLUSH_STUB_VA` stops.
 pub(crate) const FLUSH_STUB_END: u32 = FLUSH_STUB_VA + 4;
+/// Where an instruction of the guest's runs on [`OPERAND_VA`] (`mmx.rs`).
+pub(crate) const COPY_STUB_VA: u32 = STUB_VA + 0x300;
 const DF_STACK_VA: u32 = SYSTEM_VA + 2 * PAGE;
+/// Sixteen aligned bytes: the far end of the double-fault stack's page.
+pub(crate) const OPERAND_VA: u32 = DF_STACK_VA;
 
 /// The value of CR3: the page directory's guest-physical address.
 pub(crate) const CR3: u32 = HIDDEN_GPA + PD_OFF;
@@ -176,6 +180,13 @@ impl Tables {
             };
             self.write(SYS_OFF + IDT_OFF + v * 8, &gate);
         }
+    }
+
+    /// Puts `code` (which ends in `HLT`) at [`COPY_STUB_VA`] and `operand`
+    /// at [`OPERAND_VA`].
+    pub(crate) fn set_copy_stub(&mut self, code: &[u8], operand: &[u8; 16]) {
+        self.write(STUB_OFF + (COPY_STUB_VA - STUB_VA), code);
+        self.write(DF_STACK_OFF, operand);
     }
 
     /// Points the FS descriptor at `base`, so reloading FS keeps the base.

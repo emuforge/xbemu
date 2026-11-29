@@ -12,6 +12,7 @@
 mod census;
 mod decode;
 mod kick;
+mod mmx;
 mod ram;
 mod tables;
 
@@ -35,8 +36,8 @@ pub use self::kick::KICK_SIGNAL_OFFSET;
 use self::kick::KickState;
 use self::ram::{Mmap, PAGE, Protector};
 use self::tables::{
-    CR3, DF_STUB_VA, FLUSH_STUB_END, FLUSH_STUB_VA, GDT_LIMIT, GDT_VA, IDT_VA, SEL_CODE, SEL_DATA,
-    SEL_FS, SEL_TSS, STUB_VA, TSS_VA, Tables, Target,
+    COPY_STUB_VA, CR3, DF_STUB_VA, FLUSH_STUB_END, FLUSH_STUB_VA, GDT_LIMIT, GDT_VA, IDT_VA,
+    SEL_CODE, SEL_DATA, SEL_FS, SEL_TSS, STUB_VA, TSS_VA, Tables, Target,
 };
 pub use self::tables::{HIDDEN_GPA, HIDDEN_LEN, SYSTEM_VA, SYSTEM_VA_LEN};
 
@@ -290,22 +291,28 @@ impl KvmCpu {
         };
         self.set_kregs(regs);
         self.set_interrupt_window(false);
+        self.run_stub(FLUSH_STUB_END)?;
+        self.census.why(Why::Flush, false);
+        Ok(())
+    }
+
+    /// Runs a stub, which the registers are set for, up to the `HLT` that
+    /// ends at `end`.
+    fn run_stub(&mut self, end: u32) -> Result<(), String> {
         loop {
             match self.kvm_run() {
                 Ok(())
-                    if self.exit_reason() == KVM_EXIT_HLT
-                        && self.kregs().rip == u64::from(FLUSH_STUB_END) =>
+                    if self.exit_reason() == KVM_EXIT_HLT && self.kregs().rip == u64::from(end) =>
                 {
-                    self.census.why(Why::Flush, false);
                     return Ok(());
                 }
                 // A kick: it stays pending and is honoured by the caller's
-                // loop; finish the flush first.
+                // loop; finish the stub first.
                 Err(libc::EINTR | libc::EAGAIN) => self.clear_immediate_exit(),
                 Ok(()) if self.exit_reason() == KVM_EXIT_INTR => self.clear_immediate_exit(),
                 other => {
                     return Err(format!(
-                        "TLB flush stub ended with {other:?}, exit reason {}, eip {:#010x}",
+                        "the stub to {end:#010x} ended with {other:?}, exit reason {}, eip {:#010x}",
                         self.exit_reason(),
                         self.kregs().rip
                     ));
@@ -512,6 +519,13 @@ impl KvmCpu {
             self.census.vector(true, vector);
             return Some(Exit::SoftwareInterrupt(vector));
         }
+        if vector == 13 && code == 0 {
+            match self.run_unaligned() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some(Exit::Fatal(e)),
+            }
+        }
         if vector != 14 || !has_code {
             self.census.why(Why::Exception, true);
             self.census.vector(false, vector);
@@ -536,6 +550,36 @@ impl KvmCpu {
                 Some(Exit::Exception { vector, error_code: code, address })
             }
         }
+    }
+
+    /// Runs the instruction at EIP, which took a general protection fault,
+    /// if it is one the console runs as MMX on an unaligned operand
+    /// (`mmx.rs`). `false` if it is not, with nothing changed.
+    fn run_unaligned(&mut self) -> Result<bool, String> {
+        let before = self.kregs();
+        let mut regs = Regs::default();
+        regs_from_kvm(&before, &mut regs);
+        // The longest of them has nine bytes; a page may end sooner.
+        let mut code = [0u8; 9];
+        let readable = (0..=code.len())
+            .rev()
+            .find(|&n| self.read_guest(regs.eip, &mut code[..n]))
+            .unwrap_or(0);
+        let Some(i) = mmx::Unaligned::decode(&code[..readable], &regs) else { return Ok(false) };
+        let mut operand = [0u8; 16];
+        if !self.read_guest(i.address, &mut operand[..8]) {
+            return Ok(false);
+        }
+        let stub = i.stub();
+        self.tables.set_copy_stub(&stub, &operand);
+        let mut r = before;
+        r.rip = u64::from(COPY_STUB_VA);
+        // Interrupts off, so an interrupt window cannot open on the way.
+        r.rflags = u64::from(eflags::FIXED);
+        self.set_kregs(r);
+        self.run_stub(COPY_STUB_VA + stub.len() as u32)?;
+        self.set_kregs(kvm_regs { rip: u64::from(regs.eip.wrapping_add(i.len)), ..before });
+        Ok(true)
     }
 
     /// The guest entered the double-fault task: report where it died.

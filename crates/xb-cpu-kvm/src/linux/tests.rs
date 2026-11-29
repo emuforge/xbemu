@@ -121,6 +121,50 @@ fn a_fault_with_an_error_code_other_than_a_page_fault_is_unwound() {
     assert_eq!(ctx.regs.gpr[reg::ESP], STACK_TOP - 16);
 }
 
+/// Dr. Muto's pixel sum, which a console runs on MMX registers: the pixel at
+/// EAX plus the one at EDX, whose address is not aligned.
+const PIXEL_SUM: [u8; 15] = [
+    0x66, 0x0F, 0x6E, 0x00, // 66 movd mm0, [eax]
+    0x66, 0x0F, 0xDC, 0x02, // 66 paddusb mm0, [edx]
+    0x66, 0x0F, 0x7E, 0x00, // 66 movd [eax], mm0
+    0x0F, 0x77, // emms
+    0xC3,
+];
+
+#[test]
+fn a_prefixed_mmx_instruction_reads_an_unaligned_operand() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    // At every offset, and where the eight bytes end at the last mapped one.
+    let end = testing::LOW_END - 8;
+    for pixel in (testing::DATA_VA + 0x100..testing::DATA_VA + 0x110).chain([end]) {
+        h.load(&PIXEL_SUM);
+        h.ram.write_u32(testing::DATA_VA, 0xFF20_8010);
+        h.ram.write_u32(pixel, 0x0130_9005);
+        let mut ctx = h.context();
+        ctx.regs.gpr[reg::EAX] = testing::DATA_VA;
+        ctx.regs.gpr[reg::EDX] = pixel;
+        ctx.regs.gpr[reg::ESI] = 0x5AFE;
+        ctx.regs.eflags |= xb_cpu::eflags::CF | xb_cpu::eflags::IF;
+        h.run_to_return(&mut ctx).unwrap();
+        assert_eq!(h.ram.read_u32(testing::DATA_VA), 0xFF50_FF15, "saturated, from {pixel:#x}");
+        assert_eq!((ctx.regs.gpr[reg::EDX], ctx.regs.gpr[reg::ESI]), (pixel, 0x5AFE));
+        let kept = xb_cpu::eflags::CF | xb_cpu::eflags::IF;
+        assert_eq!(ctx.regs.eflags & kept, kept, "the flags are the guest's");
+    }
+}
+
+#[test]
+fn a_prefixed_mmx_instruction_that_differs_from_sse2_still_faults() {
+    let Some((mut cpu, ram)) = machine() else { return };
+    let mut h = Harness::new(&mut cpu, ram);
+    h.load(&[0x66, 0x0F, 0x60, 0x02, 0xC3]); // 66 punpcklbw mm0, [edx]
+    let mut ctx = h.context();
+    ctx.regs.gpr[reg::EDX] = testing::DATA_VA + 1;
+    assert_eq!(h.run(&mut ctx), Exit::Exception { vector: 13, error_code: 0, address: 0 });
+    assert_eq!(ctx.regs.eip, CODE_VA);
+}
+
 #[test]
 fn reloading_fs_keeps_the_base() {
     let Some((mut cpu, ram)) = machine() else { return };
