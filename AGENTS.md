@@ -44,10 +44,36 @@ Set by the project's owner; these outrank convenience.
   from.
 - **KVM is first class** where the host offers it, detected at boot like a
   GPU. The translator is always available.
+- **emuforge's
+  [ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md)**
+  say what every core has to have. `docs/status.md` lists those xbemu does not
+  keep yet.
 - **The core owns the menu** and keeps it simple (KISS): gamepad navigation,
-  one screen. Front ends stay thin so third-party integration is easy.
+  one screen. It is for standalone use. When a front end is in charge
+  (`--core`, the C API or libretro; none is built yet), the menu is off and the
+  front end controls the settings.
+- **emuforge's own interface is the standard.** libretro is a shared adapter on
+  it, and no crate here has code for libretro.
+- **One binary for each platform.** How it is started decides the mode, and no
+  mode has a build of its own. The wrapping that makes this work is to be
+  forge's, the same for every emulator.
+- **The core stays pure.** xbemu's features, with emuforge's button mapping, are
+  the [base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base)
+  of every emuforge core. Anything else (HD textures, frame rate changes,
+  shaders, cheats) is an
+  [extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
+  welcome as an optional crate that plugs in, here in `extras/<name>` (with its
+  own workspace and lock file) or elsewhere. Nothing in `crates/` or `apps/`
+  depends on it.
+- **One standard build, measured automatically.** No new Cargo feature or
+  environment variable may change what the
+  [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
+  does or how fast it is. `docs/status.md` lists those that still can.
 - **Linux x86-64 first, every platform in mind.** Distribution through GitHub
-  releases for all platforms (libretro cores included) is the overarching goal.
+  releases for all platforms is the overarching goal.
+- **The work is done here.** Nobody contacts the projects xbemu derives from, or
+  sends them anything
+  ([rules](https://github.com/emuforge/harness/blob/main/guides/rules.md#projects-we-port-from)).
 - **Containers for toolchains**, so workflows and users build the same way.
 
 ## Lineage and license

@@ -63,7 +63,35 @@ that people have watched:
 ## Not supported yet
 
 - Platforms other than Linux x86-64 (`ROADMAP.md`).
-- A libretro core.
+- Modes other than standalone: `--core`, a library with the C API, and
+  libretro (see below).
+- Changing the button mapping.
 - CHD and extracted-folder images.
 - Networking, memory units, the Communicator headset.
-- Cheats, mods, uncapped frame rates, CRT filters and FSR upscaling.
+
+## Extras
+
+Cheats, mods, HD textures, uncapped frame rates, shaders, CRT filters and FSR
+upscaling are
+[extras](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
+optional crates that plug in, and are not part of the core. xbemu has no plug
+points for them yet, and there are no extras yet.
+
+## Commandments not kept yet
+
+[What every emuforge core has to have](https://github.com/emuforge/harness/blob/main/guides/commandments.md),
+and what is missing here. The order of work is in `ROADMAP.md`. These are the gaps
+that are known: the rest of the list has not been checked point by point.
+
+| | Missing |
+|---|---|
+| 1. The interface | `xb-core` has an interface of its own, in Rust only. emuforge's is a draft |
+| 2. One binary | the published binary has only standalone mode, and cannot be loaded as a library. Its entry point and packaging are its own, as forge has no standard wrapping yet. It is built with `panic = "abort"`, and a library has to unwind |
+| 3. Steps aside | there is no mode with the menu off and a front end in charge |
+| 4. Button mapping | it is fixed, and is the app's own |
+| 5. The base and settings | the base is xbemu's own features, apart from button mapping (4). Its settings are not a list of data that a front end can read. Widescreen applies at the next boot |
+| 6. Loading again | one title a process |
+| 7. Never the game | fast loading keeps the console's timing for a few known titles |
+| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |
+| 9. Tested in every mode | there is only one mode to test |
+| 10. Rust | the renderer and the APU are vendored C |

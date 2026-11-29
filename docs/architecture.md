@@ -168,8 +168,9 @@ sake whenever an overlay image is new to it.
 
 `xb-core` exposes one type that boots a disc image and runs it. A front end
 supplies a way to create the Vulkan surface, pad state, an audio sink and a
-directory for the console's hard disk and settings. The standalone app and a
-future libretro core are both thin shells over it.
+directory for the console's hard disk and settings. The standalone app is a thin
+shell over it, and the only mode there is today. `ROADMAP.md` has the planned ones,
+in which the menu is off and the front end controls the settings.
 
 The front end calls `Core::boot` and then `Core::frame` once per display
 refresh on one thread; `frame` takes the pads, runs the menu, feeds the

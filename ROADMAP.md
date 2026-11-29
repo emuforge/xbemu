@@ -10,8 +10,18 @@ Where xbemu is going. `docs/status.md` says where it is.
   C today and are the two pieces left to port.
 - Full speed on modest hardware, and wide compatibility, measured title
   by title.
-- One small core API with thin front ends: a standalone app now, a libretro
-  core next.
+- A core that keeps
+  [emuforge's ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md),
+  with emuforge's own interface. `docs/status.md` lists those it does not keep
+  yet.
+- **One binary for each platform,** and how it is started decides what it is:
+  standalone, as it is now; `--core`, with the menu off and a front end in
+  charge of its settings; a library with the C API; or a libretro core
+  ([how](https://github.com/emuforge/harness/blob/main/guides/frontends.md)).
+- A pure core: the base that every emuforge core has.
+  [Extras](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras),
+  such as HD textures, shaders and frame rate changes, are optional crates that
+  plug in, here or elsewhere. The plug points for them come after the modes below.
 - Builds for every platform the CPU and GPU back ends reach, published from
   GitHub: a pre-release from every commit to `main`, a stable release from
   every version tag.
@@ -20,8 +30,16 @@ Where xbemu is going. `docs/status.md` says where it is.
 
 1. **Compatibility.** More titles: missing kernel exports first, then what
    each title needs.
-2. **libretro core** over `xb-core`.
-3. **Performance**, where a measurement shows a title bound by the emulator.
+2. **The modes of the one binary.** `--core` is first, once forge has a draft
+   of its control channel: it needs nothing new from the renderer while xbemu
+   keeps its own window. emuforge's button mapping replaces the app's fixed one.
+   Then come loading a title again in one process, the front end's own Vulkan
+   device, the C API, and the shared libretro adapter. All of them use forge's
+   standard wrapping.
+3. **Performance.** First the one
+   [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
+   and an automatic measurement of it. Then work where a measurement shows a title
+   bound by the emulator.
 4. **The renderer and the APU in Rust**, piece by piece, each checked
    against the C it replaces.
 5. **Platforms**, below.
