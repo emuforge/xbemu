@@ -435,7 +435,7 @@ pub(crate) fn restore(
         index.known.remove(&to);
     }
     if !wanted.is_empty() {
-        log::info!(
+        log::debug!(
             target: "kernel",
             "state: {} of the cache's {} file(s) put back ({} MiB)",
             wanted.len(),

@@ -193,7 +193,7 @@ fn standard(core: &mut DeviceCore, setup: &[u8; 8]) -> Option<UsbResult> {
         }
         REQ_SET_CONFIGURATION => {
             core.config = value as u8;
-            log::info!(target: "usb", "{}@{}: configuration {}", core.name, core.addr, core.config);
+            log::debug!(target: "usb", "{}@{}: configuration {}", core.name, core.addr, core.config);
             Ok(0)
         }
         REQ_GET_CONFIGURATION => {
@@ -274,7 +274,7 @@ pub fn ep0_in(d: &mut dyn UsbDevice, buf: &mut [u8]) -> UsbResult {
     let core = d.core_mut();
     if let Some(addr) = core.pending_addr.take() {
         core.addr = addr;
-        log::info!(target: "usb", "{}: address {}", core.name, core.addr);
+        log::debug!(target: "usb", "{}: address {}", core.name, core.addr);
     }
     Ok(0)
 }

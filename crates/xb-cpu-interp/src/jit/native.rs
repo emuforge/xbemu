@@ -257,12 +257,12 @@ impl State {
             match CodeBuf::new(CODE_BYTES) {
                 Ok(buf) => Some(buf),
                 Err(e) => {
-                    log::info!(target: "cpu", "interp: no memory for generated code ({e}): interpreting only");
+                    log::warn!(target: "cpu", "interp: no memory for generated code ({e}): interpreting only");
                     None
                 }
             }
         } else {
-            log::info!(target: "cpu", "interp: the CPU's layout does not fit the code generator: interpreting only");
+            log::warn!(target: "cpu", "interp: the CPU's layout does not fit the code generator: interpreting only");
             None
         };
         let mut state = Self {

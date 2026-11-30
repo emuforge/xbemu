@@ -215,10 +215,10 @@ impl<S: BlockSource> Xdvdfs<S> {
             else {
                 continue;
             };
-            log::info!(target: "disc", "XDVDFS at +{part_off:#x}, root sector {root_sector} ({root_size} bytes)");
+            log::debug!(target: "disc", "XDVDFS at +{part_off:#x}, root sector {root_sector} ({root_size} bytes)");
             return Ok(Self { src, part_off, root_sector, root_size, creation_time });
         }
-        log::info!(target: "disc", "no XDVDFS volume found");
+        log::debug!(target: "disc", "no XDVDFS volume found");
         Err(Error::NoVolume)
     }
 

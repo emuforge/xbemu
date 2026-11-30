@@ -93,7 +93,7 @@ fn run(options: Options) -> u8 {
         RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_) => "X11",
         _ => "another window system",
     };
-    log::info!(target: "app", "display: {system}");
+    log::debug!(target: "app", "display: {system}");
     let surface = match WindowSurface::new(display) {
         Ok(surface) => Arc::new(surface),
         Err(e) => {
@@ -165,7 +165,7 @@ fn run(options: Options) -> u8 {
     let outcome = emulation.join();
     if let Some(output) = &audio {
         let stats = output.source.stats();
-        log::info!(
+        log::debug!(
             target: "app",
             "audio: the device took {} frames in {} callbacks (about {} each), {} ran short, {} blocks dropped; it plays a callback's audio {} ms later, with {} frames queued before that",
             stats.consumed_frames,
@@ -189,7 +189,7 @@ fn run(options: Options) -> u8 {
             EXIT_FATAL
         }
         Ok(Outcome::Reset) => {
-            log::info!(target: "app", "reset: starting again");
+            log::debug!(target: "app", "reset: starting again");
             match platform::restart() {
                 Ok(status) => u8::try_from(status).unwrap_or(EXIT_BOOT),
                 Err(e) => {

@@ -181,7 +181,7 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
             let turning = t.n >= PICK_TURN_N && t.turn.abs() > pd / 4;
             if turning != t.turning {
                 t.turning = turning;
-                log::info!(
+                log::debug!(
                     target: "gpu",
                     "the presenter's pickups {} ({:.1} ms over the last {PICK_TURN_N})",
                     if turning {

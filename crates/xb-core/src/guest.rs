@@ -67,16 +67,16 @@ fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
         let x64 = || X64Cpu::new(ram.fd(), ram.size()).map(|c| Box::new(c) as Box<dyn Cpu>);
         match choice {
             CpuBackend::Kvm => {
-                log::info!(target: "core", "cpu: KVM (chosen in the settings)");
+                log::debug!(target: "core", "cpu: KVM (chosen in the settings)");
                 kvm().map_err(|e| format!("KVM was asked for but cannot be used: {e}"))
             }
             CpuBackend::Translator => {
-                log::info!(target: "core", "cpu: the x86-64 translator (chosen in the settings)");
+                log::debug!(target: "core", "cpu: the x86-64 translator (chosen in the settings)");
                 x64().map_err(|e| format!("the translator cannot start: {e}"))
             }
             CpuBackend::Auto => match KvmCpu::probe().and_then(|()| kvm()) {
                 Ok(cpu) => {
-                    log::info!(target: "core", "cpu: KVM (/dev/kvm is usable)");
+                    log::debug!(target: "core", "cpu: KVM (/dev/kvm is usable)");
                     Ok(cpu)
                 }
                 Err(why) => {
@@ -94,7 +94,7 @@ fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
         match choice {
             CpuBackend::Kvm => Err("KVM was asked for but exists on Linux x86-64 only".into()),
             CpuBackend::Auto | CpuBackend::Translator => {
-                log::info!(target: "core", "cpu: the interpreter (the only backend on this host)");
+                log::debug!(target: "core", "cpu: the interpreter (the only backend on this host)");
                 Ok(Box::new(InterpCpu::new(ram.clone())))
             }
         }
@@ -255,7 +255,7 @@ fn hardware(b: Build) -> Result<Hardware, String> {
                 bytes += len;
             }
         }
-        log::info!(target: "core", "register reads without an exit: {n} NV2A ranges, {} KiB", bytes >> 10);
+        log::debug!(target: "core", "register reads without an exit: {n} NV2A ranges, {} KiB", bytes >> 10);
     }
 
     Ok(Hardware {
@@ -327,7 +327,7 @@ impl Hardware {
             )
             .map_err(|e| e.0)?;
         if !info.unimplemented.is_empty() {
-            log::info!(target: "core", "the title imports {} kernel functions that are not implemented: {}",
+            log::debug!(target: "core", "the title imports {} kernel functions that are not implemented: {}",
                 info.unimplemented.len(), info.unimplemented.join(", "));
         }
         // The renderer reads the XBE's headers through the page table.
@@ -335,7 +335,7 @@ impl Hardware {
         gpu.title_start().map_err(|e| format!("the renderer: {e}"))?;
 
         let (bus, platform) = self.devices()?;
-        log::info!(
+        log::debug!(
             target: "core",
             "booted '{}' ({:08x}) from {}: entry {:08x}, {} MiB of RAM, {} CPU",
             info.title_name, info.title_id, info.xbe_path, info.entry, ram.size() >> 20,
@@ -447,7 +447,7 @@ impl Machine {
 
         let (machine, info) = hw.start(xbe, page, persisted, restarts)?;
         shared.restarts.fetch_add(1, Ordering::Relaxed);
-        log::info!(target: "core", "restarted into {} in {:.0} ms", info.xbe_path,
+        log::debug!(target: "core", "restarted into {} in {:.0} ms", info.xbe_path,
             t0.elapsed().as_secs_f64() * 1e3);
         Ok(machine)
     }
@@ -586,9 +586,9 @@ pub(crate) fn thread_main(build_with: Build, booted: &Sender<Result<Booted, Stri
     let machine = run(machine);
     unmark_guest_thread();
     let calls = machine.as_ref().map_or(0, |m| m.kernel.call_count());
-    log::info!(target: "core", "the guest CPU stopped after {calls} kernel calls");
+    log::debug!(target: "core", "the guest CPU stopped after {calls} kernel calls");
     if machine.as_ref().is_some_and(|m| m.kernel.tables_edited()) {
-        log::info!(target: "core", "the title changed the processor's own tables");
+        log::debug!(target: "core", "the title changed the processor's own tables");
     }
     // The bus and the platform (the register-level devices and this
     // thread's reference to the APU), the kernel and the CPU end here.

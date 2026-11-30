@@ -729,24 +729,35 @@ pub unsafe extern "C" fn hle_host_disc_stats(ops: *mut u64, bytes: *mut u64, ns:
 /// `tag` and `line` must be NULL or NUL-terminated strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hle_host_log(tag: *const c_char, line: *const c_char) {
-    if !log::log_enabled!(target: "gpu", log::Level::Info) {
-        return;
-    }
     // SAFETY: the caller passes NULL or NUL-terminated strings.
     let (tag, line) = unsafe { (cstr_lossy(tag), cstr_lossy(line)) };
     let tag = tag.strip_prefix("xbased-").unwrap_or(&tag);
-    let level = if line.starts_with("FATAL") {
+    log::log!(target: "gpu", line_level(&line), "{tag}: {line}");
+}
+
+/// The level of a line from the renderer, which has none of its own: what
+/// failed, and so is not drawn, is for the player, and the rest is how it
+/// works.
+fn line_level(line: &str) -> log::Level {
+    // "failed" in these is a count, or there is another way to do it.
+    const NO_FAILURE: [&str; 3] = ["prebuild:", "runs:", "guest RAM"];
+    const FAILURE: [&str; 6] = [
+        "failed",
+        "nothing shown",
+        "floor not met",
+        "the frame made no images",
+        "draws are dropped",
+        "sampled white",
+    ];
+    if line.starts_with("FATAL") {
         log::Level::Error
-    } else if tag == "hle-pipe"
-        && line.starts_with("pipeline ")
-        && !line.starts_with("pipeline cache")
+    } else if !NO_FAILURE.iter().any(|start| line.starts_with(start))
+        && FAILURE.iter().any(|part| line.contains(part))
     {
-        // One line per pipeline built: mechanism, not the session's story.
-        log::Level::Debug
+        log::Level::Warn
     } else {
-        log::Level::Info
-    };
-    log::log!(target: "gpu", level, "{tag}: {line}");
+        log::Level::Debug
+    }
 }
 
 /// The instance extensions the window's surface needs, for
@@ -898,6 +909,27 @@ pub fn exported_symbols() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renderer_line_that_says_what_is_not_drawn_is_a_warning_and_the_rest_is_detail() {
+        use log::Level::{Debug, Error, Warn};
+        for (line, level) in [
+            ("FATAL: device lost", Error),
+            ("vk: vkCreateDevice failed (-3)", Warn),
+            ("present: setup failed: nothing shown", Warn),
+            (
+                "pipeline table full (64) of pipelines being built: new pipelines' draws are dropped",
+                Warn,
+            ),
+            ("texture 3 (64x64 fmt 0x6): not created, texture table full (sampled white)", Warn),
+            ("front buffer: 1 surfaces written back, 0 whose memory is newer kept", Debug),
+            ("prebuild: 9 of 9 recorded pipelines in 5 ms on 4 threads (0 failed)", Debug),
+            ("guest RAM not imported (import failed): copy fallback", Debug),
+            ("clear #6 flags=0xf3 color=ff000000 z=1.000 rects=0 rt=3", Debug),
+        ] {
+            assert_eq!(super::line_level(line), level, "{line}");
+        }
+    }
 
     #[test]
     fn d3d_s_vertex_fog_is_not_a_fog_table() {

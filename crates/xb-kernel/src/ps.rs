@@ -455,7 +455,7 @@ impl Kernel {
         let ti = self.thread_create(stack_size, 0, 0)?;
         let t = &mut self.threads[ti];
         t.priority = priority;
-        log::info!(target: "kernel", "ps: kernel thread {}, priority {priority}, stack {:08x}-{:08x}",
+        log::debug!(target: "kernel", "ps: kernel thread {}, priority {priority}, stack {:08x}-{:08x}",
             t.id, t.stack_limit, t.stack_base);
         Some(ti)
     }
@@ -920,7 +920,7 @@ fn ps_create_system_thread_ex(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -
     k.threads[ti].state = ThreadState::Ready;
     k.threads[ti].suspend = u32::from(a[7] & 0xFF != 0);
     let t = &k.threads[ti];
-    log::info!(target: "kernel", "ps: thread {id} created: start {:08x} ({}), stack {:08x}-{:08x}, tls {}{}, handle {h:x}",
+    log::debug!(target: "kernel", "ps: thread {id} created: start {:08x} ({}), stack {:08x}-{:08x}, tls {}{}, handle {h:x}",
         a[5], if a[9] != 0 { "via system routine" } else { "direct" }, t.stack_limit, t.stack_base, a[3],
         if t.suspend != 0 { ", suspended" } else { "" });
     if a[0] != 0 {
@@ -976,7 +976,7 @@ fn ke_resume_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<
 
 /// PsTerminateSystemThread(ExitStatus): never returns.
 fn ps_terminate_system_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    log::info!(target: "kernel", "ps: thread {} exits ({:08x})",
+    log::debug!(target: "kernel", "ps: thread {} exits ({:08x})",
         k.current.map_or(0, |t| k.threads[t].id), a[0]);
     k.terminate_current(a[0]);
     Ok(0)

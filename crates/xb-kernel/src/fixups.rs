@@ -184,7 +184,7 @@ impl Kernel {
             patch.resize((XMV_DEC - XMV_JE) as usize, 0x90);
             if self.gm.write(site, &patch).is_ok() {
                 patched += 1;
-                log::info!(target: "kernel", "fixups: XMV's stream wait at {m:08x} ({name}) runs DirectSoundDoWork for a stopped stream too (stub {stub:08x})");
+                log::debug!(target: "kernel", "fixups: XMV's stream wait at {m:08x} ({name}) runs DirectSoundDoWork for a stopped stream too (stub {stub:08x})");
             }
         }
         patched
@@ -203,7 +203,7 @@ impl Kernel {
             let patch = [0x31, 0xFF, 0x31, 0xF6, 0xEB, (TIMER_PUSH - (TIMER_PAST + 6)) as u8];
             if self.gm.write(va + (at + TIMER_PAST) as u32, &patch).is_ok() {
                 patched += 1;
-                log::info!(target: "kernel", "fixups: D3D timer callback at {:08x} ({name}) comes at once when its time has passed", va + at as u32);
+                log::debug!(target: "kernel", "fixups: D3D timer callback at {:08x} ({name}) comes at once when its time has passed", va + at as u32);
             }
         }
         patched
@@ -248,7 +248,7 @@ impl Kernel {
                 if self.gm.write(va, &patch).is_ok() {
                     patched += 1;
                     changed = true;
-                    log::info!(target: "kernel", "fixups: DirectSound mailbox wait at {va:08x} ({name}) waits on the APU (stub {stub:08x})");
+                    log::debug!(target: "kernel", "fixups: DirectSound mailbox wait at {va:08x} ({name}) waits on the APU (stub {stub:08x})");
                 }
             }
             if changed {
@@ -256,7 +256,7 @@ impl Kernel {
             }
         }
         if patched == 0 {
-            log::info!(target: "kernel", "fixups: no DirectSound mailbox wait found");
+            log::debug!(target: "kernel", "fixups: no DirectSound mailbox wait found");
         }
     }
 }

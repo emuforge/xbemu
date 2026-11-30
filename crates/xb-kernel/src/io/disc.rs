@@ -46,7 +46,7 @@ impl DiscTree for XdvdfsTree {
         match self.fs.read_dir(&entry(dir)) {
             Ok(entries) => entries.into_iter().map(node).collect(),
             Err(e) => {
-                log::info!(target: "fs", "list of the disc's {} (sector {}): {e}", dir.name, dir.sector);
+                log::warn!(target: "fs", "list of the disc's {} (sector {}): {e}", dir.name, dir.sector);
                 Vec::new()
             }
         }

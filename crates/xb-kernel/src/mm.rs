@@ -381,7 +381,7 @@ impl Kernel {
             // for the city's 22.6 MiB, the copy's buffers in the way.)
             got = self.gm.alloc_contig_compact(req, true);
             if let Some(c) = got {
-                log::info!(target: "kernel",
+                log::debug!(target: "kernel",
                     "mm: contiguous allocation of {} KiB at {:08x} only with pages whose address went out moved ({} pages relocated)",
                     req.len >> 10, c.pa, c.moved);
             }
@@ -426,7 +426,7 @@ impl Kernel {
             self.mm.moves += 1;
             let n = self.mm.moves;
             if n <= 8 || n.is_power_of_two() {
-                log::info!(target: "kernel",
+                log::debug!(target: "kernel",
                     "mm: contiguous allocation of {} KiB at {:08x}: {} pages relocated (#{})",
                     size >> 10, pa, moved, n);
             }
@@ -442,7 +442,7 @@ impl Kernel {
             self.mm.failed += 1;
             let n = self.mm.failed;
             if n <= 4 || n.is_power_of_two() {
-                log::warn!(target: "kernel",
+                log::debug!(target: "kernel",
                     "mm: contiguous allocation of {} KiB failed (#{}; free {} KiB:{})",
                     size >> 10, n, self.gm.phys.free_bytes() >> 10, self.gm.phys.free_runs_text());
                 self.log_out_of_memory("contiguous allocation failed");
@@ -481,7 +481,7 @@ impl Kernel {
             // a free that matches no block keeps its memory
             if va != 0 && self.mm.free_logged < 16 {
                 self.mm.free_logged += 1;
-                log::warn!(target: "kernel", "contiguous free of {va:08x} from {ra:08x}: no such block");
+                log::debug!(target: "kernel", "contiguous free of {va:08x} from {ra:08x}: no such block");
             }
             return;
         };
@@ -700,7 +700,7 @@ impl Kernel {
         let mut bytes = 0u32;
         for &(va, len) in &self.mm.kept {
             if va & CONTIG_WINDOW == 0 {
-                log::info!(target: "kernel", "kept memory {va:08x}+{len}: not contiguous memory, not kept");
+                log::debug!(target: "kernel", "kept memory {va:08x}+{len}: not contiguous memory, not kept");
                 continue;
             }
             let pa = va & !CONTIG_WINDOW;
@@ -713,7 +713,7 @@ impl Kernel {
             out.push((pa, data));
         }
         if !out.is_empty() {
-            log::info!(target: "kernel", "kept memory: {} range(s), {} KiB for the next title",
+            log::debug!(target: "kernel", "kept memory: {} range(s), {} KiB for the next title",
                 out.len(), bytes >> 10);
         }
         out
@@ -743,7 +743,7 @@ impl Kernel {
             self.gm.kwrite(va, data);
             self.mm.contig.push(Block { va, size, ra: 0, slack: 0, protect: PAGE_READWRITE });
             self.mm.kept.push((va, len));
-            log::info!(target: "kernel", "kept memory {va:08x}+{len} restored");
+            log::debug!(target: "kernel", "kept memory {va:08x}+{len} restored");
         }
     }
 }
@@ -830,7 +830,7 @@ fn nt_allocate_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -
     }
     if ty & MEM_COMMIT != 0 {
         if !k.commit(base, size, ty & MEM_NOZERO == 0) {
-            log::warn!(target: "kernel", "commit {base:08x}+{size:x}: out of physical memory ({} KiB free)",
+            log::debug!(target: "kernel", "commit {base:08x}+{size:x}: out of physical memory ({} KiB free)",
                 k.gm.phys.free_bytes() >> 10);
             if reserved {
                 k.mm.regions.pop(); // the reservation this call made goes with it
@@ -1103,7 +1103,7 @@ fn mm_persist_contiguous_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args)
         }
         _ => {}
     }
-    log::info!(target: "kernel", "MmPersistContiguousMemory {va:08x}+{len}: {}",
+    log::debug!(target: "kernel", "MmPersistContiguousMemory {va:08x}+{len}: {}",
         if keep { "kept" } else { "released" });
     Ok(0)
 }

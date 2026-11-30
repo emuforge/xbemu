@@ -310,7 +310,7 @@ fn ob_open_object_by_name(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
     let Some((obj, ty)) = found else {
         if k.ob.open_told < 50 {
             k.ob.open_told += 1;
-            log::info!(target: "kernel", "ob: open {}: no such object",
+            log::debug!(target: "kernel", "ob: open {}: no such object",
                 if name.is_empty() { "(no name)".into() } else { String::from_utf8_lossy(&name) });
         }
         return Ok(u64::from(STATUS_OBJECT_NAME_NOT_FOUND));

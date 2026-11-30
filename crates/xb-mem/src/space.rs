@@ -808,7 +808,7 @@ impl AddressSpace {
         let mut done = 0;
         while done < len {
             let Some((pa, piece)) = phys.alloc_high_run(len - done) else {
-                log::warn!(target: "mem", "out of physical memory for {} KiB at {va:08x} ({} KiB free)",
+                log::debug!(target: "mem", "out of physical memory for {} KiB at {va:08x} ({} KiB free)",
                     len >> 10, phys.free_bytes() >> 10);
                 self.free_at(phys, mapper, va, done);
                 return Err(MapError::OutOfMemory);

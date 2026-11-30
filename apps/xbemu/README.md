@@ -16,7 +16,7 @@ cargo run --release -p xbemu -- game.cci    # the same thing
 |---|---|
 | `--data-dir DIR` | Where the console's hard disk, shader caches and `settings.txt` live. Default: `$XDG_DATA_HOME/xbemu`, or `~/.local/share/xbemu` (`platform.rs` has the other hosts' places). |
 | `--fullscreen` | Start in borderless fullscreen. |
-| `--log LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`, `trace`. Lines go to stderr as `[seconds] LEVEL target: text`. Library crates (window, audio, gamepad) log one level less than asked below INFO. |
+| `--log LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`, `trace`. Lines go to stderr as `[seconds] LEVEL target: text`. Library crates (window, audio, gamepad) log one level less than asked from INFO on. |
 | `--cpu auto\|kvm\|translator` | The CPU backend for this run (`CoreConfig::cpu_override`); the saved setting is not changed. |
 | `--frames N` | Exit with status 0 after N presented frames (automated runs). A presented frame is a window refresh, several per frame of the title. |
 | `--screenshot-dir DIR` | Where F12's screenshots go. Default: `screenshots/` in the data directory. |

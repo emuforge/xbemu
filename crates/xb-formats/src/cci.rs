@@ -231,13 +231,13 @@ impl CciImage {
             let part = FileSource::open(&next)
                 .and_then(|f| Part::open(Box::new(f), split_at))
                 .map_err(|e| {
-                    log::info!(target: "disc", "split CCI image: part {k} ({}): {e}", next.display());
+                    log::warn!(target: "disc", "split CCI image: part {k} ({}): {e}", next.display());
                     Error::MissingPart(next.clone())
                 })?;
             parts.push(part);
         }
         let image = Self::assemble(parts)?;
-        log::info!(
+        log::debug!(
             target: "disc",
             "CCI image, {} MiB in {} MiB ({} part{})",
             image.size >> 20,

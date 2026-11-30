@@ -128,7 +128,7 @@ impl Volume for DiscVolume {
             let path_gone = parent_of(rel).is_some_and(|parent| {
                 self.tree.lookup(parent).is_none_or(|p| !(p.is_dir || lost_folder(&p)))
             });
-            log::info!(
+            log::debug!(
                 target: "fs",
                 "open CdRom0{rel}: not on the disc{}",
                 if path_gone { " (nor its folder)" } else { "" }
@@ -235,7 +235,7 @@ impl VolumeFile for DiscFile {
         if self.tree.read(&self.node, offset, buf) {
             Ok(buf.len())
         } else {
-            log::info!(target: "fs", "read {} +{offset:x} ({}) failed", self.node.name, buf.len());
+            log::warn!(target: "fs", "read {} +{offset:x} ({}) failed", self.node.name, buf.len());
             Err(NtStatus::DEVICE_DATA_ERROR)
         }
     }

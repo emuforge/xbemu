@@ -218,7 +218,7 @@ fn close_now(job: CloseJob) {
             match std::fs::OpenOptions::new().write(true).open(&host) {
                 Ok(file) => {
                     if let Err(e) = file.sync_all() {
-                        log::info!(target: "fs", "sync {path}: {e}");
+                        log::warn!(target: "fs", "sync {path}: {e}");
                     }
                 }
                 Err(e) => log::debug!(target: "fs", "sync {path}: {e}"),

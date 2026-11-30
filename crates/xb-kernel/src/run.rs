@@ -263,7 +263,7 @@ impl Kernel {
                 return RunOutcome::Stopped;
             }
             if self.control.take_pause() {
-                log::info!(target: "kernel", "paused: the guest's time stands still");
+                log::debug!(target: "kernel", "paused: the guest's time stands still");
                 return RunOutcome::Paused;
             }
             if self.stop.is_none() && self.sched.picking {
@@ -362,8 +362,8 @@ impl Kernel {
         );
         match self.stop.clone() {
             Some(Stop::Exit(exit, why)) => {
-                log::info!(target: "kernel", "stop: {why}");
-                log::info!(target: "kernel", "{summary}");
+                log::debug!(target: "kernel", "stop: {why}");
+                log::debug!(target: "kernel", "{summary}");
                 RunOutcome::Exit(exit)
             }
             Some(Stop::Fatal(reason)) => {
@@ -373,7 +373,7 @@ impl Kernel {
                 for l in report.recent_calls.iter().chain(&report.threads) {
                     log::error!(target: "kernel", "{l}");
                 }
-                log::info!(target: "kernel", "{summary}");
+                log::debug!(target: "kernel", "{summary}");
                 RunOutcome::Fatal(Box::new(report))
             }
             None => RunOutcome::Stopped,

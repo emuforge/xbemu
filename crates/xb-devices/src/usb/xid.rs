@@ -334,7 +334,7 @@ impl UsbDevice for Gamepad {
         }
         if !self.polled {
             self.polled = true;
-            log::info!(target: "usb", "gamepad {}: polled", self.port);
+            log::debug!(target: "usb", "gamepad {}: polled", self.port);
         }
         let r = self.input_report();
         // A pad answers its interrupt IN only when its state changed, else

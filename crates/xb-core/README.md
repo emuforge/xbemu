@@ -156,11 +156,11 @@ calls in `machine.rs`.
 
 ## Logs
 
-Target `core`, INFO: the data directory, the disc, the CPU backend and why,
-the boot, the first frame on screen, the menu, pause and resume with the
-guest's time, settings changes, screenshots, a statistics line every five
-seconds, the end of the session. DEBUG: the first 400 device register
-accesses in the reference's shape (`mmio: nv2a r+000100 -> 00000000 (4)`,
+Target `core`, INFO: the translator in place of KVM and why, saved states and
+pictures, restarts, and why the title ended. DEBUG: the data directory, the
+disc, the boot, the first frame on screen, the menu, pause and resume with
+the guest's time, settings changes, a statistics line every five seconds, the
+end of the session, the first 400 device register accesses in the reference's shape (`mmio: nv2a r+000100 -> 00000000 (4)`,
 to compare with its register log) and page faults that are not write
 tracking's.
 

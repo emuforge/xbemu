@@ -225,7 +225,7 @@ impl Apu {
         // SAFETY: `GuestRam::new`'s caller promised the mapping outlives
         // every `Apu` made from it; `Drop` hands the host back to `destroy`.
         let host = unsafe { ffi::create(ram.ptr, ram.len, irq, host, sink, options) }?;
-        log::info!(
+        log::debug!(
             target: "apu",
             "MCPX APU: {:?} output, DSP {}",
             options.channels,

@@ -197,9 +197,12 @@ Rules that outlive any one change. Breaking one needs the owner's word.
 
 ## Logs
 
-`log` crate macros. INFO tells the story of a session: what booted, which disc,
-which paths were taken, every failure. Mechanism goes to DEBUG, per-call detail
-to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`, `mem`,
+`log` crate macros. The app shows INFO and up, which is for the player: what
+they may need to know or act on, such as what booted, a controller that came
+or went, a saved state or picture, and why a title ended. What went wrong for
+them is WARN or ERROR, and not what a title tried and may go on without. How
+it works and what a title does go to DEBUG, which the lab records. Per-call
+detail goes to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`, `mem`,
 `kernel`, `usb`, `dev`, `gpu`, `apu`, `core`, `app`.
 
 ## Working

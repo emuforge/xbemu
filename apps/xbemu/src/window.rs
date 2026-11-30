@@ -194,7 +194,7 @@ impl ApplicationHandler<Wake> for App {
             Ok(window) => {
                 let size = window.inner_size();
                 self.store_size(size.width, size.height);
-                log::info!(target: "app", "window: {}x{}", size.width, size.height);
+                log::debug!(target: "app", "window: {}x{}", size.width, size.height);
                 self.surface.set_window(Arc::new(window));
             }
             Err(e) => {
@@ -212,7 +212,7 @@ impl ApplicationHandler<Wake> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                log::info!(target: "app", "window closed");
+                log::debug!(target: "app", "window closed");
                 self.shared.stop.store(true, Ordering::Relaxed);
                 event_loop.exit();
             }

@@ -313,7 +313,7 @@ impl HostDisk {
             let _ = fs::create_dir_all(self.inner.partition_dir(part));
         }
         self.inner.changed();
-        log::info!(target: "fs", "cache partitions: {}", self.inner.cache_root().display());
+        log::debug!(target: "fs", "cache partitions: {}", self.inner.cache_root().display());
     }
 
     /// The host folder that holds the running title's cache partitions and
@@ -737,7 +737,7 @@ impl HostVolume {
     /// retry it.
     fn dir_mismatch(&self, rel: &str, options: u32, status: NtStatus) -> NtStatus {
         if self.disk.mismatch_logged.fetch_add(1, Ordering::Relaxed) < 20 {
-            log::info!(target: "fs", "open Partition{}{rel} (options {options:x}): {status}", self.part);
+            log::debug!(target: "fs", "open Partition{}{rel} (options {options:x}): {status}", self.part);
         }
         status
     }
@@ -772,7 +772,7 @@ impl Volume for HostVolume {
         let mut open = lock(&disk.open);
         let shared = if exists && !is_dir { open.get(&host).cloned() } else { None };
         if shared.as_ref().is_some_and(|s| s.delete.load(Ordering::Relaxed)) {
-            log::info!(target: "fs", "open Partition{}{rel}: delete pending", self.part);
+            log::debug!(target: "fs", "open Partition{}{rel}: delete pending", self.part);
             return Err(NtStatus::DELETE_PENDING);
         }
         if exists && disposition == CreateDisposition::Create {
@@ -833,7 +833,7 @@ impl Volume for HostVolume {
             match how.open(&host) {
                 Ok(f) => file = Some(f),
                 Err(e) => {
-                    log::info!(target: "fs", "open Partition{}{rel} ({}): {e}", self.part, host.display());
+                    log::warn!(target: "fs", "open Partition{}{rel} ({}): {e}", self.part, host.display());
                     if let Some((old_path, _)) = old {
                         let _ = fs::rename(old_path, &host); // the file as it was
                     }
@@ -889,7 +889,7 @@ impl Volume for HostVolume {
         let open = lock(&disk.open);
         if !is_dir && let Some(shared) = open.get(&host) {
             shared.delete.store(true, Ordering::Relaxed); // it goes with the last handle on it
-            log::info!(target: "fs", "delete Partition{}{rel}: at its last close", self.part);
+            log::debug!(target: "fs", "delete Partition{}{rel}: at its last close", self.part);
             return NtStatus::SUCCESS;
         }
         let size = if is_dir { None } else { fs::metadata(&host).ok().map(|m| m.len()) };
@@ -900,11 +900,11 @@ impl Volume for HostVolume {
         };
         match done {
             Ok(()) => {
-                log::info!(target: "fs", "delete Partition{}{rel}: done", self.part);
+                log::debug!(target: "fs", "delete Partition{}{rel}: done", self.part);
                 NtStatus::SUCCESS
             }
             Err(e) => {
-                log::info!(target: "fs", "delete Partition{}{rel}: {e}", self.part);
+                log::warn!(target: "fs", "delete Partition{}{rel}: {e}", self.part);
                 NtStatus::ACCESS_DENIED
             }
         }
@@ -1071,7 +1071,7 @@ impl VolumeFile for HostNode {
         }
         let file = self.file.as_ref().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
         sys::read_at(file, buf, offset).map_err(|e| {
-            log::info!(target: "fs", "read {} +{offset:x} ({}) failed: {e}", self.host().display(), buf.len());
+            log::warn!(target: "fs", "read {} +{offset:x} ({}) failed: {e}", self.host().display(), buf.len());
             NtStatus::DEVICE_DATA_ERROR
         })
     }
@@ -1087,7 +1087,7 @@ impl VolumeFile for HostNode {
                 let sectors = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                 self.disk.cluster_sectors[usize::from(part)].store(sectors, Ordering::Relaxed);
                 let host = self.host();
-                log::info!(target: "fs", "Partition{part} formatted ({sectors}-sector clusters): emptied {}", host.display());
+                log::debug!(target: "fs", "Partition{part} formatted ({sectors}-sector clusters): emptied {}", host.display());
                 self.disk.empty_later(&host);
                 self.disk.used_none(part);
             }
@@ -1106,7 +1106,7 @@ impl VolumeFile for HostNode {
                 Ok(data.len())
             }
             Err(e) => {
-                log::info!(target: "fs", "write {} +{offset:x} ({}) failed: {e}", self.host().display(), data.len());
+                log::warn!(target: "fs", "write {} +{offset:x} ({}) failed: {e}", self.host().display(), data.len());
                 Err(NtStatus::DISK_FULL)
             }
         }
@@ -1130,7 +1130,7 @@ impl VolumeFile for HostNode {
         if let Some(file) = &self.file
             && let Err(e) = file.sync_all()
         {
-            log::info!(target: "fs", "sync {}: {e}", self.host().display());
+            log::warn!(target: "fs", "sync {}: {e}", self.host().display());
         }
         NtStatus::SUCCESS
     }
@@ -1196,7 +1196,7 @@ impl VolumeFile for HostNode {
             if (last_access.is_some() || last_write.is_some())
                 && let Err(e) = file.set_times(times)
             {
-                log::info!(target: "fs", "set times on {}: {e}", self.host().display());
+                log::debug!(target: "fs", "set times on {}: {e}", self.host().display());
             }
         }
         NtStatus::SUCCESS

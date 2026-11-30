@@ -391,7 +391,7 @@ fn the_apu_comes_up_makes_frames_at_48_khz_raises_its_interrupt_and_shuts_down()
     // --- the C's start-up line, the one the reference logs booting Halo
     // ("xbased-apu: voices: 1 share (the frame thread alone)")
     let log = logged_since(log_mark);
-    assert!(log.iter().any(|l| l == "INFO voices: 1 share (the frame thread alone)"), "{log:?}");
+    assert!(log.iter().any(|l| l == "DEBUG voices: 1 share (the frame thread alone)"), "{log:?}");
     assert!(!log.iter().any(|l| l.starts_with("WARN")), "{log:?}");
 
     // --- reset state, before anything runs

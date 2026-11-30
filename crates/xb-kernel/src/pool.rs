@@ -156,7 +156,7 @@ impl Kernel {
             self.pool.given_logged += 1;
             let n = self.pool.given_logged;
             if n <= 4 || n.is_power_of_two() {
-                log::info!(target: "kernel", "pool: {} KiB with nothing in them back to RAM (#{n})", given >> 10);
+                log::debug!(target: "kernel", "pool: {} KiB with nothing in them back to RAM (#{n})", given >> 10);
             }
         }
         given

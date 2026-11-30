@@ -484,7 +484,7 @@ impl Cache {
         s.hits += 1;
         if s.hits >= SMC_DATA_HITS && !s.unwatched {
             s.unwatched = true;
-            log::info!(target: "cpu",
+            log::debug!(target: "cpu",
                 "code page at physical {:#010x} is written all the time (data beside code): not watched any more",
                 ppn << 12);
         }

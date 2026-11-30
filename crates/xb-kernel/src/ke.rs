@@ -156,7 +156,7 @@ impl Kernel {
             + self.console.clock_offset_ms * 10_000;
         self.ke.time_offset = if t > BOOT_FILETIME as i64 { t as u64 - BOOT_FILETIME } else { 0 };
         let secs = (BOOT_FILETIME + self.ke.time_offset) / 10_000_000 - 11_644_473_600;
-        log::info!(target: "kernel", "ke: console clock {} s after the Unix epoch (UTC), {}", secs,
+        log::debug!(target: "kernel", "ke: console clock {} s after the Unix epoch (UTC), {}", secs,
             if self.console.clock_offset_ms != 0 { "as set in the settings" } else { "the host's time" });
     }
 

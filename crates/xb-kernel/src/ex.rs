@@ -511,7 +511,7 @@ impl Kernel {
                 wr32(&mut self.ex.eeprom, 0x94, cfg.video_flags & 0x001F_0000);
                 self.ex.seal();
                 self.eeprom_store();
-                log::info!(target: "kernel", "ex: new console EEPROM in {shown}");
+                log::debug!(target: "kernel", "ex: new console EEPROM in {shown}");
             }
         }
         self.ex.eeprom_disk = self.ex.eeprom;
@@ -532,7 +532,7 @@ impl Kernel {
         let flags = (cfg.video_flags & !video::PAL60) | if pal60 { video::PAL60 } else { 0 };
         wr32(&mut self.ex.eeprom, 0x94, flags);
         if pal && want_pal60 && !pal60 {
-            log::info!(target: "kernel", "ex: PAL-60 off for {:08x}: it stays at 50 Hz and paces itself by the flag",
+            log::debug!(target: "kernel", "ex: PAL-60 off for {:08x}: it stays at 50 Hz and paces itself by the flag",
                 self.title.title_id);
         }
         if language != 0 {
@@ -562,7 +562,7 @@ impl Kernel {
         {
             self.title.game_region = 2;
             self.ex.set_region(2);
-            log::info!(target: "kernel", "ex: a disc for several regions, the language {lang_now}'s: Japan");
+            log::debug!(target: "kernel", "ex: a disc for several regions, the language {lang_now}'s: Japan");
         }
         // And the time zone: its offset from UTC now as the bias (UTC =
         // local time + bias, minutes), without daylight saving rules of its
@@ -574,9 +574,9 @@ impl Kernel {
         self.ex.seal();
         self.ex.eeprom_ready = true;
         let e = &self.ex.eeprom;
-        log::info!(target: "kernel", "ex: video flags {:08x}, AV pack {}, language {}, time zone bias {} min",
+        log::debug!(target: "kernel", "ex: video flags {:08x}, AV pack {}, language {}, time zone bias {} min",
             rd32(e, 0x94), av_pack_number(cfg.av_pack), rd32(e, 0x90), rd32(e, 0x64) as i32);
-        log::info!(target: "kernel", "ex: console serial {}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
+        log::debug!(target: "kernel", "ex: console serial {}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
             String::from_utf8_lossy(&e[0x34..0x40]), e[0x40], e[0x41], e[0x42], e[0x43], e[0x44], e[0x45],
             if self.ex.sec_plain { " (an image from before: its section in the clear)" } else { "" });
     }
@@ -585,7 +585,7 @@ impl Kernel {
 /// ExQueryNonVolatileSetting(ValueIndex, Type, Value, ValueLength, ResultLength)
 fn ex_query_non_volatile_setting(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let Some((index, offset, size)) = nv_find(a[0]) else {
-        log::info!(target: "kernel", "ex: non-volatile setting 0x{:x} not known", a[0]);
+        log::debug!(target: "kernel", "ex: non-volatile setting 0x{:x} not known", a[0]);
         return Ok(u64::from(STATUS_OBJECT_NAME_NOT_FOUND));
     };
     if a[1] != 0 {
@@ -626,7 +626,7 @@ fn ex_save_non_volatile_setting(k: &mut Kernel, _p: &mut dyn Platform, a: &Args)
     k.ex.seal();
     k.ex.disk_checksums();
     k.eeprom_store();
-    log::info!(target: "kernel", "ex: the title saved setting {index:x} ({n} bytes) in the EEPROM");
+    log::debug!(target: "kernel", "ex: the title saved setting {index:x} ({n} bytes) in the EEPROM");
     Ok(u64::from(STATUS_SUCCESS))
 }
 
@@ -679,7 +679,7 @@ fn xe_load_section(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u
     let (raw, rsize) = (k.gm.r32(s + 0x0C)?, k.gm.r32(s + 0x10)?);
     let name = k.section_name(s);
     k.gm.w32(s + 0x18, refs.wrapping_add(1))?;
-    log::info!(target: "kernel", "ex: load section {:.8} {va:08x}+{vsize:x} (refs {})", name, refs.wrapping_add(1));
+    log::debug!(target: "kernel", "ex: load section {:.8} {va:08x}+{vsize:x} (refs {})", name, refs.wrapping_add(1));
     if refs != 0 {
         return Ok(u64::from(STATUS_SUCCESS));
     }
@@ -728,7 +728,7 @@ fn xe_unload_section(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult
         }
     }
     k.gm.w32(s + 0x18, refs - 1)?;
-    log::info!(target: "kernel", "ex: unload section {:.8} (refs {})", k.section_name(s), refs - 1);
+    log::debug!(target: "kernel", "ex: unload section {:.8} (refs {})", k.section_name(s), refs - 1);
     if refs == 1 {
         k.gm.invalidate_code(va, vsize);
         k.section_release(va, vsize, hdr_end, &others);
@@ -951,21 +951,21 @@ fn dbg_print(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     while matches!(out.last(), Some(b'\n' | b'\r')) {
         out.pop();
     }
-    log::info!(target: "kernel", "dbg: {}", String::from_utf8_lossy(&out));
+    log::debug!(target: "kernel", "dbg: {}", String::from_utf8_lossy(&out));
     Ok(0)
 }
 
 /// DbgBreakPoint(): no debugger, so it is told and the title goes on.
 fn dbg_break_point(k: &mut Kernel, _p: &mut dyn Platform, _a: &Args) -> KResult<u64> {
     let ret = k.gm.r32(k.esp()).unwrap_or(0);
-    log::info!(target: "kernel", "dbg: DbgBreakPoint from {ret:08x}");
+    log::debug!(target: "kernel", "dbg: DbgBreakPoint from {ret:08x}");
     Ok(0)
 }
 
 /// DbgBreakPointWithStatus(Status): as DbgBreakPoint, the status told.
 fn dbg_break_point_with_status(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let ret = k.gm.r32(k.esp()).unwrap_or(0);
-    log::info!(target: "kernel", "dbg: DbgBreakPointWithStatus({:08x}) from {ret:08x}", a[0]);
+    log::debug!(target: "kernel", "dbg: DbgBreakPointWithStatus({:08x}) from {ret:08x}", a[0]);
     Ok(0)
 }
 
@@ -975,14 +975,14 @@ fn dbg_break_point_with_status(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) 
 fn av_get_saved_data_address(k: &mut Kernel, _p: &mut dyn Platform, _a: &Args) -> KResult<u64> {
     if k.ex.av_saved_logged < 4 {
         k.ex.av_saved_logged += 1;
-        log::info!(target: "kernel", "AvGetSavedDataAddress: {:08x}", k.ex.av_saved);
+        log::debug!(target: "kernel", "AvGetSavedDataAddress: {:08x}", k.ex.av_saved);
     }
     Ok(u64::from(k.ex.av_saved))
 }
 
 /// AvSetSavedDataAddress(Address)
 fn av_set_saved_data_address(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    log::info!(target: "kernel", "AvSetSavedDataAddress {:08x}", a[0]);
+    log::debug!(target: "kernel", "AvSetSavedDataAddress {:08x}", a[0]);
     k.ex.av_saved = a[0];
     Ok(0)
 }
@@ -1040,7 +1040,7 @@ fn av_send_tv_encoder_option(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
     let bit = 1u32 << (a[1] & 31);
     if k.ex.av_option_logged & bit == 0 {
         k.ex.av_option_logged |= bit;
-        log::info!(target: "kernel", "av: TV encoder option {} param {:08x} -> {r:08x}", a[1], a[2]);
+        log::debug!(target: "kernel", "av: TV encoder option {} param {:08x} -> {r:08x}", a[1], a[2]);
     }
     Ok(0)
 }
@@ -1106,7 +1106,7 @@ impl Kernel {
         if let Some(sf) = stack.then(|| self.stack_present_flags()).flatten() {
             let wide = sf & 0x10 != 0;
             p.set_title_widescreen(wide);
-            log::info!(target: "kernel", "av: the title's presentation flags {sf:08x} (its call): {}",
+            log::debug!(target: "kernel", "av: the title's presentation flags {sf:08x} (its call): {}",
                 if wide { "16:9" } else { "4:3" });
             return;
         }
@@ -1149,12 +1149,12 @@ impl Kernel {
             // Conker set the mode again later with no parameters left in
             // reach)
             None => {
-                log::info!(target: "kernel", "av: the title's presentation parameters not found");
+                log::debug!(target: "kernel", "av: the title's presentation parameters not found");
             }
             Some(fl) => {
                 let wide = fl & 0x10 != 0;
                 p.set_title_widescreen(wide);
-                log::info!(target: "kernel", "av: the title's presentation flags {fl:08x}: {}",
+                log::debug!(target: "kernel", "av: the title's presentation flags {fl:08x}: {}",
                     if wide { "16:9" } else { "4:3" });
             }
         }
@@ -1163,7 +1163,7 @@ impl Kernel {
 
 /// AvSetDisplayMode(RegisterBase, Step, Mode, Format, Pitch, FrameBuffer)
 fn av_set_display_mode(k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    log::info!(target: "kernel", "av: display mode {:08x} format {:08x} pitch {} fb {:08x}", a[2], a[3], a[4], a[5]);
+    log::debug!(target: "kernel", "av: display mode {:08x} format {:08x} pitch {} fb {:08x}", a[2], a[3], a[4], a[5]);
     if a[2] != 0 {
         // AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
         // 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz.
@@ -1190,7 +1190,7 @@ fn av_set_display_mode(k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResul
 /// HalReadWritePCISpace(BusNumber, SlotNumber, RegisterNumber, Buffer, Length, WritePCISpace)
 fn hal_read_write_pci_space(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let write = a[5] & 0xFF != 0;
-    log::info!(target: "kernel", "hal: PCI {} bus {} slot {} reg {:02x} len {}",
+    log::debug!(target: "kernel", "hal: PCI {} bus {} slot {} reg {:02x} len {}",
         if write { "write" } else { "read" }, a[0], a[1], a[2], a[4]);
     if !write {
         k.gm.fill(a[3], 0, a[4])?;

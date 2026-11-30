@@ -208,7 +208,7 @@ impl BlockSource for FileSource {
                 Err(e) => {
                     tries += 1;
                     if tries > Self::RETRIES {
-                        log::info!(target: "disc", "reading {} bytes at {:#x} failed: {e}", buf.len() - done, offset + done as u64);
+                        log::warn!(target: "disc", "reading {} bytes at {:#x} failed: {e}", buf.len() - done, offset + done as u64);
                         return Err(Error::Io(e));
                     }
                     std::thread::sleep(Self::RETRY_WAIT);

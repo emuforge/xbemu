@@ -174,7 +174,7 @@ impl X64Cpu {
             fault_stub: cache.stubs().fault as usize,
             frame: frame.get(),
         })?;
-        log::info!(target: "cpu",
+        log::debug!(target: "cpu",
             "x64 translator: guest memory at host {:#x}, {} MiB of RAM, segment base by {}",
             mem.base(), ram_size >> 20, if wrgsbase { "WRGSBASE" } else { "arch_prctl" });
         Ok(Self {

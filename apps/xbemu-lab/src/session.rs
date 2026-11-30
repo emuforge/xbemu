@@ -73,11 +73,18 @@ struct FileLog {
 }
 
 impl log::Log for FileLog {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
+    /// The emulator's records, and what its libraries have at INFO and over.
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        const OWN: [&str; 10] =
+            ["disc", "fs", "cpu", "mem", "kernel", "usb", "dev", "gpu", "apu", "core"];
+        let own = OWN.contains(&metadata.target()) || metadata.target().starts_with("xb");
+        own || metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         let seconds = self.start.elapsed().as_secs_f64();
         let line =
             format!("[{seconds:9.3}] {} {}: {}\n", record.level(), record.target(), record.args());
@@ -114,7 +121,8 @@ impl Session {
         if let Ok(file) = File::create(folder.join(log)) {
             let logger = FileLog { file: Mutex::new(file), start: Instant::now() };
             if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
-                log::set_max_level(log::LevelFilter::Info);
+                // What stopped a title is in the details.
+                log::set_max_level(log::LevelFilter::Debug);
             }
         }
         // Sessions run side by side: none asks for the host's performance

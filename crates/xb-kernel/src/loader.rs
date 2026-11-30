@@ -150,7 +150,7 @@ pub fn ram_size_for(disc: Option<&Arc<dyn BlockSource>>) -> u32 {
         return RAM_RETAIL;
     };
     if xbe.init_flags & INIT_LIMIT_MEMORY == 0 && xbe.encoding == Encoding::Debug {
-        log::info!(target: "kernel", "memory: a debug kit's XBE (the debug keys), not marked for 64 MiB: 128 MiB");
+        log::debug!(target: "kernel", "memory: a debug kit's XBE (the debug keys), not marked for 64 MiB: 128 MiB");
         return RAM_DEBUG;
     }
     RAM_RETAIL
@@ -348,7 +348,7 @@ impl Kernel {
                 let stub = if xbdm && by_ordinal { self.xbdm_stub(v & 0x7FFF_FFFF) } else { None };
                 if let Some((va, name)) = stub {
                     let _ = self.gm.w32(t, va);
-                    log::info!(target: "kernel", "imports: title {title_id:08x} imports {lib} ordinal {} ({name}): a stub, the debug monitor isn't here", v & 0x7FFF_FFFF);
+                    log::debug!(target: "kernel", "imports: title {title_id:08x} imports {lib} ordinal {} ({name}): a stub, the debug monitor isn't here", v & 0x7FFF_FFFF);
                 } else {
                     log::warn!(target: "kernel", "imports: title {title_id:08x} imports {lib} {}{}, not here (a call to it stops the game)",
                         if by_ordinal { "ordinal " } else { "name at " },
@@ -366,14 +366,14 @@ impl Kernel {
             .map(|e| e.name)
             .collect();
         let tls = xbe.tls_addr;
-        log::info!(target: "kernel",
+        log::debug!(target: "kernel",
             "stage S0 xbe loaded: title {title_id:08x} base {base:08x} image {} KiB ({} KiB in memory), {loaded}/{} sections, entry {:08x}, {} kernel imports, tls {tls:08x}",
             span >> 10, backed >> 10, xbe.sections.len(), xbe.entry_point, imports.len());
         let list: Vec<String> = imports.iter().map(u32::to_string).collect();
-        log::info!(target: "kernel", "imports: title {title_id:08x} {}", list.join(","));
+        log::debug!(target: "kernel", "imports: title {title_id:08x} {}", list.join(","));
         if !unimplemented.is_empty() {
             // told now, not at the call (that stops the game)
-            log::warn!(target: "kernel", "imports: title {title_id:08x} imports {} kernel functions not implemented here: {}",
+            log::debug!(target: "kernel", "imports: title {title_id:08x} imports {} kernel functions not implemented here: {}",
                 unimplemented.len(), unimplemented.join(", "));
         }
         debug_assert!(imports.iter().all(|o| (*o as usize) < ORDINAL_MAX));
@@ -431,13 +431,13 @@ impl Kernel {
             self.title.image_path.clone_from(p);
         } else if let Some(pg) = &page {
             if let Some(p) = crate::ex::launch_xbe(pg) {
-                log::info!(target: "kernel", "relaunch: {p} (launch type {})",
+                log::debug!(target: "kernel", "relaunch: {p} (launch type {})",
                     u32::from_le_bytes([pg[0], pg[1], pg[2], pg[3]]));
                 xbe_path.clone_from(&p);
                 self.title.image_path = p;
             } else {
                 page = None;
-                log::info!(target: "kernel", "relaunch: no launch data page, booting {xbe_path}");
+                log::debug!(target: "kernel", "relaunch: no launch data page, booting {xbe_path}");
             }
         }
         // a disc XBE with a title update installed: the update
@@ -470,7 +470,7 @@ impl Kernel {
             .boot_thread(info.entry, stack)
             .ok_or_else(|| err("no memory for the title's first thread"))?;
         info.stack = (limit, base);
-        log::info!(target: "kernel", "stage S1 entry {:08x}, stack {limit:08x}-{base:08x}, fs {:08x}",
+        log::debug!(target: "kernel", "stage S1 entry {:08x}, stack {limit:08x}-{base:08x}, fs {:08x}",
             info.entry, self.kpcr_va);
         self.gm.flush(cpu);
         Ok(info)

@@ -107,12 +107,8 @@ impl SlowLog {
         }
         let (poll, rumble) = (std::mem::take(&mut self.poll), std::mem::take(&mut self.rumble));
         self.since = Instant::now();
-        let worst = poll.worst.max(rumble.worst);
-        let level =
-            if worst >= Duration::from_millis(2) { log::Level::Info } else { log::Level::Debug };
-        log::log!(
+        log::debug!(
             target: "app",
-            level,
             "gamepads: polling took {:.1} ms a second (worst call {:.1} ms), rumble {:.1} ms a second (worst {:.1} ms, {} calls)",
             poll.total.as_secs_f64() * 1e3 / over.as_secs_f64(),
             poll.worst.as_secs_f64() * 1e3,
@@ -267,7 +263,7 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
         if fullscreen != Some(want)
             && let Some(window) = session.surface.window()
         {
-            log::info!(target: "app", "window: fullscreen {}", if want { "on" } else { "off" });
+            log::debug!(target: "app", "window: fullscreen {}", if want { "on" } else { "off" });
             crate::window::set_fullscreen(window.as_ref(), want);
             fullscreen = Some(want);
         }
@@ -282,7 +278,7 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
         match frame.state {
             CoreState::Running => {}
             CoreState::QuitRequested => {
-                log::info!(target: "app", "quit chosen in the menu");
+                log::debug!(target: "app", "quit chosen in the menu");
                 break;
             }
             CoreState::Exited => {
@@ -322,7 +318,7 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
         }
     }
 
-    log::info!(target: "app", "shutting down after {frames} presented frame(s)");
+    log::debug!(target: "app", "shutting down after {frames} presented frame(s)");
     // Before the window can go: the core's presenter draws into it.
     core.shutdown();
     outcome

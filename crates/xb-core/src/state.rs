@@ -170,7 +170,7 @@ impl Machine {
                 };
                 let xbe = if info.xbe.is_empty() { &self.hw.first_xbe } else { &info.xbe };
                 if !same_xbe(xbe, &self.xbe) {
-                    log::info!(target: "core", "the state is of {xbe}, and {} runs", self.xbe);
+                    log::debug!(target: "core", "the state is of {xbe}, and {} runs", self.xbe);
                     let xbe = xbe.clone();
                     self = match self.restart(Next::State(xbe)) {
                         Ok(machine) => machine,
@@ -237,7 +237,7 @@ impl Machine {
         let (raw, disk) = result?;
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&lz4_flex::block::compress_prepend_size(&raw));
-        log::info!(
+        log::debug!(
             target: "core",
             "state saved: {} MiB ({} MiB before compression) in {:.0} ms",
             bytes.len() >> 20,
@@ -334,7 +334,7 @@ impl Machine {
             // Part of the machine is the state's and part is not.
             return Err(format!("the state did not load and the title cannot go on: {why}"));
         }
-        log::info!(
+        log::debug!(
             target: "core",
             "state loaded: guest time {:.1} s, in {:.0} ms",
             info.guest_ns as f64 / 1e9,

@@ -315,7 +315,7 @@ impl Kernel {
         if self.seh_logged < 32 {
             self.seh_logged += 1;
             let r = &self.frame.regs.gpr;
-            log::info!(target: "kernel", "seh: t{} takes exception {code:08x} at {eip:08x} ({:08x} {:08x}): to its handlers | frames{} | eax {:08x} ebx {:08x} ecx {:08x} edx {:08x} esi {:08x} edi {:08x} ebp {:08x} esp {esp:08x}",
+            log::debug!(target: "kernel", "seh: t{} takes exception {code:08x} at {eip:08x} ({:08x} {:08x}): to its handlers | frames{} | eax {:08x} ebx {:08x} ecx {:08x} edx {:08x} esi {:08x} edi {:08x} ebp {:08x} esp {esp:08x}",
                 self.threads[ti].id, params.first().copied().unwrap_or(0), params.get(1).copied().unwrap_or(0),
                 self.frame_chain(), r[reg::EAX], r[reg::EBX], r[reg::ECX], r[reg::EDX], r[reg::ESI], r[reg::EDI], r[reg::EBP]);
         }
@@ -454,7 +454,7 @@ fn rtl_raise_exception(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResu
         } else {
             String::new()
         };
-        log::info!(target: "kernel", "seh: t{} raises {code:08x} at {ret:08x}{cxx} | frames{}",
+        log::debug!(target: "kernel", "seh: t{} raises {code:08x} at {ret:08x}{cxx} | frames{}",
             k.threads[ti].id, k.frame_chain());
     }
     k.seh_step(ti);

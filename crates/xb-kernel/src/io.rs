@@ -346,7 +346,7 @@ impl Kernel {
         let tree = disc.and_then(|image| match XdvdfsTree::open(image) {
             Ok(tree) => Some(Arc::new(tree) as Arc<dyn DiscTree>),
             Err(e) => {
-                log::info!(target: "fs", "the disc image has no file system ({e}): the tray is empty");
+                log::warn!(target: "fs", "the disc image has no file system ({e}): the tray is empty");
                 None
             }
         });
@@ -372,7 +372,7 @@ impl Kernel {
         match FileSource::open(&host) {
             Ok(source) => Some(Arc::new(source)),
             Err(e) => {
-                log::info!(target: "fs", "open {xbox_path} ({}): {e}", host.display());
+                log::debug!(target: "fs", "open {xbox_path} ({}): {e}", host.display());
                 None
             }
         }
@@ -385,12 +385,11 @@ impl Kernel {
         let title = xb_fs::title_timing_mode(title_id, name);
         let chosen = self.console.device_timing;
         if title.is_some() {
-            log::info!(target: "fs", "console timing: the drives' own for {title_id:08x} ({name}){}",
-                if chosen.is_some() { ", over the options' disc speed" } else { "" });
+            log::info!(target: "fs", "{name} ({title_id:08x}) always loads at the console's disc speed");
         }
         self.io.title_timing = title;
         self.io.timing = DeviceTiming::for_mode(title.or(chosen).unwrap_or(TimingMode::Console));
-        log::info!(target: "fs", "{}", self.io.timing.describe());
+        log::debug!(target: "fs", "{}", self.io.timing.describe());
     }
 
     /// A disc speed chosen while the title runs
@@ -402,7 +401,7 @@ impl Kernel {
         let timing = DeviceTiming::for_mode(self.io.title_timing.unwrap_or(mode));
         if timing != self.io.timing {
             self.io.timing = timing;
-            log::info!(target: "fs", "disc speed changed: {}", timing.describe());
+            log::debug!(target: "fs", "disc speed changed: {}", timing.describe());
         }
     }
 
@@ -764,7 +763,7 @@ impl Kernel {
         let va = job.runs.first().map_or(0, |r| r.0);
         let (mut st, mut n) = (STATUS_SUCCESS, job.n);
         if !matches!(job.result, Ok(done) if done == job.n as usize) {
-            log::info!(target: "fs", "{} {} +{:x} ({}) {} {va:08x} failed: {:?}",
+            log::warn!(target: "fs", "{} {} +{:x} ({}) {} {va:08x} failed: {:?}",
                 if job.write { "write" } else { "read" }, job.path, job.off, job.n,
                 if job.write { "from" } else { "into" }, job.result);
             st = if job.write { NtStatus::DISK_FULL.0 } else { NtStatus::DEVICE_DATA_ERROR.0 };
@@ -777,7 +776,7 @@ impl Kernel {
             // still has pages got its bytes, and the request completes as it
             // does when the drive's writes land in memory nobody maps.
             self.io.gone_logged = true;
-            log::info!(target: "fs", "read {} +{:x} ({}) into {va:08x}: the buffer's page at {:08x} is gone",
+            log::debug!(target: "fs", "read {} +{:x} ({}) into {va:08x}: the buffer's page at {:08x} is gone",
                 job.path, job.off, job.n, fault.va);
         }
         let _ = io_status(self, job.iosb, st, n);
@@ -869,7 +868,7 @@ impl Kernel {
         let left = jobs(self);
         if left != 0 {
             let path = self.file_object(object).map(|f| f.path()).unwrap_or_default();
-            log::info!(target: "fs", "{path} closed with {left} requests still in flight after 10 s");
+            log::warn!(target: "fs", "{path} closed with {left} requests still in flight after 10 s");
         }
     }
 
@@ -951,7 +950,7 @@ fn do_open(k: &mut Kernel, o: &OpenCall) -> KResult<u64> {
     let opened = k.with_root(root, &name, |fs, root, name| fs.open(root, name, &params));
     let (st, info, handle) = match opened {
         None => {
-            log::info!(target: "fs", "open {name} relative to handle {root:08x}: not a directory handle");
+            log::debug!(target: "fs", "open {name} relative to handle {root:08x}: not a directory handle");
             (STATUS_INVALID_HANDLE, 0, 0)
         }
         Some(Err(e)) => (e.status.0, e.information, 0),
@@ -959,7 +958,7 @@ fn do_open(k: &mut Kernel, o: &OpenCall) -> KResult<u64> {
             let path = file.path();
             match k.io_handle(Kind::File(Arc::new(file))) {
                 0 => {
-                    log::info!(target: "fs", "open {path}: no handle left for it");
+                    log::debug!(target: "fs", "open {path}: no handle left for it");
                     (STATUS_INSUFFICIENT_RESOURCES, 5, 0)
                 }
                 handle => (STATUS_SUCCESS, action as u32, handle),
@@ -1121,7 +1120,7 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
         match file.read(off, &mut buf) {
             Ok(done) if done == n as usize => store_runs(k, &rq.runs, &buf)?,
             failed => {
-                log::info!(target: "fs", "read {} +{off:x} ({n}) into {va:08x} failed: {failed:?}", file.path());
+                log::warn!(target: "fs", "read {} +{off:x} ({n}) into {va:08x} failed: {failed:?}", file.path());
                 st = NtStatus::DEVICE_DATA_ERROR.0;
                 n = 0;
             }
@@ -1342,7 +1341,7 @@ fn nt_set_information_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> K
             if class == file_class::DISPOSITION && data.first().is_some_and(|d| *d != 0) {
                 // deletes are few, and a save that loses a file is hard to trace back
                 let from = k.gm.r32(k.esp()).unwrap_or(0);
-                log::info!(target: "fs", "delete {} -> {st:x} (from {from:08x} |{})", file.path(), k.frame_chain());
+                log::debug!(target: "fs", "delete {} -> {st:x} (from {from:08x} |{})", file.path(), k.frame_chain());
             }
             st
         }
@@ -1401,7 +1400,7 @@ fn nt_query_directory_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> K
         return ok(NtStatus::INVALID_DEVICE_REQUEST.0);
     }
     if a[7] != file_class::DIRECTORY {
-        log::info!(target: "fs", "directory information class {} not implemented", a[7]);
+        log::debug!(target: "fs", "directory information class {} not implemented", a[7]);
         return ok(NtStatus::INVALID_INFO_CLASS.0);
     }
     // FindNextFile passes no name: the enumeration goes on with its first
@@ -1437,7 +1436,7 @@ fn nt_query_full_attributes_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args
     resident(k, a[1], xb_fs::types::FileNetworkOpenInformation::SIZE as u32, true)?;
     match k.with_root(root, &name, |fs, root, name| fs.query_full_attributes(root, name)) {
         None => {
-            log::info!(target: "fs", "open {name} relative to handle {root:08x}: not a directory handle");
+            log::debug!(target: "fs", "open {name} relative to handle {root:08x}: not a directory handle");
             ok(STATUS_INVALID_HANDLE)
         }
         Some(Err(st)) => ok(st.0),
@@ -1501,7 +1500,7 @@ fn scsi_pass_through(k: &mut Kernel, sptd: u32, len: u32) -> KResult<()> {
 fn nt_control_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let file = k.file_of(a[0]).map(|(_, f)| f);
     let path = file.as_ref().map_or_else(|| "?".to_owned(), |f| f.path());
-    log::info!(target: "fs", "control {:08x} on {path} (in {}, out {})", a[5], a[7], a[9]);
+    log::debug!(target: "fs", "control {:08x} on {path} (in {}, out {})", a[5], a[7], a[9]);
     iosb_resident(k, a[4])?;
     let partition = file.as_ref().and_then(|f| f.device().partition());
     let out_len = if a[8] != 0 { a[9] as usize } else { 0 };
@@ -1518,7 +1517,7 @@ fn nt_control_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u
             let disk = partition.is_some() && a[5] >> 16 == 7; // FILE_DEVICE_DISK: answered or refused there
             if !disk && k.io.control_told.len() < 16 && !k.io.control_told.contains(&a[5]) {
                 k.io.control_told.push(a[5]);
-                log::info!(target: "fs", "control {:08x} on {path}: not known here (invalid device request)", a[5]);
+                log::debug!(target: "fs", "control {:08x} on {path}: not known here (invalid device request)", a[5]);
             }
             status = st.0;
         }
@@ -1536,7 +1535,7 @@ fn io_synchronous_device_io_control_request(
     _p: &mut dyn Platform,
     a: &Args,
 ) -> KResult<u64> {
-    log::info!(target: "fs", "device control {:08x} on device {:08x} (out {})", a[0], a[1], a[5]);
+    log::debug!(target: "fs", "device control {:08x} on device {:08x} (out {})", a[0], a[1], a[5]);
     if a[4] != 0 && a[5] != 0 {
         k.gm.fill(a[4], 0, a[5])?;
     }
@@ -1566,7 +1565,7 @@ fn nt_open_symbolic_link_object(k: &mut Kernel, _p: &mut dyn Platform, a: &Args)
     let name = ansi(k, k.gm.r32(a[1] + 4)?, 64)?;
     resident(k, a[0], 4, true)?;
     let Some(target) = k.io_fs().symbolic_link_target(&name) else {
-        log::info!(target: "fs", "symbolic link {name}: none");
+        log::debug!(target: "fs", "symbolic link {name}: none");
         return ok(NtStatus::OBJECT_NAME_NOT_FOUND.0);
     };
     let handle = k.io_handle(Kind::Link(target));
@@ -1620,7 +1619,7 @@ fn io_create_device(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<
         let _ = fs.register_device(&name, d);
     }
     k.gm.w32(a[5], d)?;
-    log::info!(target: "fs", "device {} created: type {:02x}, driver {:08x}, extension {}",
+    log::debug!(target: "fs", "device {} created: type {:02x}, driver {:08x}, extension {}",
         if path.is_empty() { "(unnamed)" } else { &path }, a[3], a[0], a[1]);
     ok(STATUS_SUCCESS)
 }

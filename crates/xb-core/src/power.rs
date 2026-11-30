@@ -41,7 +41,7 @@ impl Power {
         state.wanted = wanted;
         if !wanted {
             if state.hold.take().is_some() {
-                log::info!(target: "core", "power: the host's performance profile is let go");
+                log::debug!(target: "core", "power: the host's performance profile is let go");
             }
             return;
         }
@@ -57,12 +57,12 @@ impl Power {
             state.asking = false;
             match answer {
                 Ok(hold) if state.wanted => {
-                    log::info!(target: "core", "power: the host holds its performance profile while the title runs ({})", hold.service());
+                    log::debug!(target: "core", "power: the host holds its performance profile while the title runs ({})", hold.service());
                     state.hold = Some(hold);
                 }
                 Ok(_) => {}
                 Err(why) => {
-                    log::info!(target: "core", "power: the host's power profile is left as it is: {why}");
+                    log::debug!(target: "core", "power: the host's power profile is left as it is: {why}");
                 }
             }
         };

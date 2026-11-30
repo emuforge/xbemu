@@ -246,7 +246,7 @@ impl Source {
             known.haptics = Haptics::open(&known.controller);
             if known.haptics.is_none() {
                 known.no_haptics = true;
-                log::info!(target: "app", "gamepad {id}: the title asked for rumble; the pad has no motors macOS drives");
+                log::debug!(target: "app", "gamepad {id}: the title asked for rumble; the pad has no motors macOS drives");
                 return;
             }
         }

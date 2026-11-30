@@ -274,7 +274,7 @@ fn load_settings(data_dir: &Path) -> Settings {
 fn save_settings(data_dir: &Path, settings: &Settings) {
     let path = settings_path(data_dir);
     match std::fs::write(&path, settings.to_text()) {
-        Ok(()) => log::info!(target: "core", "settings saved to {}", path.display()),
+        Ok(()) => log::debug!(target: "core", "settings saved to {}", path.display()),
         Err(e) => log::warn!(target: "core", "settings not saved to {}: {e}", path.display()),
     }
 }
@@ -340,18 +340,18 @@ impl Core {
             std::fs::create_dir_all(dir)
                 .map_err(|e| err(&format!("cannot create {}", dir.display()), &e))?;
         }
-        log::info!(target: "core", "data directory {}", data_dir.display());
+        log::debug!(target: "core", "data directory {}", data_dir.display());
 
         let settings = config.settings.unwrap_or_else(|| load_settings(&data_dir));
         let mut boot_settings = settings.clone();
         if let Some(cpu) = config.cpu_override {
-            log::info!(target: "core", "cpu: {cpu:?} for this run (the saved choice is {:?})", settings.cpu);
+            log::debug!(target: "core", "cpu: {cpu:?} for this run (the saved choice is {:?})", settings.cpu);
             boot_settings.cpu = cpu;
         }
 
         let disc = xb_formats::disc::open(&config.disc)
             .map_err(|e| err(&format!("cannot open {}", config.disc.display()), &e))?;
-        log::info!(target: "core", "disc {} ({:?})", config.disc.display(), disc.kind);
+        log::debug!(target: "core", "disc {} ({:?})", config.disc.display(), disc.kind);
         let ram_size = xb_kernel::ram_size_for(Some(&disc.source));
         let ram = xb_mem::Ram::new(ram_size).map_err(|e| err("cannot create guest RAM", &e))?;
 
@@ -395,7 +395,7 @@ impl Core {
             log::warn!(target: "core", "{SCRIPT_ENV}: step '{step}' is not understood");
         }
         if !script.is_empty() {
-            log::info!(target: "core", "{SCRIPT_ENV}: a scripted session");
+            log::debug!(target: "core", "{SCRIPT_ENV}: a scripted session");
         }
         let now = Instant::now();
         let power = power::Power::default();
@@ -482,7 +482,7 @@ impl Core {
             {
                 log::warn!(target: "core", "pause: the APU's frame thread did not park");
             }
-            log::info!(target: "core", "paused (guest time {:.3} s)", self.shared.clock.now_ns() as f64 / 1e9);
+            log::debug!(target: "core", "paused (guest time {:.3} s)", self.shared.clock.now_ns() as f64 / 1e9);
         } else {
             let stood = self.shared.clock.now_ns();
             if let Some(apu) = self.shared.apu() {
@@ -494,7 +494,7 @@ impl Core {
             log::debug!(target: "core", "resume: guest time stood at {:.3} s", stood as f64 / 1e9);
             lock(&self.shared.run).want_pause = false;
             self.shared.run_cv.notify_all();
-            log::info!(target: "core", "resumed (guest time {:.3} s)", self.shared.clock.now_ns() as f64 / 1e9);
+            log::debug!(target: "core", "resumed (guest time {:.3} s)", self.shared.clock.now_ns() as f64 / 1e9);
         }
     }
 
@@ -505,7 +505,7 @@ impl Core {
         if old == new {
             return;
         }
-        log::info!(target: "core", "settings changed: {}", describe_change(&old, &new));
+        log::debug!(target: "core", "settings changed: {}", describe_change(&old, &new));
         // First: a restart reads them for the APU and the drives it makes.
         *lock(&self.shared.settings) = new.clone();
         if let Some(gpu) = self.gpu() {
@@ -519,7 +519,7 @@ impl Core {
             let was_paused = ui.paused;
             self.set_paused(ui, true);
             let done = self.gpu().is_some_and(Gpu::rescale);
-            log::info!(
+            log::debug!(
                 target: "core",
                 "render scale {}x: {}",
                 new.render_scale,
@@ -631,7 +631,7 @@ impl Core {
         let draws = mark.draws.draws.saturating_sub(last.draws.draws);
         let of_draws =
             |now: u64, then: u64| now.saturating_sub(then) as f64 * 100.0 / draws.max(1) as f64;
-        log::info!(
+        log::debug!(
             target: "core",
             "per s: {:.1} flips, {:.1} presents, {:.0} traps, {:.0} cpu exits, {:.0} mmio, {:.0} page faults ({:.0} first writes, {:.0} stale, {:.0} the title's), {:.0} audio frames, {:.0} APU interrupt acks, {:.0} mailbox waits, {:.0} USB register reads | holds {} (longest {:.1} ms, {:.1} ms left out) | guest CPU thread {:.0}% of a host core | {:.0} uneven frames, worst gap {:.0} ms | {:.0} draws ({:.0} a flip, {:.0}% sharing constants, {:.0}% joined into {:.0} batches) | irq pending {:04x}, guest time {:.1} s{}",
             per(mark.flips, last.flips),
@@ -714,7 +714,7 @@ impl Core {
                     self.take_screenshot(ui, &path);
                 }
                 Event::Plug(port, plugged) => {
-                    log::info!(target: "core", "controller port {}: {} (script)", port + 1,
+                    log::debug!(target: "core", "controller port {}: {} (script)", port + 1,
                         if plugged { "plugged in" } else { "unplugged" });
                     self.pads.set_connected(port, plugged);
                 }
@@ -769,11 +769,11 @@ impl Core {
         match ui.menu.update(dt, &pads) {
             Outcome::None => {}
             Outcome::Opened => {
-                log::info!(target: "core", "menu opened");
+                log::debug!(target: "core", "menu opened");
                 self.set_paused(ui, true);
             }
             Outcome::Closed => {
-                log::info!(target: "core", "menu closed");
+                log::debug!(target: "core", "menu closed");
                 self.set_paused(ui, false);
             }
             Outcome::SettingsChanged(settings) => self.apply_settings(ui, settings),
@@ -790,11 +790,11 @@ impl Core {
                 let _ = self.load_slot_in(ui, slot);
             }
             Outcome::ResetRequested => {
-                log::info!(target: "core", "reset chosen in the menu");
+                log::debug!(target: "core", "reset chosen in the menu");
                 ui.ended = Some(CoreState::ResetRequested);
             }
             Outcome::QuitRequested => {
-                log::info!(target: "core", "quit chosen in the menu");
+                log::debug!(target: "core", "quit chosen in the menu");
                 ui.ended = Some(CoreState::QuitRequested);
             }
         }
@@ -809,7 +809,7 @@ impl Core {
             ui.presents += 1;
             if !ui.shown && self.gpu().is_some_and(|g| g.presenter().shown()) {
                 ui.shown = true;
-                log::info!(target: "core", "the title's first frame is on screen ({:.1} s after the first present call)",
+                log::debug!(target: "core", "the title's first frame is on screen ({:.1} s after the first present call)",
                     (now - first).as_secs_f64());
             }
         }
@@ -831,10 +831,10 @@ impl Core {
         }
         if open {
             ui.menu.open();
-            log::info!(target: "core", "menu opened (by the front end)");
+            log::debug!(target: "core", "menu opened (by the front end)");
         } else {
             ui.menu.close();
-            log::info!(target: "core", "menu closed (by the front end)");
+            log::debug!(target: "core", "menu closed (by the front end)");
         }
         self.set_paused(ui, open);
     }
@@ -880,18 +880,18 @@ impl Core {
     pub fn set_pad_connected(&self, port: usize, connected: bool) {
         if connected {
             if self.pads.connected() >> port & 1 == 0 {
-                log::info!(target: "core", "controller port {}: plugged in", port + 1);
+                log::debug!(target: "core", "controller port {}: plugged in", port + 1);
             }
             self.pads.set_connected(port, true);
         } else {
-            log::info!(target: "core", "controller port {}: the host's controller is gone; the port keeps its controller, at rest", port + 1);
+            log::debug!(target: "core", "controller port {}: the host's controller is gone; the port keeps its controller, at rest", port + 1);
         }
     }
 
     /// Pulls the controller out of `port` (0 to 3), as a player leaving
     /// would. The title sees it go.
     pub fn unplug_pad(&self, port: usize) {
-        log::info!(target: "core", "controller port {}: unplugged", port + 1);
+        log::debug!(target: "core", "controller port {}: unplugged", port + 1);
         self.pads.set_connected(port, false);
     }
 
@@ -1113,7 +1113,7 @@ impl Core {
             _ => judged,
         };
         if on != self.shared.hold_wanted.swap(on, Ordering::Relaxed) {
-            log::info!(
+            log::debug!(
                 target: "core",
                 "frame-latency hold {}: {:.0} frames a second at {:.0} refreshes",
                 if on {
@@ -1219,7 +1219,7 @@ impl Core {
     /// link from write tracking to the renderer.
     fn stop(&self) {
         let Some(thread) = lock(&self.guest).take() else { return };
-        log::info!(target: "core", "shutting down");
+        log::debug!(target: "core", "shutting down");
         self.power.set(false);
         {
             let mut run = lock(&self.shared.run);
@@ -1235,23 +1235,23 @@ impl Core {
             if !apu.stop() {
                 log::warn!(target: "core", "the APU's frame thread did not park");
             }
-            log::info!(target: "core", "audio: {} frames went to the sink", apu.frames_pushed());
+            log::debug!(target: "core", "audio: {} frames went to the sink", apu.frames_pushed());
         }
         if let Some(gpu) = self.gpu() {
             gpu.presenter().set_overlay(None);
             let stats = gpu.stats();
-            log::info!(target: "core", "video: {} frames rendered, {} flipped, {} presents, {} vblanks",
+            log::debug!(target: "core", "video: {} frames rendered, {} flipped, {} presents, {} vblanks",
                 stats.frames, stats.flips, stats.presents, stats.vblanks);
             gpu.shutdown();
         }
         let waits = self.shared.counters.frame_waits.load(Ordering::Relaxed);
         if waits != 0 {
             let held = self.shared.counters.frame_holds.load(Ordering::Relaxed);
-            log::info!(target: "core", "the renderer asked {waits} times for a frame-latency hold; {held} were taken");
+            log::debug!(target: "core", "the renderer asked {waits} times for a frame-latency hold; {held} were taken");
         }
         self.shared.tracker.set_events(None);
         save_settings(&self.data_dir, &lock(&self.ui).settings);
-        log::info!(target: "core", "shut down");
+        log::debug!(target: "core", "shut down");
     }
 }
 

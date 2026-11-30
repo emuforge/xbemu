@@ -993,7 +993,7 @@ impl Kernel {
             }
             ORD_THREAD_RETURN => {
                 // As the kernel's thread startup does when the start routine returns.
-                log::info!(target: "kernel", "ps: thread {} start routine returned (eax={:08x})",
+                log::debug!(target: "kernel", "ps: thread {} start routine returned (eax={:08x})",
                     self.current.map_or(0, |t| self.threads[t].id), self.reg(reg::EAX));
                 self.terminate_current(STATUS_SUCCESS);
                 return;
@@ -1028,7 +1028,7 @@ impl Kernel {
         self.calls += 1;
         if self.first_ordinal == 0 {
             self.first_ordinal = ordinal;
-            log::info!(target: "kernel", "stage S2 first kernel call: {} ({ordinal}) from {ret:08x}", e.name);
+            log::debug!(target: "kernel", "stage S2 first kernel call: {} ({ordinal}) from {ret:08x}", e.name);
         }
 
         let Some(f) = self.impls[ordinal as usize] else {
@@ -1081,7 +1081,7 @@ impl Kernel {
                 // has the page.
                 if self.fault_logged < 64 {
                     self.fault_logged += 1;
-                    log::info!(target: "kernel", "{} from {ret:08x} touched {va:08x}, a page not in: it runs again", e.name);
+                    log::debug!(target: "kernel", "{} from {ret:08x} touched {va:08x}, a page not in: it runs again", e.name);
                 }
                 let eip = self.eip();
                 if self.stop.is_none()
@@ -1110,7 +1110,7 @@ impl Kernel {
             // in a loop has its first 400 told, then one in 100.
             self.failed_logged += 1;
             if self.failed_logged <= 400 || self.failed_logged.is_multiple_of(100) {
-                log::info!(target: "kernel", "ktrace: t{caller_id} {} from {ret:08x} [{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}] -> {:08x} | frames{}{}",
+                log::debug!(target: "kernel", "ktrace: t{caller_id} {} from {ret:08x} [{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}] -> {:08x} | frames{}{}",
                     e.name, args[0], args[1], args[2], args[3], args[4], args[5], r as u32,
                     self.frame_chain(), if self.failed_logged > 400 { " (one of 100)" } else { "" });
             }
@@ -1160,7 +1160,7 @@ impl Kernel {
                     .take(255)
                     .map(|&c| if c == b'\n' || c == b'\r' { ' ' } else { c as char })
                     .collect();
-                log::info!(target: "kernel", "dbg: {text}");
+                log::debug!(target: "kernel", "dbg: {text}");
             }
         }
         self.set_reg(reg::EAX, 0);
@@ -1207,7 +1207,7 @@ impl Kernel {
                     // the first few with what led to them: a title that goes
                     // on may still be lost
                     self.fault_logged += 1;
-                    log::info!(target: "kernel", "guest access violation: {} of {address:08x} at eip {eip:08x}, taken by the title's handlers",
+                    log::debug!(target: "kernel", "guest access violation: {} of {address:08x} at eip {eip:08x}, taken by the title's handlers",
                         if write != 0 { "write" } else { "read" });
                 }
                 ok
@@ -1374,7 +1374,7 @@ impl Kernel {
             Some(_) => {}
         }
         if self.spin.eip != regs.eip && !std::mem::replace(&mut self.spin.told, true) {
-            log::info!(target: "kernel", "wait loop at {:08x}: the host waits with it (the first found; later ones are not logged)", regs.eip);
+            log::debug!(target: "kernel", "wait loop at {:08x}: the host waits with it (the first found; later ones are not logged)", regs.eip);
         }
         self.spin.eip = regs.eip;
         true

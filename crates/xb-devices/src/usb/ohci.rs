@@ -332,7 +332,7 @@ impl Ohci {
             }
         }
         ohci.reset();
-        log::info!(target: "usb", "ohci: controllers on ports {}", port_list(mask));
+        log::debug!(target: "usb", "ohci: controllers on ports {}", port_list(mask));
         ohci
     }
 
@@ -507,7 +507,7 @@ impl Ohci {
                 let old = self.ctl & control::HCFS;
                 self.ctl = v;
                 if v & control::HCFS != old {
-                    log::info!(target: "usb", "ohci: state {} -> {}", old >> 6, (v & control::HCFS) >> 6);
+                    log::debug!(target: "usb", "ohci: state {} -> {}", old >> 6, (v & control::HCFS) >> 6);
                     if self.operational() {
                         self.frame_t0_ns = self.clock.now_ns();
                         self.next_frame_ns = self.frame_t0_ns;
@@ -704,7 +704,7 @@ impl Ohci {
         }
         if changed {
             self.set_interrupt(interrupt::RHSC);
-            log::info!(target: "usb", "ohci: controllers on ports {}", port_list(mask));
+            log::debug!(target: "usb", "ohci: controllers on ports {}", port_list(mask));
         }
     }
 
@@ -1098,7 +1098,7 @@ impl Ohci {
             }
         }
         if had != now {
-            log::info!(
+            log::debug!(
                 target: "usb",
                 "ohci: the state has controllers on ports {} (the host had {}): they stay",
                 port_list(had),

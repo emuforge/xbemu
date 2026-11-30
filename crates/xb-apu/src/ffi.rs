@@ -535,7 +535,7 @@ pub unsafe extern "C" fn xb_apu_log(tag: *const c_char, msg: *const c_char) {
         if msg.contains("dropped") || msg.starts_with("stuck:") {
             log::warn!(target: "apu", "{msg}");
         } else {
-            log::info!(target: "apu", "{msg}");
+            log::debug!(target: "apu", "{msg}");
         }
     } else {
         log::debug!(target: "apu", "{msg}");

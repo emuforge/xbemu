@@ -372,7 +372,7 @@ fn xc_verify_pkcs1_signature(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
     let mut digest = [0u8; 20];
     k.gm.read(a[2], &mut digest)?;
     let Some(block_le) = pk_public(k, a[1], a[0])? else {
-        log::info!(target: "kernel", "xc: PKCS1 verify: bad public key");
+        log::debug!(target: "kernel", "xc: PKCS1 verify: bad public key");
         return Ok(0);
     };
     let len = (k.gm.r32(a[1] + PK_BITLEN)? / 8) as usize;
@@ -380,7 +380,7 @@ fn xc_verify_pkcs1_signature(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
     let padded = len > 23 && be[0] == 0 && be[1] == 1;
     let fwd = len >= 20 && be[len - 20..] == digest;
     let rev = len >= 20 && block_le[..20].iter().eq(digest.iter().rev());
-    log::info!(target: "kernel", "xc: PKCS1 verify: {} (block type {}, digest {})",
+    log::debug!(target: "kernel", "xc: PKCS1 verify: {} (block type {}, digest {})",
         if fwd || rev { "ok" } else { "FAILED" },
         if padded { "1" } else { "?" },
         if fwd { "big-endian" } else if rev { "little-endian" } else { "no match" });
@@ -447,13 +447,13 @@ pub(crate) fn security_sector(k: &Kernel, out: &mut [u8]) -> bool {
 
 /// XcCryptService(dwOp, pArgs): no replaceable crypto vector.
 fn xc_crypt_service(_k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    log::info!(target: "kernel", "xc: XcCryptService({}) not implemented", a[0]);
+    log::debug!(target: "kernel", "xc: XcCryptService({}) not implemented", a[0]);
     Ok(0)
 }
 
 /// XcUpdateCrypto(pNewVector, pROMVector): no replaceable crypto vector.
 fn xc_update_crypto(_k: &mut Kernel, _p: &mut dyn Platform, _a: &Args) -> KResult<u64> {
-    log::info!(target: "kernel", "xc: XcUpdateCrypto ignored");
+    log::debug!(target: "kernel", "xc: XcUpdateCrypto ignored");
     Ok(0)
 }
 

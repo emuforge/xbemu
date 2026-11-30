@@ -124,11 +124,16 @@ XBEMU_SCRIPT='26000:menu,27000:shot=/tmp/s/menu.jpg,27200:down,27500:down,27800:
 
 ## Reading a session's log
 
-`--log info` (the default) tells the story: the disc, the CPU backend and
-why, the kernel's stage lines (`stage S0 xbe loaded`, `S1 entry`, `S2 first
-kernel call`), file opens (`fs: open ...`), the renderer's lines (`gpu:
-hle-...`), USB enumeration (`usb: hub: address 1`, `gamepad: address 2`),
-and every five seconds the machine's statistics:
+`--log info` (the default) has what a player may need: the title and its CPU
+backend, controllers, saved states and pictures, why the title ended, and
+what failed.
+
+`--log debug`, which the lab records, tells the story: the disc, the CPU
+backend and why, the kernel's stage lines (`stage S0 xbe loaded`, `S1 entry`,
+`S2 first kernel call`), file opens (`fs: open ...`), failed calls (`ktrace:
+...`), the renderer's lines (`gpu: hle-...`), USB enumeration (`usb: hub:
+address 1`, `gamepad: address 2`), and every five seconds the machine's
+statistics:
 
 ```
 core: per s: 30.0 flips, 144.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 33 page faults
@@ -151,8 +156,8 @@ core: per s: 30.0 flips, 144.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 3
 - *holds*: waits of the guest CPU for the renderer, and the time kept out of
   guest time. *irq pending*: lines asserted at that moment (bit n: IRQ n).
 
-`--log debug` adds each crate's mechanism and the first 400 register
-accesses; `--log trace` every kernel call. A fatal guest condition prints the
+It also has each crate's mechanism and the first 400 register accesses.
+`--log trace` adds every kernel call. A fatal guest condition prints the
 kernel's report (reason, registers, recent calls, every thread) at ERROR.
 
 ## The reference

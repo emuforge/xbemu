@@ -302,7 +302,7 @@ fn open_on(
     let (stream, buffer_size) = opened?;
     stream.play().map_err(|e| format!("{name}: cannot start the stream: {e}"))?;
 
-    log::info!(
+    log::debug!(
         target: "app",
         "audio: {name}, {} Hz, {} channel(s), {}, {}{}",
         chosen.rate,

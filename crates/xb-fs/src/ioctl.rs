@@ -167,10 +167,10 @@ pub fn scsi_command(
     let address = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
     if cdb[0] == 0xAD && address == 0xFF02_FDFF && cdb[6] == 0xFE {
         if security_sector(&mut d) {
-            log::info!(target: "fs", "scsi ad: the disc's security sector ({data_len} bytes), the drive's own");
+            log::debug!(target: "fs", "scsi ad: the disc's security sector ({data_len} bytes), the drive's own");
         } else {
             d.fill(0);
-            log::info!(target: "fs", "scsi ad ({data_len} bytes): zeros");
+            log::debug!(target: "fs", "scsi ad ({data_len} bytes): zeros");
         }
     } else if cdb[0] == 0x5A && cdb[2] & 0x3F == 0x3E && data_len >= 13 {
         d[1] = if data_len < 28 { (data_len - 2) as u8 } else { 26 }; // mode data length: past itself
@@ -180,7 +180,7 @@ pub fn scsi_command(
         d[11] = 1; // PartitionArea: the Xbox partition
         d[12] = 1; // Authentication
     } else {
-        log::info!(target: "fs", "scsi {:02x} ({data_len} bytes): zeros", cdb[0]);
+        log::debug!(target: "fs", "scsi {:02x} ({data_len} bytes): zeros", cdb[0]);
     }
     d
 }

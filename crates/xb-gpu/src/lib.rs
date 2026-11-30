@@ -330,7 +330,7 @@ impl Gpu {
             ffi::hle_present_set_vsync(config.vsync);
         }
         shared.started.store(true, Ordering::Release);
-        log::info!(
+        log::debug!(
             target: "gpu",
             "nv2a: {} MiB, render scale {}x, caches in {}",
             ram_size >> 20,
@@ -430,7 +430,7 @@ impl Gpu {
             s.set_fatal(kind, text);
             return Err(self.fatal().expect("a fatal was just recorded"));
         }
-        log::info!(target: "gpu", "title {title_id:08x} in push-buffer mode");
+        log::debug!(target: "gpu", "title {title_id:08x} in push-buffer mode");
         Ok(TitleInfo { title_id, timedate })
     }
 
@@ -444,7 +444,7 @@ impl Gpu {
             return;
         }
         let hz = if mode & 0x4000_0000 != 0 { 50 } else { 60 };
-        log::info!(
+        log::debug!(
             target: "gpu",
             "av: display mode {mode:08x} format {format:08x} pitch {pitch} fb {frame_buffer:08x} ({hz} Hz)"
         );
@@ -806,9 +806,9 @@ impl Gpu {
             // write itself is the one the renderer's own save worker does off
             // the render thread.
             unsafe { ffi::hle_back_save_caches() };
-            log::info!(target: "gpu", "shader caches saved");
+            log::debug!(target: "gpu", "shader caches saved");
         }
-        log::info!(target: "gpu", "nv2a: stopped");
+        log::debug!(target: "gpu", "nv2a: stopped");
     }
 }
 

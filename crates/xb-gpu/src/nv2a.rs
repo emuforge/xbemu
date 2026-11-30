@@ -330,7 +330,7 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
         self.pbmode.store(on, Ordering::Release);
         self.refresh_summary();
         self.refresh_fifo();
-        log::info!(target: "gpu", "nv2a: push-buffer mode {}", if on { "on" } else { "off" });
+        log::debug!(target: "gpu", "nv2a: push-buffer mode {}", if on { "on" } else { "off" });
     }
 
     /// The FIFO is empty: always outside push-buffer mode, else when the
@@ -685,7 +685,7 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
         self.mode_hz.store(hz, Ordering::Relaxed);
         let frame = if hz == 50 { FRAME_NS_50 } else { FRAME_NS_60 };
         if self.frame_ns.swap(frame, Ordering::Relaxed) != frame {
-            log::info!(target: "gpu", "nv2a: vblank at {hz} Hz (the video mode)");
+            log::debug!(target: "gpu", "nv2a: vblank at {hz} Hz (the video mode)");
         }
     }
 
@@ -741,7 +741,7 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
         let mut a = lock(&self.alarm);
         if !a.armed {
             a.armed = true;
-            log::info!(
+            log::debug!(
                 target: "gpu",
                 "nv2a: PTIMER alarm in use (alarm {:08x}, interrupt {})",
                 self.regs.load(reg::PTIMER_ALARM_0),

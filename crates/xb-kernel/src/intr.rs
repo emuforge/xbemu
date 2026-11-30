@@ -173,7 +173,7 @@ fn ke_connect_interrupt(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KRes
     k.gm.w8(a[0] + KI_CONNECTED, 1)?;
     k.intr.obj[level] = a[0];
     k.intr.enabled |= 1 << level;
-    log::info!(target: "kernel", "ke: interrupt connected: level {level}, irql {}, routine {:08x}",
+    log::debug!(target: "kernel", "ke: interrupt connected: level {level}, irql {}, routine {:08x}",
         k.gm.r32(a[0] + KI_IRQL)?, k.gm.r32(a[0] + KI_ROUTINE)?);
     Ok(1)
 }

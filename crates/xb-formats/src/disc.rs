@@ -70,7 +70,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<DiscImage> {
     }
     let file = FileSource::open(&path)?;
     let stored_size = file.len();
-    log::info!(target: "disc", "raw image, {} MiB", stored_size >> 20);
+    log::debug!(target: "disc", "raw image, {} MiB", stored_size >> 20);
     Ok(DiscImage { source: Arc::new(file), kind: ImageKind::Raw, path, stored_size })
 }
 

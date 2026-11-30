@@ -224,7 +224,7 @@ impl KvmCpu {
         unsafe { (*run).kvm_valid_regs = u64::from(KVM_SYNC_X86_REGS) };
 
         kick::install_handler();
-        log::info!(
+        log::debug!(
             target: "cpu",
             "KVM backend: {} MiB RAM, TSC {}, unknown MSRs {}",
             ram_size >> 20,

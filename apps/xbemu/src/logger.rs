@@ -19,7 +19,8 @@ impl Log for StderrLogger {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if !self.enabled(record.metadata()) || is_close_noise(record) {
+        if !self.enabled(record.metadata()) || is_noise(record.target(), &record.args().to_string())
+        {
             return;
         }
         let line = format_line(
@@ -41,8 +42,9 @@ const OWN_TARGETS: [&str; 11] =
 
 /// Whether a record is written at `max`. The emulator's own targets get the
 /// level asked for; libraries (the window, audio and gamepad crates, which
-/// log every protocol message at DEBUG) get one level less, so `--log debug`
-/// stays readable and `--log trace` still shows everything they have below
+/// log every protocol message at DEBUG, and each server and device at INFO)
+/// get one level less, so the default is for the player, `--log debug` stays
+/// readable and `--log trace` still shows everything they have below
 /// TRACE.
 fn enabled(level: Level, target: &str, max: LevelFilter) -> bool {
     let own = OWN_TARGETS.contains(&target) || target.starts_with("xb");
@@ -50,6 +52,7 @@ fn enabled(level: Level, target: &str, max: LevelFilter) -> bool {
         _ if own => max,
         LevelFilter::Trace => LevelFilter::Debug,
         LevelFilter::Debug => LevelFilter::Info,
+        LevelFilter::Info => LevelFilter::Warn,
         other => other,
     };
     level <= max
@@ -57,10 +60,15 @@ fn enabled(level: Level, target: &str, max: LevelFilter) -> bool {
 
 /// The PulseAudio client reports its own orderly disconnection, when the
 /// audio stream is closed at exit, as an error. Real stream errors reach the
-/// app through `cpal`'s error callback and are logged there.
-fn is_close_noise(record: &Record<'_>) -> bool {
-    record.target() == "pulseaudio::client::reactor"
-        && record.args().to_string().ends_with("Client disconnected")
+/// app through `cpal`'s error callback and are logged there. The window's
+/// frame warns at each start about a button of the desktop's title bars that
+/// it does not draw.
+fn is_noise(target: &str, text: &str) -> bool {
+    match target {
+        "pulseaudio::client::reactor" => text.ends_with("Client disconnected"),
+        "sctk_adwaita::buttons" => text.starts_with("Ignoring unknown button type"),
+        _ => false,
+    }
 }
 
 /// One log line: `[   12.345] INFO  app: text`.
@@ -88,14 +96,26 @@ mod tests {
     }
 
     #[test]
-    fn libraries_log_one_level_less_than_the_emulator_below_info() {
+    fn a_library_s_own_noise_is_left_out_and_its_problems_are_not() {
+        assert!(is_noise("sctk_adwaita::buttons", "Ignoring unknown button type: icon"));
+        assert!(!is_noise("sctk_adwaita::buttons", "no font"));
+        assert!(is_noise("pulseaudio::client::reactor", "error: Client disconnected"));
+        assert!(!is_noise("pulseaudio::client::reactor", "connection refused"));
+        assert!(!is_noise("app", "Ignoring unknown button type: icon"));
+    }
+
+    #[test]
+    fn libraries_log_one_level_less_than_the_emulator_from_info_on() {
         assert!(enabled(Level::Debug, "gpu", LevelFilter::Debug));
         assert!(enabled(Level::Trace, "xb_core::boot", LevelFilter::Trace));
         assert!(!enabled(Level::Debug, "pulseaudio::client", LevelFilter::Debug));
         assert!(enabled(Level::Debug, "pulseaudio::client", LevelFilter::Trace));
         assert!(!enabled(Level::Trace, "sctk", LevelFilter::Trace));
+        assert!(enabled(Level::Info, "app", LevelFilter::Info));
+        assert!(!enabled(Level::Info, "winit", LevelFilter::Info));
+        assert!(enabled(Level::Info, "winit", LevelFilter::Debug));
         for target in ["app", "winit"] {
-            assert!(enabled(Level::Info, target, LevelFilter::Info));
+            assert!(enabled(Level::Warn, target, LevelFilter::Info));
             assert!(!enabled(Level::Debug, target, LevelFilter::Info));
             assert!(!enabled(Level::Error, target, LevelFilter::Off));
         }

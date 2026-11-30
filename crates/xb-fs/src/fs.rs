@@ -115,8 +115,8 @@ impl FileSystem {
         links.set(r"\??\D:", r"\Device\CdRom0");
         // The kernel's own, as on the Xbox (the dashboard's).
         links.set(r"\??\CdRom0:", r"\Device\CdRom0");
-        log::info!(target: "fs", r"link \??\D: -> \Device\CdRom0");
-        log::info!(target: "fs", r"link \??\CdRom0: -> \Device\CdRom0");
+        log::debug!(target: "fs", r"link \??\D: -> \Device\CdRom0");
+        log::debug!(target: "fs", r"link \??\CdRom0: -> \Device\CdRom0");
         Self {
             links: RwLock::new(links),
             disc: RwLock::new(None),
@@ -194,7 +194,7 @@ impl FileSystem {
         if !links.set(name, &target) {
             return NtStatus::INSUFFICIENT_RESOURCES;
         }
-        log::info!(target: "fs", "link {name} -> {target}");
+        log::debug!(target: "fs", "link {name} -> {target}");
         NtStatus::SUCCESS
     }
 
@@ -227,7 +227,7 @@ impl FileSystem {
     /// title's stays the disc's root.
     pub fn set_launch_dir(&self, dir: &str) {
         write(&self.links).set(r"\??\D:", dir);
-        log::info!(target: "fs", r"link \??\D: -> {dir}");
+        log::debug!(target: "fs", r"link \??\D: -> {dir}");
     }
 
     /// The canonical device path of `name` relative to `root`; `None` when it
@@ -262,14 +262,14 @@ impl FileSystem {
         params: &OpenParams,
     ) -> Result<(File, CreateAction), OpenError> {
         let Some(path) = self.canonicalize(root, name) else {
-            log::info!(target: "fs", "open {name}: no such drive");
+            log::debug!(target: "fs", "open {name}: no such drive");
             return Err(OpenError { status: NtStatus::OBJECT_PATH_NOT_FOUND, information: 0 });
         };
         let fail = |status| OpenError { status, information: CreateAction::DoesNotExist as u32 };
         let unknown = || {
             let status = unknown_device_status(&path);
             if self.unknown_logged.fetch_add(1, Ordering::Relaxed) < 64 {
-                log::info!(target: "fs", "open {path}: unknown device ({status})");
+                log::debug!(target: "fs", "open {path}: unknown device ({status})");
             }
             fail(status)
         };
@@ -285,7 +285,7 @@ impl FileSystem {
             log::debug!(target: "fs", "open {path}: {status}");
             fail(status)
         })?;
-        log::info!(
+        log::debug!(
             target: "fs",
             "open {path} -> {}{}",
             if node.is_dir() { "dir " } else { "" },
@@ -345,7 +345,7 @@ impl FileSystem {
     /// disk have no file system to delete in (`STATUS_ACCESS_DENIED`).
     pub fn delete_file(&self, root: Root<'_>, name: &str) -> NtStatus {
         let Some(path) = self.canonicalize(root, name) else {
-            log::info!(target: "fs", "delete {name}: no such drive");
+            log::debug!(target: "fs", "delete {name}: no such drive");
             return NtStatus::ACCESS_DENIED;
         };
         match device_of(&path) {
@@ -354,7 +354,7 @@ impl FileSystem {
                 None => NtStatus::ACCESS_DENIED,
             },
             _ => {
-                log::info!(target: "fs", "delete {path}: no such drive");
+                log::debug!(target: "fs", "delete {path}: no such drive");
                 NtStatus::ACCESS_DENIED
             }
         }
@@ -377,7 +377,7 @@ impl FileSystem {
     ) -> NtStatus {
         let status = self.rename_inner(file, root, new_name, replace_if_exists);
         if status != NtStatus::SUCCESS {
-            log::info!(
+            log::debug!(
                 target: "fs",
                 "rename {} to {new_name} (replace {replace_if_exists}) -> {status}",
                 file.path()
@@ -430,7 +430,7 @@ impl FileSystem {
         if names.len() < MAX_DEVICE_NAMES {
             names.push((path.clone(), object));
         } else {
-            log::info!(target: "fs", "device table full: {path} not named");
+            log::debug!(target: "fs", "device table full: {path} not named");
         }
         Ok(path)
     }
@@ -455,7 +455,7 @@ impl FileSystem {
         match device_of(&path) {
             Some((device, "")) => Ok(DeviceRef::Builtin(device)),
             _ => {
-                log::info!(target: "fs", "reference by name {name}: not found");
+                log::debug!(target: "fs", "reference by name {name}: not found");
                 Err(NtStatus::OBJECT_NAME_NOT_FOUND)
             }
         }
@@ -782,7 +782,7 @@ impl File {
 
     fn writable(&self, what: &str) -> bool {
         if !self.can_write && !self.refused_logged.swap(true, Ordering::Relaxed) {
-            log::info!(
+            log::debug!(
                 target: "fs",
                 "{what} {} through a handle opened without write access: refused",
                 self.path()
@@ -899,7 +899,7 @@ impl File {
             file_class::ALIGNMENT => 0u32.to_le_bytes().to_vec(),
             file_class::NETWORK_OPEN => self.network_open_information().to_bytes().to_vec(),
             _ => {
-                log::info!(target: "fs", "query information class {class} on {} not implemented", self.path());
+                log::debug!(target: "fs", "query information class {class} on {} not implemented", self.path());
                 return Err(NtStatus::INVALID_INFO_CLASS);
             }
         };
@@ -958,12 +958,12 @@ impl File {
                 let status = self.node.set_delete_on_close(delete != 0);
                 if delete != 0 {
                     // Deletes are few, and a save that loses a file is hard to trace back.
-                    log::info!(target: "fs", "delete {} -> {:x}", self.path(), status.0);
+                    log::debug!(target: "fs", "delete {} -> {:x}", self.path(), status.0);
                 }
                 status
             }
             _ => {
-                log::info!(target: "fs", "set information class {class} on {} not implemented", self.path());
+                log::debug!(target: "fs", "set information class {class} on {} not implemented", self.path());
                 NtStatus::INVALID_INFO_CLASS
             }
         }
@@ -1082,7 +1082,7 @@ impl File {
             }
             .to_bytes(),
             _ => {
-                log::info!(target: "fs", "volume information class {class} not implemented");
+                log::debug!(target: "fs", "volume information class {class} not implemented");
                 return Err(NtStatus::INVALID_INFO_CLASS);
             }
         })
@@ -1096,7 +1096,7 @@ impl File {
     /// As [`device_control`].
     pub fn control(&self, code: u32, output_len: usize) -> Result<Control, NtStatus> {
         let result = device_control(self.device().partition(), code, output_len);
-        log::info!(target: "fs", "control {code:08x} on {} (out {output_len}): {result:?}", self.path());
+        log::debug!(target: "fs", "control {code:08x} on {} (out {output_len}): {result:?}", self.path());
         result
     }
 
