@@ -14,10 +14,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use forge_lab::data::{self, Batch, Media};
-use forge_lab::pack::Pack;
+use forge_lab::batch::{self, Found};
+use forge_lab::data;
 use forge_lab::queue::{self, Ended};
-use forge_lab::report::{Outcome, Stage, Who, today};
+use forge_lab::report::{Outcome, Stage, Who};
 use forge_lab::route::Route;
 
 use record::Record;
@@ -473,9 +473,6 @@ fn pictures(folder: &Path) -> Vec<PathBuf> {
 
 fn pack(args: &Args) -> Result<(), String> {
     let to = args.one()?;
-    if record::COMMIT.ends_with("-dirty") {
-        return Err("this build has local changes, and nobody could build it again to check its results: commit them, build and run the titles again".into());
-    }
     // The titles whose pictures are not shown.
     let hidden: BTreeSet<String> = match args.options.get("database") {
         Some(dir) => {
@@ -484,56 +481,24 @@ fn pack(args: &Args) -> Result<(), String> {
         }
         None => return Err("--database is needed: it says whose pictures are not shown".into()),
     };
-    let fail = |e: std::io::Error| format!("{}: {e}", to.display());
-    std::fs::create_dir(to).map_err(fail)?;
-    let host = record::host();
-    let id = format!("{}-{}-{}-{}", today(), record::COMMIT, host.os, host.arch);
-    let name = format!("{id}.tar");
-    let file = std::fs::File::create_new(to.join(&name)).map_err(fail)?;
-    let mut tar = Pack::new(std::io::BufWriter::new(file));
-    let (mut runs, mut other, mut any) = (Vec::new(), 0, false);
+    let (mut found, mut other) = (Vec::new(), 0);
     for (folder, record) in record::all(&args.out()) {
         if record.commit != record::COMMIT || data::is_blocked("xbox", &record.id) {
             other += 1;
             continue;
         }
         let shown = record.method == Who::Unattended && !hidden.contains(&record.id);
-        let paths = if shown { pictures(&folder) } else { Vec::new() };
-        let run = record.run(u8::try_from(paths.len()).unwrap_or(0));
-        for (n, path) in paths.iter().enumerate() {
-            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            tar.add(&format!("{}/{n}.jpg", run.folder()), &bytes).map_err(fail)?;
-            any = true;
-        }
-        runs.push(run);
+        let pictures = if shown { pictures(&folder) } else { Vec::new() };
+        // Their number is set when the batch is written
+        found.push(Found { run: record.run(0), pictures });
     }
-    let (sha256, bytes) = tar.finish().map_err(fail)?;
-    let url =
-        format!("https://github.com/emuforge/xbemu-compatibility/releases/download/{id}/{name}");
-    let batch = Batch {
-        schema: data::SCHEMA,
-        id: id.clone(),
-        date: today(),
-        emulator: "xbemu".into(),
-        commit: record::COMMIT.into(),
-        host,
-        media: any.then_some(Media { url, sha256, bytes }),
-        runs,
-    };
-    batch.validate()?;
-    // One run a line, so that git and a reader see what changed.
-    let mut head = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-    let lines: Result<Vec<String>, _> = batch.runs.iter().map(serde_json::to_string).collect();
-    head["runs"] = serde_json::Value::Array(Vec::new());
-    let head = serde_json::to_string(&head).map_err(|e| e.to_string())?;
-    let lines = lines.map_err(|e| e.to_string())?.join(",\n");
-    let text = head.replace("\"runs\":[]", &format!("\"runs\":[\n{lines}\n]"));
-    std::fs::write(to.join(format!("{id}.json")), text + "\n").map_err(fail)?;
+    let (emulator, repository) = ("xbemu", "emuforge/xbemu-compatibility");
+    let batch = batch::write(to, emulator, repository, record::COMMIT, record::host(), found)?;
     println!(
         "{}: {} runs, {} MB of pictures; {other} records of other builds left out",
-        to.join(&id).display(),
+        to.join(&batch.id).display(),
         batch.runs.len(),
-        bytes >> 20
+        batch.media.as_ref().map_or(0, |media| media.bytes >> 20)
     );
     Ok(())
 }

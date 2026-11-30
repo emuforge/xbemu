@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 xb-core = { path = "../../crates/xb-core" }
 # GPL-3.0-or-later. What every emuforge lab shares, at one commit.
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "33c38a3d5f83ffb78122b63450a717e2c7976094" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "6ca06491f4352dcc77ca6405279a6379c7707cda" }
 log = "0.4.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
