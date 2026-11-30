@@ -170,15 +170,17 @@ impl DeviceTiming {
 /// KotOR II's T3-M4 scene on Peragus stays black at any faster disc. Prince
 /// of Persia: Warrior Within's fall into the ship's hold calls through a freed
 /// object now and then when its data comes in sooner; The Sands of Time and
-/// The Two Thrones are on the same engine.
+/// The Two Thrones are on the same engine. NBA Live 07 runs out of its own
+/// memory while it loads a game, and stops itself.
 #[must_use]
 pub fn title_timing_mode(title_id: u32, title_name: &str) -> Option<TimingMode> {
-    const TITLES: [(u32, Option<&str>); 5] = [
+    const TITLES: [(u32, Option<&str>); 6] = [
         (0x4C41_0014, Some("kotor ii")),
         (0, Some("sith lords")),
         (0x5553_003B, Some("prince of persia")),
         (0x5553_001D, None),
         (0x5553_0058, None),
+        (0x4541_00A1, Some("nba live 07")),
     ];
     let name = title_name.to_ascii_lowercase();
     TITLES
@@ -272,6 +274,9 @@ mod tests {
             Some(TimingMode::Console)
         );
         assert_eq!(title_timing_mode(1, "STAR WARS KOTOR II"), Some(TimingMode::Console));
+        assert_eq!(title_timing_mode(0x4541_00A1, ""), Some(TimingMode::Console));
+        assert_eq!(title_timing_mode(1, "NBA LIVE 07"), Some(TimingMode::Console));
+        assert_eq!(title_timing_mode(1, "NBA LIVE 06"), None);
         assert_eq!(title_timing_mode(0x4D53_0004, "Halo"), None);
         assert_eq!(title_timing_mode(0, ""), None);
     }

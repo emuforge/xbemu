@@ -47,6 +47,14 @@ that people have watched:
 | FIFA Soccer 2005 | matches run fine; the menus' graphics are drawn, seen in pictures only |
 | Dr. Muto, NHL 2K6, NHL 2K7, Tiger Woods PGA Tour 06 and 07, X2: Wolverine's Revenge | run fine |
 
+Known problems with titles:
+
+| Title | Problem |
+|---|---|
+| The Hobbit | crashes at times, about 20 seconds in. The crash is in its USB library, as it sends many rumble commands at once |
+| Phantasy Star Online Episode I & II | skipped for now, as it is of little use without Xbox Live. After its title screen it starts the dashboard's updater, which crashes. No dashboard is installed |
+| NBA Live 07 | always loads at the console's disc speed. With fast loading it runs out of its own memory and stops |
+
 ## Limitations
 
 - Pad input is read while the window is unfocused.
