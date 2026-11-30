@@ -31,10 +31,9 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 
 [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/) has each
 title's newest result, with pictures, and
-[what stops titles](https://emuforge.org/emulators/xbemu/compatibility/problems/),
-most of all that a title relaunches. These results are automatic: they say that
-a title shows a picture and keeps running, and not how well it plays. Titles
-that people have watched:
+[what stops titles](https://emuforge.org/emulators/xbemu/compatibility/problems/).
+These results are automatic: they say that a title shows a picture and keeps
+running, and not how well it plays. Titles that people have watched:
 
 | Title | State |
 |---|---|
@@ -52,6 +51,7 @@ Known problems with titles:
 | Title | Problem |
 |---|---|
 | The Hobbit | crashes at times, about 20 seconds in. The crash is in its USB library, as it sends many rumble commands at once |
+| ESPN NFL Football | at times it stops drawing new frames in its first 30 seconds, most often in its opening videos. The first build that was swept (8c12a73) does it too |
 | Phantasy Star Online Episode I & II | skipped for now, as it is of little use without Xbox Live. After its title screen it starts the dashboard's updater, which crashes. No dashboard is installed |
 | NBA Live 07 | always loads at the console's disc speed. With fast loading it runs out of its own memory and stops |
 
