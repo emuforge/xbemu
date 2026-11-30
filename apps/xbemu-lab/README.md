@@ -90,7 +90,7 @@ the same input. The title is then put back to where it was.
 | `responds` | a proof |
 | `in-game` | a proof, and an agent or a person who saw the game |
 
-Whether a title can be played is for players to say, and no stage.
+`playable` is for a title that was run to its end. No command here says that yet: players do.
 
 ## Routes (experimental)
 
