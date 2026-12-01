@@ -76,8 +76,19 @@ jobs:
               almalinux:*) deps='dnf install -y -q alsa-lib systemd-libs > /dev/null' ;;
               *) deps='apt-get update -qq && apt-get install -y -qq libasound2 libudev1 > /dev/null' ;;
             esac
+            # Only what is fetched is tried again. The packages are started once
+            for n in 1 2 3 4 5; do
+              docker pull -q "${host}" && break
+              [ "$n" -lt 5 ] || exit 1
+              sleep $((n * 10))
+            done
             docker run --rm -v "${PWD}/target/docker/dist:/dist:ro" -e NAME="${name}" "${host}" sh -euc "
-              ${deps}
+              n=1
+              until { ${deps}; }; do
+                if [ \$n = 5 ]; then exit 1; fi
+                sleep \$((n * 10))
+                n=\$((n + 1))
+              done
               tar -xzf /dist/\${NAME}.tar.gz -C /tmp
               /tmp/\${NAME}/xbemu --version
               /dist/\${NAME}.AppImage --appimage-extract-and-run --version

@@ -22,7 +22,13 @@ fetch() {
   mkdir -p "$dir"
   git -C "$dir" init -q
   git -C "$dir" remote add origin "$url"
-  git -C "$dir" fetch -q --depth 1 origin "$rev"
+  # Tried up to five times, as the network can fail.
+  local n
+  for n in 1 2 3 4 5; do
+    git -C "$dir" fetch -q --depth 1 origin "$rev" && break
+    [ "$n" -lt 5 ] || { echo "$1: it could not be fetched" >&2; return 1; }
+    sleep $((n * 10))
+  done
   git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
 }
 

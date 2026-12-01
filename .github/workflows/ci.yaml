@@ -19,6 +19,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_NET_RETRY: 10
+
 jobs:
   checks:
     name: Format, clippy, tests
@@ -144,7 +147,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # GitHub sometimes does not find files that were just uploaded
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: files
+        continue-on-error: true
+        with:
+          pattern: "dist-*"
+          path: pre-release/
+          merge-multiple: true
+      - name: Wait to get the files again
+        if: steps.files.outcome == 'failure'
+        run: sleep 30
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.files.outcome == 'failure'
         with:
           pattern: "dist-*"
           path: pre-release/

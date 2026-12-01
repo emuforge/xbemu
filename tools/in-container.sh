@@ -25,6 +25,7 @@ exec "$engine" run --rm \
     -u "$(id -u):$(id -g)" "${kvm[@]}" \
     -v "$root:/src" \
     -e HOME=/tmp \
+    -e CARGO_NET_RETRY=10 \
     -e CARGO_HOME=/src/target/docker/cargo-home \
     -e CARGO_TARGET_DIR=/src/target/docker \
     -e XBEMU_DEPS_DIR=/src/target/docker/deps \
