@@ -62,12 +62,12 @@ jobs:
       - name: Format
         env:
           XBEMU_BUILD_IMAGE: xbemu-build:ci
-        run: tools/in-container.sh cargo fmt --all --check
+        run: tools/in-container.sh tools/check.sh format
 
       - name: Clippy
         env:
           XBEMU_BUILD_IMAGE: xbemu-build:ci
-        run: tools/in-container.sh cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: tools/in-container.sh tools/check.sh clippy
 
       # No game data and no GPU here: the tests that need a title or a
       # Vulkan device pass with a note (titles/README.md). The runner's KVM
@@ -75,24 +75,14 @@ jobs:
       - name: Tests
         env:
           XBEMU_BUILD_IMAGE: xbemu-build:ci
-        run: tools/in-container.sh cargo test --workspace --locked
+        run: tools/in-container.sh tools/check.sh tests
 
-      # Private items too: the reference is for people working on the core.
-      - name: Rustdoc
-        env:
-          XBEMU_BUILD_IMAGE: xbemu-build:ci
-        run: tools/in-container.sh env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
-
-  documentation:
-    name: Documentation
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # emuforge.org makes the pages; this is the same code
-      - run: cargo install --locked --quiet --git https://github.com/emuforge/forge forge-docs
-      - run: forge-docs check .
+      # No pages are made here. emuforge.org makes them, with the same code
+      - name: Markdown for the site
+        run: |
+          set -eu
+          cargo install --locked --quiet --git https://github.com/emuforge/forge forge-docs
+          tools/check.sh markdown
 
   licenses:
     name: Licenses and advisories
@@ -107,7 +97,7 @@ jobs:
         run: |
           set -eu
           cargo install --locked --quiet cargo-deny
-          cargo deny check
+          tools/check.sh licenses
 
   label:
     name: Name the build

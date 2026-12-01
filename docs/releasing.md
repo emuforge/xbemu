@@ -72,7 +72,7 @@ code.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yaml` | pull requests, pushes to `main` | formatting, clippy, the tests, the rustdoc, the check of `docs/`, the license check, the Linux and macOS builds; on `main`, the pre-release |
+| `ci.yaml` | pull requests, pushes to `main` | formatting, clippy, the tests, the check of `docs/`, licenses and advisories, the Linux and macOS builds; on `main`, the pre-release |
 | `build-linux.yaml` | called by `ci.yaml` | one Linux target's build and packages, as an artifact; checked by starting it on a bare system at the glibc floor |
 | `build-macos.yaml` | called by `ci.yaml` | the macOS build and disk image on a macOS runner, as an artifact; checked by starting the app from the disk image |
 | `report.yaml` | the end of each `ci.yaml` run | for a push to `main` or a version's tag, puts the run's report on its release (in the notes, and as `ci-report.json`) and sends a message to Discord, also when the build failed. **Nightly** on xbemu's page on emuforge.org goes to the newest pre-release after the site's next build, which is on a timer |
