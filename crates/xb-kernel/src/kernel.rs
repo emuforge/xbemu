@@ -302,6 +302,8 @@ pub(crate) struct SpinState {
     /// When the thread held in a wait loop next runs whatever the proof
     /// says ([`SPIN_RUN_EVERY`]); `None` while no loop is being waited out.
     pub run_at: Option<std::time::Instant>,
+    /// The last proof, if the last look was one.
+    pub proof: Option<crate::spin::Proof>,
     /// What the samples said, while the census runs. It decides nothing.
     pub census: crate::spin::SpinCensus,
 }
@@ -1369,7 +1371,7 @@ impl Kernel {
             return false;
         }
         let began = census_on().then(std::time::Instant::now);
-        let walk = self.walk_here();
+        let walk = self.look_here();
         if let Some(began) = began {
             self.spin.census.looks += 1;
             self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
@@ -1399,9 +1401,31 @@ impl Kernel {
         true
     }
 
+    /// [`Kernel::walk_here`], with the last proof in place of the walk while
+    /// it holds: a wait is proven again up to a thousand times a second, and
+    /// a walk can have 2,000 instructions.
+    fn look_here(&mut self) -> Result<(), crate::spin::Miss> {
+        let walk = self.walk_here(self.spin.proof.as_ref());
+        match walk {
+            Ok(None) => Ok(()),
+            Ok(proof) => {
+                self.spin.proof = proof;
+                Ok(())
+            }
+            Err(miss) => {
+                self.spin.proof = None;
+                Err(miss)
+            }
+        }
+    }
+
     /// The walk (`spin.rs`) from where the running thread is, or why no
-    /// wait is looked for there.
-    fn walk_here(&self) -> Result<(), crate::spin::Miss> {
+    /// wait is looked for there. `None` in place of a new proof: `last`
+    /// holds.
+    fn walk_here(
+        &self,
+        last: Option<&crate::spin::Proof>,
+    ) -> Result<Option<crate::spin::Proof>, crate::spin::Miss> {
         let regs = self.frame.regs;
         let running =
             self.current.is_some_and(|t| self.threads[t].state == ps::ThreadState::Running);
@@ -1420,7 +1444,10 @@ impl Kernel {
         let gm = &self.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
         let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN) };
-        crate::spin::prove_wait_loop(&regs, &env)
+        if last.is_some_and(|last| last.holds(&regs, &env)) {
+            return Ok(None);
+        }
+        crate::spin::prove_wait_loop(&regs, &env).map(Some)
     }
 
     /// Counts where the thread is if the census asked for this kick, before
@@ -1429,7 +1456,7 @@ impl Kernel {
         if !self.sampler.as_ref().is_some_and(Sampler::take) {
             return false;
         }
-        let walk = self.walk_here();
+        let walk = self.walk_here(None);
         self.spin.census.add(walk);
         true
     }

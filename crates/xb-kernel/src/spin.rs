@@ -36,7 +36,7 @@
 //! run for real every `SPIN_RUN_EVERY` all the same, so a proof that is
 //! wrong costs a pause and not the title.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use xb_cpu::{Regs, reg};
@@ -98,6 +98,8 @@ pub(crate) enum Why {
     /// A load from below the stack pointer of what the walk did not store,
     /// or code that is there or that the walk changed.
     Stale,
+    /// Memory that it read changed during the walk.
+    Changing,
     /// It uses a flag that an instruction before left undefined.
     Undefined,
     /// It came back to the same instruction, and never in the same state.
@@ -130,6 +132,7 @@ impl std::fmt::Display for Why {
             Self::Masked => f.write_str("masked"),
             Self::NoThread => f.write_str("no-thread"),
             Self::Stale => f.write_str("stale-stack"),
+            Self::Changing => f.write_str("changing"),
             Self::Undefined => f.write_str("undefined-flag"),
             Self::Moved => f.write_str("moved"),
             Self::Long => f.write_str("long"),
@@ -157,10 +160,10 @@ pub(crate) struct SpinCensus {
 
 impl SpinCensus {
     /// Counts a walk.
-    pub fn add(&mut self, walk: Result<(), Miss>) {
+    pub fn add<T>(&mut self, walk: Result<T, Miss>) {
         self.samples += 1;
         match walk {
-            Ok(()) => self.proven += 1,
+            Ok(_) => self.proven += 1,
             Err(m) => *self.misses.entry((m.why, m.at)).or_default() += 1,
         }
     }
@@ -176,6 +179,29 @@ impl SpinCensus {
             line.push_str(&format!(" | {n} {why} @{at:08x}"));
         }
         line
+    }
+}
+
+/// A proof that can be looked at again. What a walk does follows from the
+/// registers it starts with, the bytes it reads from RAM (its code among
+/// them) and where RAM is mapped, and from nothing else. While these are
+/// the same, so is the walk.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Proof {
+    regs: Regs,
+    /// Each byte that was read, in address order. One whose value made no
+    /// difference has none: it only has to be RAM.
+    read: Vec<(u32, Option<u8>)>,
+}
+
+impl Proof {
+    /// Whether the walk from `regs` would be the same now.
+    pub fn holds(&self, regs: &Regs, env: &Env) -> bool {
+        self.regs == *regs
+            && self.read.iter().all(|&(at, was)| {
+                let mut b = [0u8];
+                (env.read)(at, &mut b) && was.is_none_or(|was| was == b[0])
+            })
     }
 }
 
@@ -212,7 +238,7 @@ fn not_ram(a: u32) -> Why {
 ///
 /// What is in the way otherwise is the error. It decides nothing: it is
 /// counted (`SpinCensus`).
-pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<(), Miss> {
+pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
     let mut w = Walk::new(regs, env);
     let mut came_back = false;
     let mut before = regs.eip;
@@ -225,7 +251,8 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<(), Miss> {
         before = at;
         if w.eip == regs.eip {
             if w.is_as_at_the_start(regs) {
-                return Ok(());
+                let miss = Miss { why: Why::Changing, at: regs.eip };
+                return Ok(Proof { regs: *regs, read: w.take_read().ok_or(miss)? });
             }
             came_back = true;
         }
@@ -287,6 +314,8 @@ struct Walk<'a> {
     env: &'a Env<'a>,
     /// The stack pointer at the start: stores below it are kept in `below`.
     top: u32,
+    /// What was read from RAM, each time it was (see [`Proof`]).
+    read: RefCell<Vec<(u32, Option<u8>)>>,
     /// The bytes stored below `top`, one entry an address, in address order
     /// (so two walks' stacks compare equal when they hold the same).
     below: Vec<(u32, u8)>,
@@ -309,6 +338,7 @@ impl<'a> Walk<'a> {
             replaced: 0,
             env,
             top: regs.gpr[reg::ESP],
+            read: RefCell::default(),
             below: Vec::new(),
             above: Vec::new(),
         }
@@ -366,6 +396,30 @@ impl<'a> Walk<'a> {
         self.r[i] = v;
     }
 
+    /// A byte of RAM whose value the walk uses.
+    fn ram(&self, a: u32) -> Result<u8, Why> {
+        let mut b = [0u8];
+        (self.env.read)(a, &mut b).then_some(()).ok_or(not_ram(a))?;
+        self.read.borrow_mut().push((a, Some(b[0])));
+        Ok(b[0])
+    }
+
+    /// What was read, each address once: with its value if the walk ever
+    /// used it. `None` if one had two values: a device or another thread of
+    /// the host wrote it meanwhile, and the walk saw some of both.
+    fn take_read(&self) -> Option<Vec<(u32, Option<u8>)>> {
+        let mut read = self.read.take();
+        // a value comes before none
+        read.sort_unstable_by_key(|&(at, b)| (at, std::cmp::Reverse(b)));
+        read.dedup();
+        let two = |w: &[(u32, Option<u8>)]| w[0].0 == w[1].0 && w[1].1.is_some();
+        if read.windows(2).any(two) {
+            return None;
+        }
+        read.dedup_by_key(|r| r.0);
+        Some(read)
+    }
+
     fn is_below(&self, a: u32) -> bool {
         a.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) < STACK_ROOM
     }
@@ -383,10 +437,9 @@ impl<'a> Walk<'a> {
         if self.is_below(self.eip) || changed(self.eip) {
             return Err(Why::Stale);
         }
-        let mut b = [0u8];
-        (self.env.read)(self.eip, &mut b).then_some(()).ok_or(not_ram(self.eip))?;
+        let b = self.ram(self.eip)?;
         self.eip = self.eip.wrapping_add(1);
-        Ok(b[0])
+        Ok(b)
     }
 
     fn fetch32(&mut self) -> Result<u32, Why> {
@@ -415,13 +468,7 @@ impl<'a> Walk<'a> {
                 self.below[i].1
             } else {
                 let stored = self.above.binary_search_by_key(&at, |e| e.0);
-                if let Ok(i) = stored {
-                    self.above[i].2
-                } else {
-                    let mut b = [0u8];
-                    (self.env.read)(at, &mut b).then_some(()).ok_or(not_ram(at))?;
-                    b[0]
-                }
+                if let Ok(i) = stored { self.above[i].2 } else { self.ram(at)? }
             };
             v |= u32::from(b) << (8 * i);
         }
@@ -434,6 +481,9 @@ impl<'a> Walk<'a> {
             let b = (v >> (8 * i)) as u8;
             let mut now = [0u8];
             (self.env.read)(at, &mut now).then_some(()).ok_or(not_ram(at))?; // RAM, not a device
+            // What is below the pointer now makes no difference.
+            let used = (!self.is_below(at)).then_some(now[0]);
+            self.read.borrow_mut().push((at, used));
             if self.is_below(at) {
                 match self.below.binary_search_by_key(&at, |e| e.0) {
                     Ok(i) => self.below[i].1 = b,
@@ -1087,6 +1137,10 @@ mod tests {
         }
 
         fn walk(&self, regs: &Regs) -> Result<(), Miss> {
+            self.with_env(|env| prove_wait_loop(regs, env)).map(|_| ())
+        }
+
+        fn with_env<T>(&self, f: impl FnOnce(&Env) -> T) -> T {
             let read = |a: u32, buf: &mut [u8]| {
                 let m = self.0.borrow();
                 let (a, n) = (a as usize, buf.len());
@@ -1096,7 +1150,7 @@ mod tests {
                 buf.copy_from_slice(&m[a..a + n]);
                 true
             };
-            prove_wait_loop(regs, &Env { read: &read, trap: (0x3_0000, 0x3_1000) })
+            f(&Env { read: &read, trap: (0x3_0000, 0x3_1000) })
         }
 
         fn proves(&self, regs: &Regs) -> bool {
@@ -1299,6 +1353,75 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_holds_until_a_register_or_a_byte_that_the_walk_used_changes() {
+        for n in [1611, 1700, 2500, 3200] {
+            let m = Mem::new(&d3d_wait(400));
+            m.w32(DATA, 7);
+            m.w32(DATA + 4, 9);
+            let r = run_to(&m, n);
+            let proof = m.with_env(|env| prove_wait_loop(&r, env)).expect("a wait");
+            let holds = |r: &Regs| m.with_env(|env| proof.holds(r, env));
+            assert!(holds(&r));
+            for i in 0..8 {
+                let mut other = r;
+                other.gpr[i] ^= 1;
+                assert!(!holds(&other), "register {i}");
+            }
+            for other in [
+                Regs { eflags: r.eflags ^ ZF, ..r },
+                Regs { eip: r.eip + 1, ..r },
+                Regs { fs_base: 4, ..r },
+            ] {
+                assert!(!holds(&other));
+            }
+            // All of memory, a byte at a time: the code, both counts and the
+            // stack from ESP up count, where the walk used them, and nothing
+            // else does. Where the proof holds, so does the walk.
+            let top = r.gpr[reg::ESP];
+            let mut used = 0;
+            for at in (CODE..CODE + 0x40).chain(DATA - 8..DATA + 16).chain(0x7F00..0x8040) {
+                m.0.borrow_mut()[at as usize] ^= 0x55;
+                if holds(&r) {
+                    assert_eq!(m.walk(&r), Ok(()), "{n}: {at:x}");
+                } else {
+                    used += 1;
+                    assert!(at >= top || at < 0x7F00, "{n}: below the stack pointer, {at:x}");
+                }
+                m.0.borrow_mut()[at as usize] ^= 0x55;
+                assert!(holds(&r), "{n}: put back");
+            }
+            assert!(used > 40, "{n}: only {used} bytes");
+            // Where its memory was is no RAM any more.
+            let nothing = |_: u32, _: &mut [u8]| false;
+            assert!(!proof.holds(&r, &Env { read: &nothing, trap: (0, 0) }));
+        }
+    }
+
+    #[test]
+    fn memory_that_changes_during_the_walk_is_no_proof() {
+        // top: mov eax, [DATA]; mov eax, [DATA]; jmp top, and a device that
+        // writes DATA each time it is read. EAX is replaced before each use.
+        let mut c = vec![0xA1];
+        c.extend(DATA.to_le_bytes());
+        c.extend_from_within(..);
+        c.extend([0xEB, 0xF4]);
+        let m = Mem::new(&c);
+        assert!(m.proves(&regs_at(CODE)));
+        let reads = Cell::new(0u8);
+        let read = |a: u32, buf: &mut [u8]| {
+            buf[0] = m.0.borrow()[a as usize];
+            if a == DATA {
+                reads.set(reads.get() + 1);
+                buf[0] = reads.get();
+            }
+            true
+        };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000) };
+        let walk = prove_wait_loop(&regs_at(CODE), &env);
+        assert_eq!(walk, Err(Miss { why: Why::Changing, at: CODE }));
+    }
+
+    #[test]
     fn a_delay_that_ends_and_a_count_that_stays_on_the_stack_are_not_proven() {
         // The delay alone, left for good (into HLT): a count down is work.
         let m = Mem::new(&d3d_wait(400));
@@ -1418,9 +1541,9 @@ mod tests {
     fn the_census_counts_each_reason_and_starts_again() {
         let mut c = SpinCensus::default();
         c.add(Ok(()));
-        c.add(Err(Miss { why: Why::Store, at: 0x20 }));
+        c.add::<()>(Err(Miss { why: Why::Store, at: 0x20 }));
         for _ in 0..2 {
-            c.add(Err(Miss { why: Why::Clock, at: 0x10 }));
+            c.add::<()>(Err(Miss { why: Why::Clock, at: 0x10 }));
         }
         assert_eq!(
             c.take_line(),
