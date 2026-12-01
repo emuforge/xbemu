@@ -7,7 +7,7 @@
 //! six instructions, for most of every frame. Run as it is, such a loop takes
 //! a whole host core to compute nothing.
 //!
-//! [`is_wait_loop`] interprets the guest's code from the state the thread
+//! [`prove_wait_loop`] interprets the guest's code from the state the thread
 //! stopped in. If the code comes back to that state (the same instruction,
 //! registers and flags) and stored nothing that stays on the way, the same
 //! instructions will run again with the same result for as long as the
@@ -34,6 +34,7 @@
 //! wrong costs a pause and not the title.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use xb_cpu::{Regs, reg};
 
@@ -53,6 +54,9 @@ const MAX_STEPS: u32 = 512;
 /// How far below the stack pointer the walk may store.
 const STACK_ROOM: u32 = 1024;
 
+/// How far over the stack pointer a store counts as one to the stack.
+const STACK_ABOVE: u32 = 4096;
+
 /// What the prover needs of the machine.
 pub(crate) struct Env<'a> {
     /// Copies guest RAM at an address into the buffer; `false` where no RAM
@@ -61,6 +65,117 @@ pub(crate) struct Env<'a> {
     /// The kernel's entry addresses, `[start, end)`: code there is not guest
     /// code.
     pub trap: (u32, u32),
+}
+
+/// Why a walk is no proof: the first thing it met that it cannot take for
+/// nothing. What else stands in the way behind that is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Why {
+    /// It calls the kernel: the export's ordinal.
+    Kernel(u32),
+    /// It uses a device's register: the address.
+    Device(u32),
+    /// It uses an address with neither RAM nor a device.
+    Unmapped(u32),
+    /// It reads the time stamp counter.
+    Clock,
+    /// An instruction the interpreter does not know: the opcode (`0x0Fxx`
+    /// for a two-byte one), and for a group the ModRM byte's `reg` field.
+    Unknown(u32, u8),
+    /// A store that changes the stack, at the stack pointer or up to
+    /// `STACK_ABOVE` over it: a caller's variable, which may or may not be
+    /// used again.
+    StackStore,
+    /// A store that changes memory anywhere else.
+    Store,
+    /// Not walked: at DISPATCH_LEVEL or above.
+    Irql,
+    /// Not walked: interrupts are off.
+    Masked,
+    /// Not walked: no thread runs, or the guest is stopping.
+    NoThread,
+    /// A load from below the stack pointer of what the walk did not store.
+    Stale,
+    /// It came back to the same instruction, and never in the same state.
+    Moved,
+    /// It did not come back within `MAX_STEPS`.
+    Long,
+}
+
+/// A walk that is no proof: why, and the instruction it ended at (for a
+/// kernel call, the one that went there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Miss {
+    pub why: Why,
+    pub at: u32,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Kernel(n) => {
+                let name = crate::exports::by_ordinal(n).map_or("?", |e| e.name);
+                write!(f, "kernel {name}")
+            }
+            Self::Device(a) => write!(f, "device {a:08x}"),
+            Self::Unmapped(a) => write!(f, "unmapped {a:08x}"),
+            Self::Clock => f.write_str("rdtsc"),
+            Self::Unknown(op, group) => write!(f, "opcode {op:02x}/{group}"),
+            Self::StackStore => f.write_str("stack-store"),
+            Self::Store => f.write_str("store"),
+            Self::Irql => f.write_str("irql"),
+            Self::Masked => f.write_str("masked"),
+            Self::NoThread => f.write_str("no-thread"),
+            Self::Stale => f.write_str("stale-stack"),
+            Self::Moved => f.write_str("moved"),
+            Self::Long => f.write_str("long"),
+        }
+    }
+}
+
+/// What the census's samples said (`XBEMU_CENSUS=1`, [`crate::clock::Sampler`]).
+/// They are about evenly spread over the time, so a count says how much of
+/// it was spent somewhere. A sample that is no proof does not say that its
+/// code waits.
+#[derive(Default)]
+pub(crate) struct SpinCensus {
+    /// Samples in all.
+    pub samples: u32,
+    /// Of those, proven.
+    pub proven: u32,
+    /// The others: why, and where the walk ended or the thread was.
+    pub misses: HashMap<(Why, u32), u32>,
+}
+
+impl SpinCensus {
+    /// Counts a walk.
+    pub fn add(&mut self, walk: Result<(), Miss>) {
+        self.samples += 1;
+        match walk {
+            Ok(()) => self.proven += 1,
+            Err(m) => *self.misses.entry((m.why, m.at)).or_default() += 1,
+        }
+    }
+
+    /// The counts since the last call as a line, the most frequent first.
+    pub fn take_line(&mut self) -> String {
+        let c = std::mem::take(self);
+        let mut misses: Vec<_> = c.misses.into_iter().collect();
+        misses.sort_unstable_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
+        let mut line = format!("samples {} proven {}", c.samples, c.proven);
+        for ((why, at), n) in misses {
+            line.push_str(&format!(" | {n} {why} @{at:08x}"));
+        }
+        line
+    }
+}
+
+/// Device registers are from here up (`docs/architecture.md`).
+const DEVICES: u32 = 0xFD00_0000;
+
+/// Why an address that is not RAM ends the walk.
+fn not_ram(a: u32) -> Why {
+    if a >= DEVICES { Why::Device(a) } else { Why::Unmapped(a) }
 }
 
 /// Whether the code at `regs` comes back to the state it stopped in (the
@@ -84,17 +199,28 @@ pub(crate) struct Env<'a> {
 /// pointer up, a store must not change anything: Tiger Woods calls one small
 /// function twice in a row, where the registers are the same and only the
 /// return address differs.
-pub(crate) fn is_wait_loop(regs: &Regs, env: &Env) -> bool {
+///
+/// What is in the way otherwise is the error. It decides nothing: it is
+/// counted (`SpinCensus`).
+pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<(), Miss> {
     let mut w = Walk::new(regs, env);
+    let mut came_back = false;
+    let mut before = regs.eip;
     for _ in 0..MAX_STEPS {
-        if w.step().is_none() {
-            return false;
-        }
-        if w.eip == regs.eip && w.is_as_at_the_start(regs) {
-            return true;
+        let at = w.eip;
+        w.step().map_err(|why| {
+            let at = if matches!(why, Why::Kernel(_)) { before } else { at };
+            Miss { why, at }
+        })?;
+        before = at;
+        if w.eip == regs.eip {
+            if w.is_as_at_the_start(regs) {
+                return Ok(());
+            }
+            came_back = true;
         }
     }
-    false
+    Err(Miss { why: if came_back { Why::Moved } else { Why::Long }, at: regs.eip })
 }
 
 /// An operand a ModRM byte names.
@@ -170,62 +296,63 @@ impl<'a> Walk<'a> {
         a.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) < STACK_ROOM
     }
 
-    fn fetch8(&mut self) -> Option<u8> {
+    fn fetch8(&mut self) -> Result<u8, Why> {
         if self.eip.wrapping_sub(self.env.trap.0) < self.env.trap.1.wrapping_sub(self.env.trap.0) {
-            return None;
+            return Err(Why::Kernel(self.eip.wrapping_sub(self.env.trap.0)));
         }
         let mut b = [0u8];
-        (self.env.read)(self.eip, &mut b).then_some(())?;
+        (self.env.read)(self.eip, &mut b).then_some(()).ok_or(not_ram(self.eip))?;
         self.eip = self.eip.wrapping_add(1);
-        Some(b[0])
+        Ok(b[0])
     }
 
-    fn fetch32(&mut self) -> Option<u32> {
+    fn fetch32(&mut self) -> Result<u32, Why> {
         let mut v = 0u32;
         for i in 0..4 {
             v |= u32::from(self.fetch8()?) << (8 * i);
         }
-        Some(v)
+        Ok(v)
     }
 
     /// An 8-bit displacement or immediate, sign-extended.
-    fn fetch8s(&mut self) -> Option<u32> {
-        Some(self.fetch8()? as i8 as u32)
+    fn fetch8s(&mut self) -> Result<u32, Why> {
+        Ok(self.fetch8()? as i8 as u32)
     }
 
-    fn load(&self, a: u32, bytes: u32) -> Option<u32> {
+    fn load(&self, a: u32, bytes: u32) -> Result<u32, Why> {
         let mut v = 0u32;
         for i in 0..bytes {
             let at = a.wrapping_add(i);
             let b = if self.is_below(at) {
-                let i = self.below.binary_search_by_key(&at, |e| e.0).ok()?;
+                let i = self.below.binary_search_by_key(&at, |e| e.0).map_err(|_| Why::Stale)?;
                 self.below[i].1
             } else {
                 let mut b = [0u8];
-                (self.env.read)(at, &mut b).then_some(())?;
+                (self.env.read)(at, &mut b).then_some(()).ok_or(not_ram(at))?;
                 b[0]
             };
             v |= u32::from(b) << (8 * i);
         }
-        Some(v)
+        Ok(v)
     }
 
-    fn store(&mut self, a: u32, bytes: u32, v: u32) -> Option<()> {
+    fn store(&mut self, a: u32, bytes: u32, v: u32) -> Result<(), Why> {
         for i in 0..bytes {
             let at = a.wrapping_add(i);
             let b = (v >> (8 * i)) as u8;
             let mut now = [0u8];
-            (self.env.read)(at, &mut now).then_some(())?; // RAM, not a device
+            (self.env.read)(at, &mut now).then_some(()).ok_or(not_ram(at))?; // RAM, not a device
             if self.is_below(at) {
                 match self.below.binary_search_by_key(&at, |e| e.0) {
                     Ok(i) => self.below[i].1 = b,
                     Err(i) => self.below.insert(i, (at, b)),
                 }
             } else if now[0] != b {
-                return None;
+                let stack = at.wrapping_sub(self.top) < STACK_ABOVE;
+                return Err(if stack { Why::StackStore } else { Why::Store });
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn reg8(&self, i: usize) -> u32 {
@@ -242,11 +369,11 @@ impl<'a> Walk<'a> {
     }
 
     /// The ModRM byte and what follows it: the `reg` field and the operand.
-    fn modrm(&mut self) -> Option<(usize, Rm)> {
+    fn modrm(&mut self) -> Result<(usize, Rm), Why> {
         let m = self.fetch8()?;
         let (mode, regf, rm) = (m >> 6, usize::from((m >> 3) & 7), usize::from(m & 7));
         if mode == 3 {
-            return Some((regf, Rm::Reg(rm)));
+            return Ok((regf, Rm::Reg(rm)));
         }
         let mut addr = 0u32;
         let mut base = Some(rm);
@@ -270,24 +397,24 @@ impl<'a> Walk<'a> {
             2 => addr = addr.wrapping_add(self.fetch32()?),
             _ => {}
         }
-        Some((regf, Rm::Mem(addr)))
+        Ok((regf, Rm::Mem(addr)))
     }
 
-    fn get(&self, rm: Rm, bits: u32) -> Option<u32> {
+    fn get(&self, rm: Rm, bits: u32) -> Result<u32, Why> {
         match rm {
-            Rm::Reg(i) if bits == 8 => Some(self.reg8(i)),
-            Rm::Reg(i) => Some(self.rd(i)),
+            Rm::Reg(i) if bits == 8 => Ok(self.reg8(i)),
+            Rm::Reg(i) => Ok(self.rd(i)),
             Rm::Mem(a) => self.load(a, bits / 8),
         }
     }
 
-    fn set(&mut self, rm: Rm, bits: u32, v: u32) -> Option<()> {
+    fn set(&mut self, rm: Rm, bits: u32, v: u32) -> Result<(), Why> {
         match rm {
             Rm::Reg(i) if bits == 8 => self.set_reg8(i, v),
             Rm::Reg(i) => self.wr(i, v),
             Rm::Mem(a) => self.store(a, bits / 8, v)?,
         }
-        Some(())
+        Ok(())
     }
 
     fn get_reg(&self, i: usize, bits: u32) -> u32 {
@@ -298,19 +425,19 @@ impl<'a> Walk<'a> {
         if bits == 8 { self.set_reg8(i, v) } else { self.wr(i, v) }
     }
 
-    fn imm(&mut self, bits: u32) -> Option<u32> {
-        if bits == 8 { Some(u32::from(self.fetch8()?)) } else { self.fetch32() }
+    fn imm(&mut self, bits: u32) -> Result<u32, Why> {
+        if bits == 8 { Ok(u32::from(self.fetch8()?)) } else { self.fetch32() }
     }
 
-    fn push(&mut self, v: u32) -> Option<()> {
+    fn push(&mut self, v: u32) -> Result<(), Why> {
         self.r[reg::ESP] = self.r[reg::ESP].wrapping_sub(4);
         self.store(self.r[reg::ESP], 4, v)
     }
 
-    fn pop(&mut self) -> Option<u32> {
+    fn pop(&mut self) -> Result<u32, Why> {
         let v = self.load(self.r[reg::ESP], 4)?;
         self.r[reg::ESP] = self.r[reg::ESP].wrapping_add(4);
-        Some(v)
+        Ok(v)
     }
 
     /// The eight operations of the 00h to 3Fh block and of group 1 (ADD, OR,
@@ -385,10 +512,11 @@ impl<'a> Walk<'a> {
         self.eip = self.eip.wrapping_add(rel);
     }
 
-    /// One instruction; `None` for one this interpreter does not know, a
+    /// One instruction; an error for one this interpreter does not know, a
     /// store it does not allow or memory that is not RAM.
-    fn step(&mut self) -> Option<()> {
+    fn step(&mut self) -> Result<(), Why> {
         let op = self.fetch8()?;
+        let unknown = |group: usize| Why::Unknown(u32::from(op), group as u8);
         // byte forms have bit 0 clear in every block used here
         let bits = if op & 1 == 0 { 8 } else { 32 };
         match op {
@@ -469,11 +597,11 @@ impl<'a> Walk<'a> {
             }
             0x8D => {
                 let (regf, rm) = self.modrm()?;
-                let Rm::Mem(a) = rm else { return None };
+                let Rm::Mem(a) = rm else { return Err(unknown(0)) };
                 self.wr(regf, a);
             }
             0x90 => {}
-            0xF3 => (self.fetch8()? == 0x90).then_some(())?, // PAUSE
+            0xF3 => (self.fetch8()? == 0x90).then_some(()).ok_or(unknown(0))?, // PAUSE
             0xA0 | 0xA1 => {
                 let a = self.fetch32()?;
                 let v = self.load(a, bits / 8)?;
@@ -506,7 +634,7 @@ impl<'a> Walk<'a> {
             }
             0xC6 | 0xC7 => {
                 let (regf, rm) = self.modrm()?;
-                (regf == 0).then_some(())?;
+                (regf == 0).then_some(()).ok_or(unknown(regf))?;
                 let v = self.imm(bits)?;
                 self.set(rm, bits, v)?;
             }
@@ -530,7 +658,7 @@ impl<'a> Walk<'a> {
             }
             0xF6 | 0xF7 => {
                 let (regf, rm) = self.modrm()?;
-                (regf == 0).then_some(())?; // TEST
+                (regf == 0).then_some(()).ok_or(unknown(regf))?; // TEST
                 let b = self.imm(bits)?;
                 self.alu(4, self.get(rm, bits)?, b, bits);
             }
@@ -544,12 +672,13 @@ impl<'a> Walk<'a> {
                     }
                     4 => self.eip = v,
                     6 => self.push(v)?,
-                    _ => return None,
+                    _ => return Err(unknown(regf)),
                 }
             }
             0x0F => {
                 let op2 = self.fetch8()?;
                 match op2 {
+                    0x31 => return Err(Why::Clock),
                     0x80..=0x8F => {
                         let rel = self.fetch32()?;
                         if self.cond(op2 & 15) {
@@ -575,12 +704,12 @@ impl<'a> Walk<'a> {
                         };
                         self.wr(regf, v);
                     }
-                    _ => return None,
+                    _ => return Err(Why::Unknown(0x0F00 | u32::from(op2), 0)),
                 }
             }
-            _ => return None,
+            _ => return Err(unknown(0)),
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -607,7 +736,7 @@ mod tests {
             self.0.borrow_mut()[a as usize..a as usize + 4].copy_from_slice(&v.to_le_bytes());
         }
 
-        fn proves(&self, regs: &Regs) -> bool {
+        fn walk(&self, regs: &Regs) -> Result<(), Miss> {
             let read = |a: u32, buf: &mut [u8]| {
                 let m = self.0.borrow();
                 let (a, n) = (a as usize, buf.len());
@@ -617,7 +746,11 @@ mod tests {
                 buf.copy_from_slice(&m[a..a + n]);
                 true
             };
-            is_wait_loop(regs, &Env { read: &read, trap: (0x3_0000, 0x3_1000) })
+            prove_wait_loop(regs, &Env { read: &read, trap: (0x3_0000, 0x3_1000) })
+        }
+
+        fn proves(&self, regs: &Regs) -> bool {
+            self.walk(regs).is_ok()
         }
     }
 
@@ -780,6 +913,50 @@ mod tests {
             !Mem::new(&[0x0F, 0x31, 0xEB, 0xFC]).proves(&regs_at(CODE)),
             "the time stamp counter"
         );
+    }
+
+    #[test]
+    fn a_walk_that_is_no_proof_says_what_ended_it_and_where() {
+        let miss = |code: &[u8]| {
+            let m = Mem::new(code);
+            m.w32(DATA, 0x3_0000 + 126);
+            let miss = m.walk(&regs_at(CODE)).expect_err("no proof");
+            (miss.why, miss.at - CODE)
+        };
+        let data = DATA.to_le_bytes();
+        // nop; mov eax, [0xFD003244]
+        assert_eq!(miss(&[0x90, 0xA1, 0x44, 0x32, 0, 0xFD]), (Why::Device(0xFD00_3244), 1));
+        // mov eax, [0x10] (nothing there)
+        assert_eq!(miss(&[0xA1, 0x10, 0, 0, 0]), (Why::Unmapped(0x10), 0));
+        // nop; rdtsc
+        assert_eq!(miss(&[0x90, 0x0F, 0x31]), (Why::Clock, 1));
+        // cpuid, then F7 /2 (NOT) and FF /0 (INC) on EAX
+        assert_eq!(miss(&[0x0F, 0xA2]), (Why::Unknown(0x0FA2, 0), 0));
+        assert_eq!(miss(&[0xF7, 0xD0]), (Why::Unknown(0xF7, 2), 0));
+        assert_eq!(miss(&[0xFF, 0xC0]), (Why::Unknown(0xFF, 0), 0));
+        // mov [DATA], eax
+        assert_eq!(miss(&[&[0xA3], &data[..]].concat()), (Why::Store, 0));
+        // mov [esp+4], esp
+        assert_eq!(miss(&[0x89, 0x64, 0x24, 0x04]), (Why::StackStore, 0));
+        // mov eax, [esp-8]
+        assert_eq!(miss(&[0x8B, 0x44, 0x24, 0xF8]), (Why::Stale, 0));
+        // inc ecx; jmp -3
+        assert_eq!(miss(&[0x41, 0xEB, 0xFD]), (Why::Moved, 0));
+        assert_eq!(miss(&[0x90; 600]), (Why::Long, 0));
+        // nop; call [DATA], a kernel export: it ends at the call
+        assert_eq!(miss(&[&[0x90, 0xFF, 0x15], &data[..]].concat()), (Why::Kernel(126), 1));
+    }
+
+    #[test]
+    fn the_census_counts_each_reason_and_starts_again() {
+        let mut c = SpinCensus::default();
+        c.add(Ok(()));
+        c.add(Err(Miss { why: Why::Store, at: 0x20 }));
+        for _ in 0..2 {
+            c.add(Err(Miss { why: Why::Clock, at: 0x10 }));
+        }
+        assert_eq!(c.take_line(), "samples 4 proven 1 | 2 rdtsc @00000010 | 1 store @00000020");
+        assert_eq!(c.take_line(), "samples 0 proven 0");
     }
 
     #[test]
