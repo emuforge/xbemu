@@ -370,7 +370,6 @@ dependencies = [
  "block2 0.6.2",
  "coreaudio-rs",
  "dasp_sample",
- "futures",
  "jni",
  "js-sys",
  "libc",
@@ -386,8 +385,6 @@ dependencies = [
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
- "portable-atomic",
- "pulseaudio",
  "web-sys",
  "windows",
  "windows-core",
@@ -551,6 +548,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "forge-pulse"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=226274a7f5a54308e66028ca9803d1413347c443#226274a7f5a54308e66028ca9803d1413347c443"
+dependencies = [
+ "log",
+ "pulseaudio",
 ]
 
 [[package]]
@@ -1487,12 +1493,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "portable-atomic"
-version = "1.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1513,6 +1513,8 @@ dependencies = [
 [[package]]
 name = "pulseaudio"
 version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ba79a4c6904c987cc31fa50e9b750539404511c2dbd9ce95e5e58444177a21e"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -2656,6 +2658,7 @@ dependencies = [
  "ash",
  "ash-window",
  "cpal",
+ "forge-pulse",
  "gilrs",
  "log",
  "objc2 0.6.5",

@@ -114,7 +114,7 @@ position, so the layout is the same on any keyboard language:
   on. It owns the gamepads too: they are polled immediately before each
   frame (a Guide button press toggles the menu there), and rumble is
   forwarded after it.
-- **Audio thread** (`cpal`'s): drains the ring the core's audio goes into and
+- **Audio thread** (`forge-pulse`'s or `cpal`'s): drains the ring the core's audio goes into and
   converts to the device's format. It never blocks or allocates.
 
 Order: the emulation thread boots the core *before* the event loop starts,
@@ -133,12 +133,15 @@ created twice in one process.
 
 ## Audio
 
+On Linux a PulseAudio server, which PipeWire is too, is tried first, with
+forge's `forge-pulse`: 48 kHz stereo `i16`, one read and one write for each
+of the server's requests, and no system library. The server converts for the
+device. Elsewhere, and where there is no server (then through ALSA), it is
 `cpal`, at 48 kHz stereo `i16` when the device offers it (then the callback
 is `RingSource::fill` and nothing else). Otherwise the nearest configuration
 is opened and the callback converts the sample format, the channel count
 and, only if the device cannot run at 48 kHz, the rate, with a linear
-resampler. On Linux the PulseAudio host (which PipeWire also serves) is
-tried before ALSA; it is a Rust protocol client and needs no system library.
+resampler.
 With no device at all the core gets a `NullSink` and runs the same, silent.
 
 The device is asked for callbacks of 2048 frames (`audio::PERIOD_FRAMES`,
@@ -146,7 +149,7 @@ the reference's size on Linux), which keeps the sound close to the picture
 without underruns on a desktop sound server. A device that refuses
 the size gets its own. `XBEMU_AUDIO_PERIOD=N` asks for another size (0: the
 device's own). At exit the app logs what the device took, how many callbacks
-ran short and the delay the device reported.
+ran short and, with `cpal`, the delay the device reported.
 
 ## Invariants
 

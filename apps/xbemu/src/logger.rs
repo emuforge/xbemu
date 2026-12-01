@@ -58,14 +58,11 @@ fn enabled(level: Level, target: &str, max: LevelFilter) -> bool {
     level <= max
 }
 
-/// The PulseAudio client reports its own orderly disconnection, when the
-/// audio stream is closed at exit, as an error. Real stream errors reach the
-/// app through `cpal`'s error callback and are logged there. The window's
+/// The window's
 /// frame warns at each start about a button of the desktop's title bars that
 /// it does not draw.
 fn is_noise(target: &str, text: &str) -> bool {
     match target {
-        "pulseaudio::client::reactor" => text.ends_with("Client disconnected"),
         "sctk_adwaita::buttons" => text.starts_with("Ignoring unknown button type"),
         _ => false,
     }
@@ -99,8 +96,7 @@ mod tests {
     fn a_library_s_own_noise_is_left_out_and_its_problems_are_not() {
         assert!(is_noise("sctk_adwaita::buttons", "Ignoring unknown button type: icon"));
         assert!(!is_noise("sctk_adwaita::buttons", "no font"));
-        assert!(is_noise("pulseaudio::client::reactor", "error: Client disconnected"));
-        assert!(!is_noise("pulseaudio::client::reactor", "connection refused"));
+        assert!(!is_noise("audio", "PulseAudio: the server closed the stream"));
         assert!(!is_noise("app", "Ignoring unknown button type: icon"));
     }
 

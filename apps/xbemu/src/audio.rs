@@ -1,4 +1,6 @@
-//! Audio output through `cpal`.
+//! Audio output: on Linux through a PulseAudio server, which PipeWire is
+//! too (`forge-pulse`), and through `cpal` elsewhere and where there is no
+//! such server.
 //!
 //! The core plays 48 kHz stereo `i16` into a ring ([`xb_core::ring_sink`]);
 //! the device's callback drains it with [`RingSource::fill`] and plays
@@ -220,12 +222,50 @@ pub fn choose(
 
 /// An open, playing output stream. Dropping it closes the device.
 pub struct AudioOutput {
-    _stream: cpal::Stream,
+    _stream: Output,
     /// The consumer half of the ring, for its counters.
     pub source: RingSource,
     /// How long after a callback its audio is heard, as the device reports
-    /// it: the last callback's figure, in microseconds.
-    pub device_latency_us: Arc<AtomicU64>,
+    /// it: the last callback's figure, in microseconds. `forge-pulse` does
+    /// not ask the server for it.
+    pub device_latency_us: Option<Arc<AtomicU64>>,
+}
+
+/// What takes the audio to the device; dropping it closes the device.
+#[expect(dead_code, reason = "the streams are only kept open")]
+enum Output {
+    #[cfg(target_os = "linux")]
+    Pulse(forge_pulse::Stream),
+    Cpal(cpal::Stream),
+}
+
+/// The callback size to ask for, or `None` to leave it to the device.
+fn period() -> Option<u32> {
+    let asked = std::env::var(PERIOD_ENV).ok().and_then(|v| v.parse().ok());
+    Some(asked.unwrap_or(PERIOD_FRAMES)).filter(|&frames| frames != 0)
+}
+
+/// Opens the server's default device and starts it playing from `source`.
+/// The server converts 48 kHz stereo `i16` to what the device plays.
+#[cfg(target_os = "linux")]
+fn open_pulse(source: &RingSource) -> Result<forge_pulse::Stream, String> {
+    let open = |period| {
+        let mut converter = Converter::new(source.clone(), 2, CORE_RATE);
+        forge_pulse::Stream::open(CORE_RATE, period, move |out: &mut [i16]| converter.render(out))
+    };
+    let asked = period();
+    let mut opened = open(asked).map(|stream| (stream, asked));
+    // A size that is refused gets the server's own.
+    if opened.is_err() && asked.is_some() {
+        opened = open(None).map(|stream| (stream, None));
+    }
+    let (stream, period) = opened.map_err(|e| format!("PulseAudio: {e}"))?;
+    log::debug!(
+        target: "app",
+        "audio: PulseAudio, {CORE_RATE} Hz, 2 channel(s), i16, {}",
+        period.map_or("the server's own callback size".to_owned(), |n| format!("callbacks of {n} frames asked")),
+    );
+    Ok(stream)
 }
 
 fn build<T>(
@@ -269,12 +309,10 @@ fn open_on(
         .map(|r| (r.channels(), r.min_sample_rate(), r.max_sample_rate(), r.sample_format()))
         .collect();
     let chosen = choose(offers).ok_or(format!("{name}: no usable configuration"))?;
-    let period =
-        std::env::var(PERIOD_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(PERIOD_FRAMES);
-    let sizes = [cpal::BufferSize::Fixed(period), cpal::BufferSize::Default];
+    let sizes = [period().map(cpal::BufferSize::Fixed), Some(cpal::BufferSize::Default)];
     let mut opened = Err(format!("{name}: no stream"));
     // The size asked for first; a device that refuses it gets its own.
-    for buffer_size in sizes.into_iter().skip(usize::from(period == 0)) {
+    for buffer_size in sizes.into_iter().flatten() {
         let config =
             StreamConfig { channels: chosen.channels, sample_rate: chosen.rate, buffer_size };
         let converter = Converter::new(source.clone(), usize::from(chosen.channels), chosen.rate);
@@ -317,9 +355,9 @@ fn open_on(
     Ok(stream)
 }
 
-/// Opens an output device and starts it playing from a new ring: the
-/// default device of the host's preferred audio system, or failing that of
-/// the others it has. Returns the ring's producer half, for the core, and
+/// Opens an output device and starts it playing from a new ring: on Linux
+/// the PulseAudio server's, or failing that the default device of `cpal`'s
+/// preferred audio system, or of the others it has. Returns the ring's producer half, for the core, and
 /// the stream, which must be kept until the core has shut down.
 ///
 /// # Errors
@@ -327,18 +365,28 @@ fn open_on(
 /// core with a `NullSink`.
 pub fn open() -> Result<(RingSink, AudioOutput), String> {
     let (sink, source) = ring_sink(Channels::Stereo, PERIOD_FRAMES as usize);
+    let mut failures = Vec::new();
+    #[cfg(target_os = "linux")]
+    match open_pulse(&source) {
+        Ok(stream) => {
+            let stream = Output::Pulse(stream);
+            return Ok((sink, AudioOutput { _stream: stream, source, device_latency_us: None }));
+        }
+        Err(why) => failures.push(why),
+    }
     let preferred = cpal::default_host();
     let preferred_id = preferred.id();
     let others = cpal::available_hosts()
         .into_iter()
         .filter(move |id| *id != preferred_id)
         .filter_map(|id| cpal::host_from_id(id).ok());
-    let mut failures = Vec::new();
     let device_latency_us = Arc::new(AtomicU64::new(0));
     for host in std::iter::once(preferred).chain(others) {
         match open_on(&host, &source, &device_latency_us) {
             Ok(stream) => {
-                return Ok((sink, AudioOutput { _stream: stream, source, device_latency_us }));
+                let (stream, latency) = (Output::Cpal(stream), Some(device_latency_us));
+                let output = AudioOutput { _stream: stream, source, device_latency_us: latency };
+                return Ok((sink, output));
             }
             Err(why) => failures.push(why),
         }

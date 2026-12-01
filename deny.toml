@@ -21,6 +21,8 @@ ignore = [
 [licenses]
 allow = [
     "GPL-3.0-or-later",
+    # forge, which the GPL goes together with.
+    "MPL-2.0",
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",

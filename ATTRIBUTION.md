@@ -42,7 +42,6 @@ Matt Borgerson). The notice is in the file.
 | `vendor/xbased-hle` (parts) | `stb_image_write.h` (public domain / MIT), the FSR1 shader text (MIT) | see the directory's README |
 | `vendor/xbased-apu` | xbased `native/dev/apu` (from xemu; DSP56300 emulator from Hatari) | LGPL-2.1-or-later, GPL-2.0-or-later, BSD-3-Clause; see the directory's README |
 | `vendor/xbased-apu/third_party/zydis` | Zydis and Zycore (the encoder the DSP recompiler emits code with) | MIT |
-| `vendor/pulseaudio` | the `pulseaudio` crate 0.3.2 (the client `cpal`'s PulseAudio host uses), one change | MIT |
 
 Each vendored directory has a `README.md` naming its source revision and a
 `PATCHES.md` listing local changes.
@@ -51,6 +50,10 @@ Each vendored directory has a `README.md` naming its source revision and a
 
 Third-party libraries fetched at build time by `tools/fetch-deps.sh` and Rust
 crates from crates.io keep their own licenses; all are GPLv3-compatible.
+
+On Linux, the app's sound uses `forge-pulse` from [forge](https://github.com/emuforge/forge),
+MPL-2.0. The `pulseaudio` crate by Colin Marc, MIT, makes and reads its messages:
+<https://github.com/colinmarc/pulseaudio-rs>.
 
 ## Shipped beside the binary
 

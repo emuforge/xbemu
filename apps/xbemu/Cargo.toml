@@ -39,8 +39,8 @@ objc2-game-controller = { version = "0.3.2", default-features = false, features 
 # GameController framework drives a pad's motors through Core Haptics.
 objc2-core-haptics = { version = "0.3.2", default-features = false, features = ["std", "CHHapticEngine", "CHHapticEvent", "CHHapticParameter", "CHHapticPattern", "CHHapticPatternPlayer"] }
 
-# PipeWire and PulseAudio desktops are reached through cpal's PulseAudio host
-# (a Rust implementation of the protocol; no system library). Their ALSA
-# "default" device is often the bare hardware, which the sound server holds.
+# MPL-2.0. PipeWire and PulseAudio desktops are reached through emuforge's own
+# client (no system library). Their ALSA "default" device is often the bare
+# hardware, which the sound server holds. cpal's own feature for them stays off.
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+forge-pulse = { git = "https://github.com/emuforge/forge", rev = "226274a7f5a54308e66028ca9803d1413347c443" }

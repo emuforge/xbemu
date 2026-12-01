@@ -13,7 +13,7 @@
 //!   the core creates the window's surface on. It also owns the gamepads
 //!   (`gilrs`), polled right before each frame so input is as fresh as it
 //!   can be, and forwards rumble.
-//! * The **audio device's thread** (`cpal`'s) drains the ring the core's
+//! * The **audio device's thread** (`forge-pulse`'s or `cpal`'s) drains the ring the core's
 //!   audio goes into ([`audio::Converter`]). It never blocks.
 //!
 //! Requests go from the event loop to the emulation thread as flags it
@@ -165,15 +165,18 @@ fn run(options: Options) -> u8 {
     let outcome = emulation.join();
     if let Some(output) = &audio {
         let stats = output.source.stats();
+        let delay = output.device_latency_us.as_ref().map(|us| us.load(Ordering::Relaxed) / 1000);
+        let delay = delay.map_or("it does not report its delay".to_owned(), |ms| {
+            format!("it plays a callback's audio {ms} ms later")
+        });
         log::debug!(
             target: "app",
-            "audio: the device took {} frames in {} callbacks (about {} each), {} ran short, {} blocks dropped; it plays a callback's audio {} ms later, with {} frames queued before that",
+            "audio: the device took {} frames in {} callbacks (about {} each), {} ran short, {} blocks dropped; {delay}, with {} frames queued before that",
             stats.consumed_frames,
             stats.callbacks,
             stats.consumed_frames / stats.callbacks.max(1),
             stats.short_callbacks,
             stats.overflows,
-            output.device_latency_us.load(Ordering::Relaxed) / 1000,
             stats.queued_frames,
         );
     }
