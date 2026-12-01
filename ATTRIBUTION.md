@@ -20,6 +20,11 @@ checked against. The vendored renderer and audio processor are xbased
 GPL-3.0-or-later. The aim is a core in pure Rust; the vendored code below is
 what has not been rewritten yet.
 
+**Two parts are not from xbased:** the menu (`crates/xb-menu`, whose font is in the public domain), and how
+a savestate is encoded. They were written for xbemu. What a savestate has, and
+in which order, does follow xbased. [forge](https://github.com/emuforge/forge) has its own versions of
+both parts, under the MPL-2.0.
+
 Thanks to the authors of xbased, hakuX and xemu, and of the projects xemu
 itself builds on (QEMU, and Hatari for the DSP56300 emulator).
 
