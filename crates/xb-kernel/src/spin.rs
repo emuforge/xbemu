@@ -23,8 +23,11 @@
 //! * below the stack pointer the thread stopped with, anything. Nothing live
 //!   is there (an interrupt's frame goes over it), and a load from there must
 //!   find a byte the same walk stored;
-//! * anywhere else, only the bytes already there (a caller pushing the same
-//!   argument and return address each time round).
+//! * from there up to `STACK_ABOVE` over it, anything that is undone by the
+//!   time the code is back: every byte has to be as it was at the start, as
+//!   the registers have to (Direct3D's wait for a vertical blank counts a
+//!   variable on the stack down from 400 between two looks);
+//! * anywhere else, only the bytes already there.
 //!
 //! Device registers are not RAM, so a loop that polls one is never proven,
 //! and neither is one that reads the time stamp counter or calls the kernel.
@@ -48,13 +51,15 @@ const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
 
 /// Instructions walked before giving up. Halo's loop is six; a loop that
-/// calls a small function to read its flag stays well under a hundred.
-const MAX_STEPS: u32 = 512;
+/// calls a small function to read its flag stays well under a hundred. Once
+/// round Direct3D's wait for a vertical blank, with its delay, is about
+/// 1,610 (Dead or Alive 3, Fuzion Frenzy).
+const MAX_STEPS: u32 = 2048;
 
 /// How far below the stack pointer the walk may store.
 const STACK_ROOM: u32 = 1024;
 
-/// How far over the stack pointer a store counts as one to the stack.
+/// How far over the stack pointer the walk may store what it undoes.
 const STACK_ABOVE: u32 = 4096;
 
 /// What the prover needs of the machine.
@@ -82,11 +87,7 @@ pub(crate) enum Why {
     /// An instruction the interpreter does not know: the opcode (`0x0Fxx`
     /// for a two-byte one), and for a group the ModRM byte's `reg` field.
     Unknown(u32, u8),
-    /// A store that changes the stack, at the stack pointer or up to
-    /// `STACK_ABOVE` over it: a caller's variable, which may or may not be
-    /// used again.
-    StackStore,
-    /// A store that changes memory anywhere else.
+    /// A store that changes memory elsewhere than on the stack.
     Store,
     /// Not walked: at DISPATCH_LEVEL or above.
     Irql,
@@ -94,7 +95,8 @@ pub(crate) enum Why {
     Masked,
     /// Not walked: no thread runs, or the guest is stopping.
     NoThread,
-    /// A load from below the stack pointer of what the walk did not store.
+    /// A load from below the stack pointer of what the walk did not store,
+    /// or code that is there or that the walk changed.
     Stale,
     /// It came back to the same instruction, and never in the same state.
     Moved,
@@ -121,7 +123,6 @@ impl std::fmt::Display for Why {
             Self::Unmapped(a) => write!(f, "unmapped {a:08x}"),
             Self::Clock => f.write_str("rdtsc"),
             Self::Unknown(op, group) => write!(f, "opcode {op:02x}/{group}"),
-            Self::StackStore => f.write_str("stack-store"),
             Self::Store => f.write_str("store"),
             Self::Irql => f.write_str("irql"),
             Self::Masked => f.write_str("masked"),
@@ -196,9 +197,10 @@ fn not_ram(a: u32) -> Why {
 /// What the walk stored below the stack pointer need not be compared. It is
 /// empty at the start, and a load from there finds only what the walk stored
 /// before it: from the same state the same stores come first again. From the
-/// pointer up, a store must not change anything: Tiger Woods calls one small
+/// pointer up, every byte has to be as it was: Tiger Woods calls one small
 /// function twice in a row, where the registers are the same and only the
-/// return address differs.
+/// return address differs. The thread is held at the start, where nothing is
+/// changed, so whatever runs meanwhile sees the stack as it can be there.
 ///
 /// What is in the way otherwise is the error. It decides nothing: it is
 /// counted (`SpinCensus`).
@@ -248,6 +250,9 @@ struct Walk<'a> {
     /// The bytes stored below `top`, one entry an address, in address order
     /// (so two walks' stacks compare equal when they hold the same).
     below: Vec<(u32, u8)>,
+    /// The bytes changed from `top` up, one entry an address, in address
+    /// order: what is there at the start and what the walk stored last.
+    above: Vec<(u32, u8, u8)>,
 }
 
 impl<'a> Walk<'a> {
@@ -261,6 +266,7 @@ impl<'a> Walk<'a> {
             env,
             top: regs.gpr[reg::ESP],
             below: Vec::new(),
+            above: Vec::new(),
         }
     }
 
@@ -270,6 +276,7 @@ impl<'a> Walk<'a> {
         let used = |bit: usize| self.used.get() & 1 << bit != 0;
         (0..8).all(|i| self.r[i] == regs.gpr[i] || (i != reg::ESP && !used(i)))
             && (!used(FLAGS_BIT) || (self.fl ^ regs.eflags) & FLAGS == 0)
+            && self.above.iter().all(|&(_, was, is)| was == is)
     }
 
     /// A register (or the flags) is used.
@@ -296,9 +303,18 @@ impl<'a> Walk<'a> {
         a.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) < STACK_ROOM
     }
 
+    fn is_above(&self, a: u32) -> bool {
+        a.wrapping_sub(self.top) < STACK_ABOVE
+    }
+
     fn fetch8(&mut self) -> Result<u8, Why> {
         if self.eip.wrapping_sub(self.env.trap.0) < self.env.trap.1.wrapping_sub(self.env.trap.0) {
             return Err(Why::Kernel(self.eip.wrapping_sub(self.env.trap.0)));
+        }
+        // Code is read from RAM, so it may not be what the walk stored.
+        let changed = |at| self.above.binary_search_by_key(&at, |e| e.0).is_ok();
+        if self.is_below(self.eip) || changed(self.eip) {
+            return Err(Why::Stale);
         }
         let mut b = [0u8];
         (self.env.read)(self.eip, &mut b).then_some(()).ok_or(not_ram(self.eip))?;
@@ -327,9 +343,14 @@ impl<'a> Walk<'a> {
                 let i = self.below.binary_search_by_key(&at, |e| e.0).map_err(|_| Why::Stale)?;
                 self.below[i].1
             } else {
-                let mut b = [0u8];
-                (self.env.read)(at, &mut b).then_some(()).ok_or(not_ram(at))?;
-                b[0]
+                let stored = self.above.binary_search_by_key(&at, |e| e.0);
+                if let Ok(i) = stored {
+                    self.above[i].2
+                } else {
+                    let mut b = [0u8];
+                    (self.env.read)(at, &mut b).then_some(()).ok_or(not_ram(at))?;
+                    b[0]
+                }
             };
             v |= u32::from(b) << (8 * i);
         }
@@ -347,9 +368,14 @@ impl<'a> Walk<'a> {
                     Ok(i) => self.below[i].1 = b,
                     Err(i) => self.below.insert(i, (at, b)),
                 }
+            } else if self.is_above(at) {
+                match self.above.binary_search_by_key(&at, |e| e.0) {
+                    Ok(i) => self.above[i].2 = b,
+                    Err(_) if now[0] == b => {}
+                    Err(i) => self.above.insert(i, (at, now[0], b)),
+                }
             } else if now[0] != b {
-                let stack = at.wrapping_sub(self.top) < STACK_ABOVE;
-                return Err(if stack { Why::StackStore } else { Why::Store });
+                return Err(Why::Store);
             }
         }
         Ok(())
@@ -890,6 +916,109 @@ mod tests {
         assert!(Mem::new(&c).proves(&regs_at(CODE)));
     }
 
+    /// Direct3D's wait for a vertical blank, as Dead or Alive 3 has it: a
+    /// delay (a variable on the stack counted down) and a look at two counts
+    /// in memory, which are at DATA and DATA+4 here. The delay is at +0x20.
+    fn d3d_wait(delay: u32) -> Vec<u8> {
+        let mut c = vec![0xE8, 0x1B, 0, 0, 0, 0x8B, 0x15]; // top: call delay
+        c.extend(DATA.to_le_bytes()); // mov edx, [shown]
+        c.push(0xA1);
+        c.extend((DATA + 4).to_le_bytes()); // mov eax, [queued]
+        c.extend([0x2B, 0xC2, 0x83, 0xF8, 0x02, 0x73, 0xE9, 0xF4]); // sub eax, edx; cmp eax, 2; jae top; hlt
+        c.resize(0x20, 0x90);
+        c.extend([0x51, 0xC7, 0x04, 0x24]);
+        c.extend(delay.to_le_bytes()); // push ecx; mov dword [esp], delay
+        c.extend([0x8B, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24, 0x75, 0xF7, 0x59, 0xC3]); // again: mov eax, [esp]; dec eax; mov [esp], eax; jne again; pop ecx; ret
+        c
+    }
+
+    /// The states of a thread running `code` from its start, as the walk's
+    /// interpreter itself runs it, `n` instructions on.
+    fn run_to(m: &Mem, n: u32) -> Regs {
+        let read = |a: u32, buf: &mut [u8]| {
+            let m = m.0.borrow();
+            buf.copy_from_slice(&m[a as usize..a as usize + buf.len()]);
+            true
+        };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000) };
+        let start = regs_at(CODE);
+        let mut w = Walk::new(&start, &env);
+        for _ in 0..n {
+            w.step().expect("known instructions");
+        }
+        let (eip, gpr, eflags) = (w.eip, w.r, w.fl);
+        let stored: Vec<(u32, u8)> =
+            w.below.iter().copied().chain(w.above.iter().map(|e| (e.0, e.2))).collect();
+        for (a, b) in stored {
+            m.0.borrow_mut()[a as usize] = b;
+        }
+        let mut r = regs_at(eip);
+        r.gpr = gpr;
+        r.eflags = eflags;
+        r
+    }
+
+    #[test]
+    fn a_wait_with_a_delay_counted_on_the_stack_is_proven_from_anywhere_in_it() {
+        // A pass is 4 * 400 + 11 instructions. From the second one on, ECX
+        // holds what the delay leaves there.
+        for n in (1611..1611 * 2).step_by(37).chain(1611..1640) {
+            let m = Mem::new(&d3d_wait(400));
+            m.w32(DATA, 7); // shown
+            m.w32(DATA + 4, 9); // queued
+            let r = run_to(&m, n);
+            assert_eq!(m.walk(&r), Ok(()), "{n} instructions on, at +{:x}", r.eip - CODE);
+            // The vertical blank's handler counts: the loop leaves.
+            m.w32(DATA, 8);
+            assert!(!m.proves(&r), "{n} instructions on: the blank came");
+        }
+    }
+
+    #[test]
+    fn a_delay_that_ends_and_a_count_that_stays_on_the_stack_are_not_proven() {
+        // The delay alone, left for good (into HLT): a count down is work.
+        let m = Mem::new(&d3d_wait(400));
+        m.w32(DATA + 4, 1);
+        assert!(!m.proves(&run_to(&m, 100)), "nothing is queued: it goes on");
+        // Too long for the walk.
+        let m = Mem::new(&d3d_wait(4000));
+        m.w32(DATA + 4, 9);
+        assert!(!m.proves(&run_to(&m, 100)));
+        // A time-out: each pass counts a caller's variable down.
+        // top: add dword [esp+8], -1; jnz top; hlt
+        let c = [0x83, 0x44, 0x24, 0x08, 0xFF, 0x75, 0xF9, 0xF4];
+        let m = Mem::new(&c);
+        m.w32(0x8008, 1_000_000);
+        assert!(!m.proves(&regs_at(CODE)), "a time-out on the stack");
+        m.w32(0x8008, 5);
+        assert!(!m.proves(&regs_at(CODE)), "and one that runs out soon");
+    }
+
+    #[test]
+    fn a_store_the_walk_undoes_is_allowed_on_the_stack_alone() {
+        // top: xor dword [at], 1; jmp top. It is as it was every second time.
+        let flip = |at: u32| {
+            let mut c = vec![0x83, 0x35];
+            c.extend(at.to_le_bytes());
+            c.extend([0x01, 0xEB, 0xF7]);
+            Mem::new(&c).proves(&regs_at(CODE))
+        };
+        assert!(flip(0x8000) && flip(0x8000 + STACK_ABOVE - 4));
+        assert!(!flip(0x8000 + STACK_ABOVE), "past the stack's window");
+        assert!(!flip(DATA), "a variable that others may look at");
+    }
+
+    #[test]
+    fn code_on_the_stack_that_the_walk_stores_is_no_proof() {
+        // A loop on the stack whose first instruction turns its second, a
+        // NOP, into HLT: mov byte [0x8107], 0xF4; nop; jmp to the first.
+        let m = Mem::new(&[]);
+        let c = [0xC6, 0x05, 0x07, 0x81, 0, 0, 0xF4, 0x90, 0xEB, 0xF6];
+        m.0.borrow_mut()[0x8100..0x8100 + c.len()].copy_from_slice(&c);
+        let walk = m.walk(&regs_at(0x8100));
+        assert_eq!(walk, Err(Miss { why: Why::Stale, at: 0x8107 }));
+    }
+
     #[test]
     fn a_load_of_stack_the_walk_did_not_store_is_no_proof() {
         // mov eax, [esp-8]; jmp -6
@@ -936,13 +1065,13 @@ mod tests {
         assert_eq!(miss(&[0xFF, 0xC0]), (Why::Unknown(0xFF, 0), 0));
         // mov [DATA], eax
         assert_eq!(miss(&[&[0xA3], &data[..]].concat()), (Why::Store, 0));
-        // mov [esp+4], esp
-        assert_eq!(miss(&[0x89, 0x64, 0x24, 0x04]), (Why::StackStore, 0));
+        // add dword [esp+4], 1; jmp -7: it comes back, the stack does not
+        assert_eq!(miss(&[0x83, 0x44, 0x24, 0x04, 0x01, 0xEB, 0xF9]), (Why::Moved, 0));
         // mov eax, [esp-8]
         assert_eq!(miss(&[0x8B, 0x44, 0x24, 0xF8]), (Why::Stale, 0));
         // inc ecx; jmp -3
         assert_eq!(miss(&[0x41, 0xEB, 0xFD]), (Why::Moved, 0));
-        assert_eq!(miss(&[0x90; 600]), (Why::Long, 0));
+        assert_eq!(miss(&[0x90; 3000]), (Why::Long, 0));
         // nop; call [DATA], a kernel export: it ends at the call
         assert_eq!(miss(&[&[0x90, 0xFF, 0x15], &data[..]].concat()), (Why::Kernel(126), 1));
     }
@@ -963,10 +1092,10 @@ mod tests {
     fn straight_code_and_a_long_loop_are_not_proven() {
         // mov eax, 1; ret (to address 0: not RAM)
         assert!(!Mem::new(&[0xB8, 1, 0, 0, 0, 0xC3]).proves(&regs_at(CODE)));
-        // 600 NOPs and a jump back: over the walk's length
-        let mut c = vec![0x90; 600];
+        // more NOPs than the walk's length and a jump back
+        let mut c = vec![0x90; 3000];
         c.extend([0xE9]);
-        c.extend((-605i32).to_le_bytes());
+        c.extend((-3005i32).to_le_bytes());
         assert!(!Mem::new(&c).proves(&regs_at(CODE)));
     }
 
