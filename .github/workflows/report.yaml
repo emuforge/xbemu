@@ -1,4 +1,4 @@
-# After CI: its report on the release, a message in Discord, and the site with the new build.
+# After CI: its report on the release, and a message in Discord.
 name: Report
 on:
   workflow_run:
@@ -13,4 +13,3 @@ jobs:
     uses: emuforge/forge/.github/workflows/build-report.yml@main
     secrets:
       webhook: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
-      site: ${{ secrets.SITE_TOKEN }}
