@@ -1368,7 +1368,13 @@ impl Kernel {
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
-        if let Err(miss) = self.walk_here() {
+        let began = census_on().then(std::time::Instant::now);
+        let walk = self.walk_here();
+        if let Some(began) = began {
+            self.spin.census.looks += 1;
+            self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
+        }
+        if let Err(miss) = walk {
             if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
                 return false;
             }

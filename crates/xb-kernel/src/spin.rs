@@ -98,6 +98,8 @@ pub(crate) enum Why {
     /// A load from below the stack pointer of what the walk did not store,
     /// or code that is there or that the walk changed.
     Stale,
+    /// It uses a flag that an instruction before left undefined.
+    Undefined,
     /// It came back to the same instruction, and never in the same state.
     Moved,
     /// It did not come back within `MAX_STEPS`.
@@ -128,6 +130,7 @@ impl std::fmt::Display for Why {
             Self::Masked => f.write_str("masked"),
             Self::NoThread => f.write_str("no-thread"),
             Self::Stale => f.write_str("stale-stack"),
+            Self::Undefined => f.write_str("undefined-flag"),
             Self::Moved => f.write_str("moved"),
             Self::Long => f.write_str("long"),
         }
@@ -146,6 +149,10 @@ pub(crate) struct SpinCensus {
     pub proven: u32,
     /// The others: why, and where the walk ended or the thread was.
     pub misses: HashMap<(Why, u32), u32>,
+    /// Walks of the kernel's own (not the samples'), and how long they took.
+    pub looks: u32,
+    /// See `looks`.
+    pub look_ns: u64,
 }
 
 impl SpinCensus {
@@ -164,6 +171,7 @@ impl SpinCensus {
         let mut misses: Vec<_> = c.misses.into_iter().collect();
         misses.sort_unstable_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
         let mut line = format!("samples {} proven {}", c.samples, c.proven);
+        line.push_str(&format!(" looks {} in {} us", c.looks, c.look_ns / 1000));
         for ((why, at), n) in misses {
             line.push_str(&format!(" | {n} {why} @{at:08x}"));
         }
@@ -235,11 +243,43 @@ enum Rm {
 /// The flags' bit in `Walk::used` and `Walk::replaced`.
 const FLAGS_BIT: usize = 8;
 
+/// A flag's bit if it is set.
+fn flag(bit: u32, set: bool) -> u32 {
+    if set { bit } else { 0 }
+}
+
+/// ZF, SF and PF of a result.
+fn result_flags(res: u64, sign: u64) -> u32 {
+    flag(ZF, res == 0)
+        | flag(SF, res & sign != 0)
+        | flag(PF, (res as u8).count_ones().is_multiple_of(2))
+}
+
+/// The instructions the interpreter knows with 16-bit operands. Byte forms
+/// among them ignore the prefix, as on the processor.
+fn has_16_bit_form(op: u8) -> bool {
+    match op {
+        0x00..=0x3F => op & 7 < 6,
+        0x40..=0x4F | 0x80 | 0x81 | 0x83..=0x8B | 0x90 | 0xA0..=0xA3 | 0xA8 | 0xA9 => true,
+        0xB0..=0xBF | 0xC0 | 0xC1 | 0xC6 | 0xC7 | 0xD0..=0xD3 | 0xF6 | 0xF7 | 0xFE | 0xFF => true,
+        _ => false,
+    }
+}
+
 struct Walk<'a> {
     /// The registers: through `rd` and `wr`, which note what is used.
     r: [u32; 8],
     eip: u32,
     fl: u32,
+    /// The flags the last instructions left undefined: their bits in `fl`
+    /// mean nothing.
+    undef: u32,
+    /// An undefined flag was used.
+    used_undef: Cell<bool>,
+    /// The base of FS, and what the instruction's prefix adds to its
+    /// memory operand's address (that, or zero).
+    fs_base: u32,
+    seg: u32,
     /// What the walk used as it was at the start, and what it replaced
     /// before using it: a bit a register, and [`FLAGS_BIT`].
     used: Cell<u16>,
@@ -261,6 +301,10 @@ impl<'a> Walk<'a> {
             r: regs.gpr,
             eip: regs.eip,
             fl: regs.eflags,
+            undef: 0,
+            used_undef: Cell::new(false),
+            fs_base: regs.fs_base,
+            seg: 0,
             used: Cell::new(0),
             replaced: 0,
             env,
@@ -275,13 +319,36 @@ impl<'a> Walk<'a> {
     fn is_as_at_the_start(&self, regs: &Regs) -> bool {
         let used = |bit: usize| self.used.get() & 1 << bit != 0;
         (0..8).all(|i| self.r[i] == regs.gpr[i] || (i != reg::ESP && !used(i)))
-            && (!used(FLAGS_BIT) || (self.fl ^ regs.eflags) & FLAGS == 0)
+            && (!used(FLAGS_BIT) || ((self.fl ^ regs.eflags) | self.undef) & FLAGS == 0)
             && self.above.iter().all(|&(_, was, is)| was == is)
     }
 
     /// A register (or the flags) is used.
     fn note_use(&self, bit: usize) {
         self.used.set(self.used.get() | (1 << bit & !self.replaced));
+    }
+
+    /// Flags are read: they count as used and have to be defined.
+    fn read_flags(&self, flags: u32) {
+        self.note_use(FLAGS_BIT);
+        if self.undef & flags != 0 {
+            self.used_undef.set(true);
+        }
+    }
+
+    /// All flags get new values, but for `undef`, which have none.
+    fn new_flags(&mut self, fl: u32, undef: u32) {
+        self.note_replace(FLAGS_BIT);
+        self.fl = (self.fl & !FLAGS) | fl;
+        self.undef = undef;
+    }
+
+    /// Some flags (`of`) get new values, but for `undef` (of them), which
+    /// have none. The others stay.
+    fn change_flags(&mut self, of: u32, fl: u32, undef: u32) {
+        self.note_use(FLAGS_BIT);
+        self.fl = (self.fl & !of) | fl;
+        self.undef = (self.undef & !of) | undef;
     }
 
     /// A register (or the flags) gets a value that has nothing of its own.
@@ -328,6 +395,10 @@ impl<'a> Walk<'a> {
             v |= u32::from(self.fetch8()?) << (8 * i);
         }
         Ok(v)
+    }
+
+    fn fetch16(&mut self) -> Result<u32, Why> {
+        Ok(u32::from(self.fetch8()?) | u32::from(self.fetch8()?) << 8)
     }
 
     /// An 8-bit displacement or immediate, sign-extended.
@@ -423,36 +494,47 @@ impl<'a> Walk<'a> {
             2 => addr = addr.wrapping_add(self.fetch32()?),
             _ => {}
         }
-        Ok((regf, Rm::Mem(addr)))
+        Ok((regf, Rm::Mem(addr.wrapping_add(self.seg))))
     }
 
     fn get(&self, rm: Rm, bits: u32) -> Result<u32, Why> {
         match rm {
-            Rm::Reg(i) if bits == 8 => Ok(self.reg8(i)),
-            Rm::Reg(i) => Ok(self.rd(i)),
+            Rm::Reg(i) => Ok(self.get_reg(i, bits)),
             Rm::Mem(a) => self.load(a, bits / 8),
         }
     }
 
     fn set(&mut self, rm: Rm, bits: u32, v: u32) -> Result<(), Why> {
         match rm {
-            Rm::Reg(i) if bits == 8 => self.set_reg8(i, v),
-            Rm::Reg(i) => self.wr(i, v),
+            Rm::Reg(i) => self.set_reg(i, bits, v),
             Rm::Mem(a) => self.store(a, bits / 8, v)?,
         }
         Ok(())
     }
 
     fn get_reg(&self, i: usize, bits: u32) -> u32 {
-        if bits == 8 { self.reg8(i) } else { self.rd(i) }
+        match bits {
+            8 => self.reg8(i),
+            16 => self.rd(i) & 0xFFFF,
+            _ => self.rd(i),
+        }
     }
 
     fn set_reg(&mut self, i: usize, bits: u32, v: u32) {
-        if bits == 8 { self.set_reg8(i, v) } else { self.wr(i, v) }
+        match bits {
+            8 => self.set_reg8(i, v),
+            // The upper half stays: it counts as used.
+            16 => self.wr(i, (self.rd(i) & !0xFFFF) | (v & 0xFFFF)),
+            _ => self.wr(i, v),
+        }
     }
 
     fn imm(&mut self, bits: u32) -> Result<u32, Why> {
-        if bits == 8 { Ok(u32::from(self.fetch8()?)) } else { self.fetch32() }
+        match bits {
+            8 => Ok(u32::from(self.fetch8()?)),
+            16 => self.fetch16(),
+            _ => self.fetch32(),
+        }
     }
 
     fn push(&mut self, v: u32) -> Result<(), Why> {
@@ -470,14 +552,13 @@ impl<'a> Walk<'a> {
     /// ADC, SBB, AND, SUB, XOR, CMP): sets the flags, returns the result
     /// (which CMP's caller drops).
     fn alu(&mut self, kind: usize, a: u32, b: u32, bits: u32) -> u32 {
-        let mask = if bits == 8 { 0xFFu64 } else { 0xFFFF_FFFF };
+        let mask = (1u64 << bits) - 1;
         let sign = 1u64 << (bits - 1);
         let (a, b) = (u64::from(a) & mask, u64::from(b) & mask);
         let c = u64::from(self.fl & CF != 0);
         if matches!(kind, 2 | 3) {
-            self.note_use(FLAGS_BIT); // ADC and SBB add the carry
+            self.read_flags(CF); // ADC and SBB add the carry
         }
-        self.note_replace(FLAGS_BIT);
         let (res, cf, of) = match kind {
             0 | 2 => {
                 let s = a + b + if kind == 2 { c } else { 0 };
@@ -492,34 +573,152 @@ impl<'a> Walk<'a> {
             4 => (a & b, false, false),
             _ => (a ^ b, false, false),
         };
-        self.fl &= !FLAGS;
-        if cf {
-            self.fl |= CF;
-        }
-        if of {
-            self.fl |= OF;
-        }
-        self.result_flags(res, sign);
+        let fl = flag(CF, cf) | flag(OF, of) | result_flags(res, sign);
+        self.new_flags(fl, 0);
         res as u32
     }
 
-    /// ZF, SF and PF of a result.
-    fn result_flags(&mut self, res: u64, sign: u64) {
-        self.fl &= !(ZF | SF | PF);
-        if res == 0 {
-            self.fl |= ZF;
+    /// INC and DEC: they leave CF as it was before.
+    fn inc_dec(&mut self, down: bool, v: u32, bits: u32) -> u32 {
+        let (cf, undef) = (self.fl & CF, self.undef & CF);
+        self.note_use(FLAGS_BIT);
+        let v = self.alu(if down { 5 } else { 0 }, v, 1, bits);
+        self.fl = (self.fl & !CF) | cf;
+        self.undef |= undef;
+        v
+    }
+
+    /// The shifts and rotates of group 2 (ROL, ROR, RCL, RCR, SHL, SHR, SAL,
+    /// SAR). `None` for a count as large as the operand, which no title
+    /// needs and where the flags differ between processors, and for RCL and
+    /// RCR by more than 1.
+    fn shift(&mut self, kind: usize, v: u32, count: u32, bits: u32) -> Option<u32> {
+        let count = count & 31;
+        if count == 0 {
+            return Some(v); // nothing changes, the flags included
         }
-        if res & sign != 0 {
-            self.fl |= SF;
+        if count >= bits || (matches!(kind, 2 | 3) && count != 1) {
+            return None;
         }
-        if (res as u8).count_ones().is_multiple_of(2) {
-            self.fl |= PF;
+        let mask = ((1u64 << bits) - 1) as u32;
+        let bit = |v: u32, n: u32| v >> n & 1 != 0;
+        let top = bits - 1;
+        let (res, cf, of) = match kind {
+            0 => {
+                let r = (v << count | v >> (bits - count)) & mask;
+                (r, bit(r, 0), bit(r, top) != bit(r, 0))
+            }
+            1 => {
+                let r = (v >> count | v << (bits - count)) & mask;
+                (r, bit(r, top), bit(r, top) != bit(r, top - 1))
+            }
+            2 => {
+                self.read_flags(CF);
+                let r = (v << 1 | self.fl & CF) & mask;
+                (r, bit(v, top), bit(r, top) != bit(v, top))
+            }
+            3 => {
+                self.read_flags(CF);
+                let r = v >> 1 | (self.fl & CF) << top;
+                (r, bit(v, 0), bit(r, top) != bit(r, top - 1))
+            }
+            4 | 6 => {
+                let (r, cf) = ((v << count) & mask, bit(v, bits - count));
+                (r, cf, bit(r, top) != cf)
+            }
+            5 => (v >> count, bit(v, count - 1), bit(v, top)),
+            _ => {
+                let signed = ((v << (32 - bits)) as i32) >> (32 - bits);
+                ((signed >> count) as u32 & mask, bit(v, count - 1), false)
+            }
+        };
+        // OF is defined for a count of 1 alone.
+        let undef = if count == 1 { 0 } else { OF };
+        let fl = flag(CF, cf) | flag(OF, of);
+        if kind < 4 {
+            self.change_flags(CF | OF, fl, undef);
+        } else {
+            self.new_flags(fl | result_flags(u64::from(res), 1 << top), undef);
         }
+        Some(res)
+    }
+
+    /// SHLD and SHRD of 32-bit operands.
+    fn double_shift(&mut self, right: bool, v: u32, from: u32, count: u32) -> u32 {
+        let count = count & 31;
+        if count == 0 {
+            return v;
+        }
+        let (res, cf) = if right {
+            (v >> count | from << (32 - count), v >> (count - 1) & 1 != 0)
+        } else {
+            (v << count | from >> (32 - count), v >> (32 - count) & 1 != 0)
+        };
+        let of = (v ^ res) >> 31 != 0;
+        let fl = flag(CF, cf) | flag(OF, of) | result_flags(u64::from(res), 1 << 31);
+        self.new_flags(fl, if count == 1 { 0 } else { OF });
+        res
+    }
+
+    /// The flags of a multiplication: CF and OF say that the result needs
+    /// more than its low half, and the others are undefined.
+    fn mul_flags(&mut self, more: bool) {
+        self.new_flags(flag(CF, more) | flag(OF, more), SF | ZF | PF);
+    }
+
+    /// IMUL into one register.
+    fn imul(&mut self, a: u32, b: u32) -> u32 {
+        let full = i64::from(a as i32) * i64::from(b as i32);
+        self.mul_flags(full != i64::from(full as i32));
+        full as u32
+    }
+
+    /// MUL, IMUL, DIV and IDIV of group 3 (4 to 7) on EDX:EAX. `None` for a
+    /// division that raises an exception.
+    fn mul_div(&mut self, kind: usize, v: u32) -> Option<()> {
+        let eax = self.rd(reg::EAX);
+        let (low, high) = match kind {
+            4 => {
+                let full = u64::from(eax) * u64::from(v);
+                self.mul_flags(full >> 32 != 0);
+                (full as u32, (full >> 32) as u32)
+            }
+            5 => {
+                let full = i64::from(eax as i32) * i64::from(v as i32);
+                self.mul_flags(full != i64::from(full as i32));
+                (full as u32, (full >> 32) as u32)
+            }
+            _ => {
+                let n = u64::from(self.rd(reg::EDX)) << 32 | u64::from(eax);
+                let (q, r) = if kind == 6 {
+                    let d = u64::from(v);
+                    (u32::try_from(n.checked_div(d)?).ok()?, (n % d) as u32)
+                } else {
+                    let (n, d) = (n as i64, i64::from(v as i32));
+                    let q = i32::try_from(n.checked_div(d)?).ok()?;
+                    (q as u32, n.wrapping_rem(d) as u32)
+                };
+                self.new_flags(0, FLAGS);
+                (q, r)
+            }
+        };
+        self.wr(reg::EAX, low);
+        self.wr(reg::EDX, high);
+        Some(())
     }
 
     /// A condition code (the low four bits of Jcc and SETcc).
     fn cond(&self, cc: u8) -> bool {
-        self.note_use(FLAGS_BIT);
+        self.read_flags(match cc >> 1 {
+            0 => OF,
+            1 => CF,
+            2 => ZF,
+            3 => CF | ZF,
+            4 => SF,
+            5 => PF,
+            6 => SF | OF,
+            _ => ZF | SF | OF,
+        });
         let f = |b| self.fl & b != 0;
         let v = match cc >> 1 {
             0 => f(OF),
@@ -539,12 +738,33 @@ impl<'a> Walk<'a> {
     }
 
     /// One instruction; an error for one this interpreter does not know, a
-    /// store it does not allow or memory that is not RAM.
+    /// store it does not allow, memory that is not RAM or a flag that is not
+    /// defined.
     fn step(&mut self) -> Result<(), Why> {
-        let op = self.fetch8()?;
+        self.seg = 0;
+        self.instruction()?;
+        if self.used_undef.get() { Err(Why::Undefined) } else { Ok(()) }
+    }
+
+    fn instruction(&mut self) -> Result<(), Why> {
+        let mut op = self.fetch8()?;
+        // The prefixes: FS, and 16-bit operands for the instructions in
+        // `has_16_bit_form`. Each at most once, in either order.
+        let mut word = 32;
+        for _ in 0..2 {
+            match op {
+                0x64 if self.seg == 0 => self.seg = self.fs_base,
+                0x66 if word == 32 => word = 16,
+                _ => break,
+            }
+            op = self.fetch8()?;
+        }
         let unknown = |group: usize| Why::Unknown(u32::from(op), group as u8);
+        if word == 16 && !has_16_bit_form(op) {
+            return Err(Why::Unknown(0x6600 | u32::from(op), 0));
+        }
         // byte forms have bit 0 clear in every block used here
-        let bits = if op & 1 == 0 { 8 } else { 32 };
+        let bits = if op & 1 == 0 { 8 } else { word };
         match op {
             0x00..=0x3F if op & 7 < 6 => {
                 let kind = usize::from(op >> 3);
@@ -573,13 +793,9 @@ impl<'a> Walk<'a> {
                 }
             }
             0x40..=0x4F => {
-                // INC and DEC leave CF alone: it is still the one before
-                self.note_use(FLAGS_BIT);
                 let i = usize::from(op & 7);
-                let cf = self.fl & CF;
-                let v = self.alu(if op < 0x48 { 0 } else { 5 }, self.rd(i), 1, 32);
-                self.wr(i, v);
-                self.fl = (self.fl & !CF) | cf;
+                let v = self.inc_dec(op >= 0x48, self.get_reg(i, word), word);
+                self.set_reg(i, word, v);
             }
             0x50..=0x57 => self.push(self.rd(usize::from(op & 7)))?,
             0x58..=0x5F => {
@@ -593,6 +809,13 @@ impl<'a> Walk<'a> {
             0x6A => {
                 let v = self.fetch8s()?;
                 self.push(v)?;
+            }
+            0x69 | 0x6B => {
+                let (regf, rm) = self.modrm()?;
+                let a = self.get(rm, 32)?;
+                let b = if op == 0x6B { self.fetch8s()? } else { self.fetch32()? };
+                let v = self.imul(a, b);
+                self.wr(regf, v);
             }
             0x70..=0x7F => {
                 let rel = self.fetch8s()?;
@@ -612,6 +835,12 @@ impl<'a> Walk<'a> {
                 let (regf, rm) = self.modrm()?;
                 self.alu(4, self.get(rm, bits)?, self.get_reg(regf, bits), bits);
             }
+            0x86 | 0x87 => {
+                let (regf, rm) = self.modrm()?;
+                let (a, b) = (self.get(rm, bits)?, self.get_reg(regf, bits));
+                self.set(rm, bits, b)?;
+                self.set_reg(regf, bits, a);
+            }
             0x88 | 0x89 => {
                 let (regf, rm) = self.modrm()?;
                 self.set(rm, bits, self.get_reg(regf, bits))?;
@@ -624,17 +853,34 @@ impl<'a> Walk<'a> {
             0x8D => {
                 let (regf, rm) = self.modrm()?;
                 let Rm::Mem(a) = rm else { return Err(unknown(0)) };
+                if self.seg != 0 {
+                    return Err(unknown(0)); // its address has no segment
+                }
                 self.wr(regf, a);
             }
             0x90 => {}
+            0x91..=0x97 => {
+                let i = usize::from(op & 7);
+                let (a, b) = (self.rd(reg::EAX), self.rd(i));
+                self.wr(reg::EAX, b);
+                self.wr(i, a);
+            }
+            0x98 => {
+                let v = self.rd(reg::EAX) as i16 as u32;
+                self.wr(reg::EAX, v);
+            }
+            0x99 => {
+                let v = ((self.rd(reg::EAX) as i32) >> 31) as u32;
+                self.wr(reg::EDX, v);
+            }
             0xF3 => (self.fetch8()? == 0x90).then_some(()).ok_or(unknown(0))?, // PAUSE
             0xA0 | 0xA1 => {
-                let a = self.fetch32()?;
+                let a = self.fetch32()?.wrapping_add(self.seg);
                 let v = self.load(a, bits / 8)?;
                 self.set_reg(reg::EAX, bits, v);
             }
             0xA2 | 0xA3 => {
-                let a = self.fetch32()?;
+                let a = self.fetch32()?.wrapping_add(self.seg);
                 self.store(a, bits / 8, self.get_reg(reg::EAX, bits))?;
             }
             0xA8 | 0xA9 => {
@@ -646,8 +892,19 @@ impl<'a> Walk<'a> {
                 self.set_reg8(usize::from(op & 7), v);
             }
             0xB8..=0xBF => {
-                let v = self.fetch32()?;
-                self.wr(usize::from(op & 7), v);
+                let v = self.imm(word)?;
+                self.set_reg(usize::from(op & 7), word, v);
+            }
+            0xC0 | 0xC1 | 0xD0..=0xD3 => {
+                let (kind, rm) = self.modrm()?;
+                let v = self.get(rm, bits)?;
+                let count = match op {
+                    0xC0 | 0xC1 => u32::from(self.fetch8()?),
+                    0xD0 | 0xD1 => 1,
+                    _ => self.rd(reg::ECX) & 0xFF,
+                };
+                let v = self.shift(kind, v, count, bits).ok_or(unknown(kind))?;
+                self.set(rm, bits, v)?;
             }
             0xC2 | 0xC3 => {
                 let extra = if op == 0xC2 {
@@ -684,14 +941,40 @@ impl<'a> Walk<'a> {
             }
             0xF6 | 0xF7 => {
                 let (regf, rm) = self.modrm()?;
-                (regf == 0).then_some(()).ok_or(unknown(regf))?; // TEST
-                let b = self.imm(bits)?;
-                self.alu(4, self.get(rm, bits)?, b, bits);
-            }
-            0xFF => {
-                let (regf, rm) = self.modrm()?;
-                let v = self.get(rm, 32)?;
                 match regf {
+                    0 => {
+                        let b = self.imm(bits)?; // TEST
+                        self.alu(4, self.get(rm, bits)?, b, bits);
+                    }
+                    2 => {
+                        let v = !self.get(rm, bits)?;
+                        self.set(rm, bits, v)?;
+                    }
+                    3 => {
+                        let v = self.alu(5, 0, self.get(rm, bits)?, bits);
+                        self.set(rm, bits, v)?;
+                    }
+                    4..=7 if bits == 32 => {
+                        let v = self.get(rm, bits)?;
+                        self.mul_div(regf, v).ok_or(unknown(regf))?;
+                    }
+                    _ => return Err(unknown(regf)),
+                }
+            }
+            0xF5 => {
+                self.read_flags(CF);
+                self.change_flags(CF, (self.fl ^ CF) & CF, 0);
+            }
+            0xF8 | 0xF9 => self.change_flags(CF, flag(CF, op == 0xF9), 0),
+            0xFE | 0xFF => {
+                let (regf, rm) = self.modrm()?;
+                let v = self.get(rm, bits)?;
+                match regf {
+                    0 | 1 => {
+                        let v = self.inc_dec(regf == 1, v, bits);
+                        self.set(rm, bits, v)?;
+                    }
+                    _ if bits != 32 => return Err(unknown(regf)),
                     2 => {
                         self.push(self.eip)?;
                         self.eip = v;
@@ -705,6 +988,47 @@ impl<'a> Walk<'a> {
                 let op2 = self.fetch8()?;
                 match op2 {
                     0x31 => return Err(Why::Clock),
+                    0x40..=0x4F => {
+                        let (regf, rm) = self.modrm()?;
+                        let v = self.get(rm, 32)?;
+                        if self.cond(op2 & 15) {
+                            self.wr(regf, v);
+                        }
+                    }
+                    0xA3 | 0xBA => {
+                        // BT: the bit alone; BTS, BTR and BTC are not known,
+                        // nor is a bit number that moves a memory operand.
+                        let (regf, rm) = self.modrm()?;
+                        let known = if op2 == 0xBA { regf == 4 } else { matches!(rm, Rm::Reg(_)) };
+                        known
+                            .then_some(())
+                            .ok_or(Why::Unknown(0x0F00 | u32::from(op2), regf as u8))?;
+                        let v = self.get(rm, 32)?;
+                        let n = if op2 == 0xBA { u32::from(self.fetch8()?) } else { self.rd(regf) };
+                        let set = flag(CF, v >> (n & 31) & 1 != 0);
+                        self.change_flags(CF | OF | SF | PF, set, OF | SF | PF);
+                    }
+                    0xA4 | 0xA5 | 0xAC | 0xAD => {
+                        let (regf, rm) = self.modrm()?;
+                        let (v, from) = (self.get(rm, 32)?, self.rd(regf));
+                        let count = if op2 & 1 == 0 {
+                            u32::from(self.fetch8()?)
+                        } else {
+                            self.rd(reg::ECX)
+                        };
+                        let v = self.double_shift(op2 >= 0xAC, v, from, count);
+                        self.set(rm, 32, v)?;
+                    }
+                    0xAF => {
+                        let (regf, rm) = self.modrm()?;
+                        let v = self.imul(self.rd(regf), self.get(rm, 32)?);
+                        self.wr(regf, v);
+                    }
+                    0xC8..=0xCF => {
+                        let i = usize::from(op2 & 7);
+                        let v = self.rd(i).swap_bytes();
+                        self.wr(i, v);
+                    }
                     0x80..=0x8F => {
                         let rel = self.fetch32()?;
                         if self.cond(op2 & 15) {
@@ -1059,10 +1383,24 @@ mod tests {
         assert_eq!(miss(&[0xA1, 0x10, 0, 0, 0]), (Why::Unmapped(0x10), 0));
         // nop; rdtsc
         assert_eq!(miss(&[0x90, 0x0F, 0x31]), (Why::Clock, 1));
-        // cpuid, then F7 /2 (NOT) and FF /0 (INC) on EAX
+        // cpuid, rcl eax, 5, and a call with a 16-bit operand
         assert_eq!(miss(&[0x0F, 0xA2]), (Why::Unknown(0x0FA2, 0), 0));
-        assert_eq!(miss(&[0xF7, 0xD0]), (Why::Unknown(0xF7, 2), 0));
-        assert_eq!(miss(&[0xFF, 0xC0]), (Why::Unknown(0xFF, 0), 0));
+        assert_eq!(miss(&[0xC1, 0xD0, 0x05]), (Why::Unknown(0xC1, 2), 0));
+        assert_eq!(miss(&[0x66, 0xE8]), (Why::Unknown(0x66E8, 0), 0));
+        // a division by zero, and one whose result does not fit
+        assert_eq!(miss(&[0xF7, 0xF1]), (Why::Unknown(0xF7, 6), 0));
+        // mov edx, 1; mov ecx, 1; div ecx
+        let c = [0xBA, 1, 0, 0, 0, 0xB9, 1, 0, 0, 0, 0xF7, 0xF1];
+        assert_eq!(miss(&c), (Why::Unknown(0xF7, 6), 10));
+        // mul ecx; jz: ZF is not defined. After mul ecx, jc is.
+        assert_eq!(miss(&[0xF7, 0xE1, 0x74, 0xFC]), (Why::Undefined, 2));
+        assert_eq!(miss(&[0xF7, 0xE1, 0x72, 0xFC, 0x0F, 0xA2]).0, Why::Unknown(0x0FA2, 0));
+        // shl eax, 2; inc eax (it defines OF again); jo
+        assert_eq!(miss(&[0xC1, 0xE0, 0x02, 0x70, 0]), (Why::Undefined, 3));
+        assert_eq!(miss(&[0xC1, 0xE0, 0x02, 0x40, 0x70, 0, 0x0F, 0xA2]).1, 6);
+        // div leaves CF undefined, and inc does not define it
+        let c = [0xB9, 1, 0, 0, 0, 0xF7, 0xF1, 0x40, 0x72, 0];
+        assert_eq!(miss(&c), (Why::Undefined, 8));
         // mov [DATA], eax
         assert_eq!(miss(&[&[0xA3], &data[..]].concat()), (Why::Store, 0));
         // add dword [esp+4], 1; jmp -7: it comes back, the stack does not
@@ -1084,8 +1422,11 @@ mod tests {
         for _ in 0..2 {
             c.add(Err(Miss { why: Why::Clock, at: 0x10 }));
         }
-        assert_eq!(c.take_line(), "samples 4 proven 1 | 2 rdtsc @00000010 | 1 store @00000020");
-        assert_eq!(c.take_line(), "samples 0 proven 0");
+        assert_eq!(
+            c.take_line(),
+            "samples 4 proven 1 looks 0 in 0 us | 2 rdtsc @00000010 | 1 store @00000020"
+        );
+        assert_eq!(c.take_line(), "samples 0 proven 0 looks 0 in 0 us");
     }
 
     #[test]
@@ -1097,6 +1438,221 @@ mod tests {
         c.extend([0xE9]);
         c.extend((-3005i32).to_le_bytes());
         assert!(!Mem::new(&c).proves(&regs_at(CODE)));
+    }
+
+    #[test]
+    fn a_loop_that_comes_back_with_an_undefined_flag_it_uses_is_not_proven() {
+        // top: jz +0; mov eax, 0; mul ecx; jmp top, from a state with ZF
+        // clear. The first JZ uses the start's flag, and MUL leaves none.
+        let c = [0x74, 0x00, 0xB8, 0, 0, 0, 0, 0xF7, 0xE1, 0xEB, 0xF5];
+        let walk = Mem::new(&c).walk(&regs_at(CODE));
+        assert_eq!(walk, Err(Miss { why: Why::Undefined, at: CODE }));
+    }
+
+    #[test]
+    fn a_wait_that_reads_thread_data_through_fs_is_proven_until_it_changes() {
+        // top: mov eax, fs:[0x28]; cmp dword [eax], 0; jz top; hlt
+        let c = [0x64, 0xA1, 0x28, 0, 0, 0, 0x83, 0x38, 0x00, 0x74, 0xF5, 0xF4];
+        let m = Mem::new(&c);
+        m.w32(DATA + 0x128, DATA + 0x200);
+        let mut r = regs_at(CODE);
+        r.fs_base = DATA + 0x100;
+        assert!(m.proves(&r));
+        m.w32(DATA + 0x200, 1);
+        assert!(!m.proves(&r));
+    }
+
+    /// Each instruction that has no test of its own, with random operands,
+    /// as the host's processor runs it in KVM.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_instructions_do_what_the_processor_does() {
+        use std::sync::Arc;
+        use xb_cpu::{Cpu, Exit};
+        use xb_cpu_kvm::{KvmCpu, testing as t};
+        use xb_types::mem::PhysMem;
+
+        const ROUNDS: u32 = 300;
+        if let Err(why) = KvmCpu::probe() {
+            println!("note: KVM is not usable here ({why}); test skipped");
+            return;
+        }
+        let ram = xb_mem::Ram::new(t::RAM_SIZE).expect("guest RAM");
+        let mut cpu = KvmCpu::new(ram.fd(), ram.size()).expect("KVM vCPU");
+        let ram: Arc<dyn PhysMem> = Arc::new(ram);
+        let mut h = t::Harness::new(&mut cpu as &mut dyn Cpu, Arc::clone(&ram));
+
+        // (name, prefixes and opcode, the ModRM's reg field if it is fixed,
+        // immediate bytes). `None`: a register, and no ModRM at all for the
+        // forms with a register in the opcode, which are whole.
+        let mut forms: Vec<(String, Vec<u8>, Option<u8>, usize)> = Vec::new();
+        let mut add = |name: &str, op: &[u8], group: Option<u8>, imm: usize| {
+            forms.push((format!("{name} {op:02x?}/{group:?}"), op.to_vec(), group, imm));
+        };
+        for op in (0u8..0x40).filter(|op| op & 7 < 4) {
+            add("alu", &[op], None, 0);
+            if op & 1 == 1 {
+                add("alu 16", &[0x66, op], None, 0);
+            }
+        }
+        for g in 0..8u8 {
+            add("alu imm", &[0x80], Some(g), 1);
+            add("alu imm", &[0x81], Some(g), 4);
+            add("alu imm", &[0x83], Some(g), 1);
+            add("alu imm 16", &[0x66, 0x81], Some(g), 2);
+            add("alu imm 16", &[0x66, 0x83], Some(g), 1);
+            for op in [0xC0u8, 0xC1] {
+                add("shift imm", &[op], Some(g), 1);
+                add("shift 1", &[op + 0x10], Some(g), 0);
+                add("shift cl", &[op + 0x12], Some(g), 0);
+            }
+            add("shift imm 16", &[0x66, 0xC1], Some(g), 1);
+            add("shift 1 16", &[0x66, 0xD1], Some(g), 0);
+        }
+        for g in 2..4u8 {
+            add("not, neg", &[0xF6], Some(g), 0);
+            add("not, neg", &[0xF7], Some(g), 0);
+            add("not, neg 16", &[0x66, 0xF7], Some(g), 0);
+        }
+        for g in 4..8u8 {
+            add("mul, div", &[0xF7], Some(g), 0);
+        }
+        for g in 0..2u8 {
+            add("inc, dec", &[0xFE], Some(g), 0);
+            add("inc, dec", &[0xFF], Some(g), 0);
+            add("inc, dec 16", &[0x66, 0xFF], Some(g), 0);
+        }
+        add("test imm", &[0xF6], Some(0), 1);
+        add("test imm", &[0xF7], Some(0), 4);
+        add("test imm 16", &[0x66, 0xF7], Some(0), 2);
+        add("imul", &[0x69], None, 4);
+        add("imul", &[0x6B], None, 1);
+        add("imul", &[0x0F, 0xAF], None, 0);
+        add("mov imm 16", &[0x66, 0xC7], Some(0), 2);
+        for op in [0x84u8, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B] {
+            add("test, xchg, mov", &[op], None, 0);
+            if op & 1 == 1 {
+                add("test, xchg, mov 16", &[0x66, op], None, 0);
+            }
+        }
+        for cc in 0..16u8 {
+            add("cmov", &[0x0F, 0x40 + cc], None, 0);
+            add("set", &[0x0F, 0x90 + cc], Some(0), 0);
+        }
+        for op in [0xA4u8, 0xAC] {
+            add("double shift imm", &[0x0F, op], None, 1);
+            add("double shift cl", &[0x0F, op + 1], None, 0);
+        }
+        for op in [0xB6u8, 0xB7, 0xBE, 0xBF] {
+            add("movzx, movsx", &[0x0F, op], None, 0);
+        }
+        add("bt imm", &[0x0F, 0xBA], Some(4), 1);
+        let with_modrm = forms.len();
+        for i in (0..8u8).filter(|&i| i != 4) {
+            for op in [0x40u8, 0x48] {
+                forms.push((format!("inc, dec r{i}"), vec![op + i], None, 0));
+                forms.push((format!("inc, dec 16 r{i}"), vec![0x66, op + i], None, 0));
+            }
+            if i != 0 {
+                forms.push((format!("xchg eax, r{i}"), vec![0x90 + i], None, 0));
+            }
+            forms.push((format!("bswap r{i}"), vec![0x0F, 0xC8 + i], None, 0));
+            forms.push((format!("bt r{i}, r1"), vec![0x0F, 0xA3, 0xC8 + i], None, 0));
+            forms.push((format!("mov 16 r{i}"), vec![0x66, 0xB8 + i], None, 2));
+        }
+        for op in [0x98u8, 0x99, 0xF5, 0xF8, 0xF9] {
+            forms.push((format!("{op:02x}"), vec![op], None, 0));
+        }
+        for op in [0xA1u8, 0xA3] {
+            let at = [0x10, 0, 0, 0];
+            forms.push((format!("fs {op:02x}"), [&[0x64, op], &at[..]].concat(), None, 0));
+            forms.push((format!("fs 16 {op:02x}"), [&[0x66, 0x64, op], &at[..]].concat(), None, 0));
+        }
+
+        let mut x = 0x2545_F491u32;
+        let mut random = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut value = move || {
+            let (r, kind) = (random(), random() % 6);
+            match kind {
+                0 => [0, 1, u32::MAX, 0x8000_0000, 0x7FFF_FFFF, 0x80, 0xFF, 0x8000][r as usize % 8],
+                1 => r % 64,
+                2 => (r as i32 >> 24) as u32,
+                _ => r,
+            }
+        };
+        let (mut compared, mut never) = (0u32, Vec::new());
+        for (n, (name, op, group, imm)) in forms.iter().enumerate() {
+            let mut of_this = 0u32;
+            for round in 0..ROUNDS {
+                let mut ctx = h.context();
+                let top = ctx.regs.gpr[reg::ESP];
+                for i in (0..8).filter(|&i| i != reg::ESP) {
+                    ctx.regs.gpr[i] = value();
+                }
+                if round % 2 == 0 {
+                    // divisions that fit, also where the sign is extended
+                    ctx.regs.gpr[reg::EDX] = [0, u32::MAX, 1][value() as usize % 3];
+                }
+                ctx.regs.eflags |= value() & FLAGS;
+                ctx.regs.fs_base = top;
+                for at in (0..64).step_by(4) {
+                    ram.write_u32(top + at, value());
+                }
+                let mut code = op.clone();
+                if n < with_modrm {
+                    let regf = group.unwrap_or_else(|| [0, 1, 2, 3, 5, 6, 7][value() as usize % 7]);
+                    if value().is_multiple_of(2) {
+                        code.extend([0x44 | regf << 3, 0x24, (value() % 60) as u8]); // [esp+n]
+                    } else {
+                        let rm = [0, 1, 2, 3, 5, 6, 7][value() as usize % 7];
+                        code.push(0xC0 | regf << 3 | rm);
+                    }
+                }
+                for _ in 0..*imm {
+                    code.push(value() as u8);
+                }
+                let len = code.len() as u32;
+                code.push(0xE9); // jmp to the end of the run
+                code.extend(t::RETURN_VA.wrapping_sub(t::CODE_VA + len + 5).to_le_bytes());
+                h.load(&code);
+
+                let start = ctx.regs;
+                let read = |a: u32, buf: &mut [u8]| ram.read(a, buf);
+                let env = Env { read: &read, trap: (t::TRAP_VA, t::TRAP_VA + t::TRAP_LEN) };
+                let mut w = Walk::new(&start, &env);
+                if w.step().is_err() {
+                    continue; // not known, or an exception
+                }
+                let mut expected = [0u8; 64];
+                assert!(ram.read(top, &mut expected));
+                for &(at, _, is) in &w.above {
+                    if at - top < 64 {
+                        expected[(at - top) as usize] = is;
+                    }
+                }
+                let what = format!("{name}: {code:02x?} from {start:x?}");
+                assert_eq!(w.eip, t::CODE_VA + len, "{what}");
+                assert_eq!(h.run(&mut ctx), Exit::Trap, "{what}");
+                assert_eq!(w.r, ctx.regs.gpr, "{what}");
+                let defined = FLAGS & !w.undef;
+                assert_eq!(w.fl & defined, ctx.regs.eflags & defined, "flags: {what}");
+                let mut found = [0u8; 64];
+                assert!(ram.read(top, &mut found));
+                assert_eq!(expected, found, "memory: {what}");
+                of_this += 1;
+            }
+            compared += of_this;
+            if of_this < ROUNDS / 10 {
+                never.push(name.clone());
+            }
+        }
+        println!("{compared} cases of {} forms compared, too few of {never:?}", forms.len());
+        assert!(never.is_empty(), "hardly compared: {never:?}");
     }
 
     #[test]
