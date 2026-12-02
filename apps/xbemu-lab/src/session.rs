@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use crate::picture;
 use std::time::{Duration, Instant};
 
 use forge_lab::command::{Command, LONGEST_MS};
@@ -14,14 +16,10 @@ use forge_lab::route::{Recorder, Route, STAYS_MS, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xb_core::pad::{analog, button};
-use xb_core::{
-    Core, CoreConfig, CoreState, HeadlessSurface, NullSink, PORTS, PadState, Settings, thumbnail,
-};
+use xb_core::{Core, CoreConfig, CoreState, NullSink, PORTS, PadState, Settings};
 
 use crate::record::Record;
 
-/// The picture's size.
-const SIZE: (u32, u32) = (640, 480);
 /// Pictures further apart than this are different scenes.
 const NEW_SCENE: f64 = 12.0;
 /// Pictures closer than this are the same, for `settle`.
@@ -105,6 +103,9 @@ pub struct Session {
     /// What is known of the session so far.
     pub record: Record,
     scenes: Vec<Print>,
+    /// The title's picture as it was read last, and the window's picture made of it.
+    frame: Vec<u8>,
+    window: Vec<u8>,
     recorder: Recorder,
     /// The route as it was at each savestate.
     recorded: BTreeMap<String, Recorder>,
@@ -130,10 +131,9 @@ impl Session {
         let settings = Settings { host_performance: false, fast_disc: true, ..Settings::default() };
         let config = CoreConfig {
             disc: record.disc.clone(),
-            data_dir: folder.join(data),
-            settings: Some(settings),
-            cpu_override: None,
-            surface: Arc::new(HeadlessSurface),
+            hdd: folder.join(data).join("hdd"),
+            cache: folder.join(data).join("cache"),
+            settings,
             audio: Arc::new(NullSink::default()),
             pads_connected: 1,
         };
@@ -148,6 +148,8 @@ impl Session {
                     ran: Duration::ZERO,
                     record,
                     scenes: Vec::new(),
+                    frame: Vec::new(),
+                    window: Vec::new(),
                     recorder: Recorder::default(),
                     recorded: BTreeMap::new(),
                 })
@@ -167,7 +169,7 @@ impl Session {
 
     /// Stops the title, or lets it go on.
     pub fn pause(&self, paused: bool) {
-        self.core.set_menu_open(paused);
+        self.core.set_running(!paused);
     }
 
     /// Runs for `time` with `pad` on port 1. False once the title has ended.
@@ -176,43 +178,56 @@ impl Session {
         pads[0] = pad;
         let start = Instant::now();
         while self.running() && start.elapsed() < time {
-            self.state = self.core.frame(SIZE.0, SIZE.1, &pads).state;
+            self.state = self.core.step(&pads);
             std::thread::sleep(Duration::from_millis(8));
         }
         self.ran += start.elapsed();
         self.running()
     }
 
-    /// Takes a picture of the next frame. False if none came.
-    fn take(&mut self, path: &Path) -> bool {
-        let _ = std::fs::remove_file(path);
-        if !self.running() || !self.core.screenshot(path) {
+    /// Reads the title's picture now into the window's picture
+    /// ([`picture::window`]). False if it has shown none yet.
+    fn read(&mut self) -> bool {
+        if !self.running() {
             return false;
         }
-        let (start, mut last) = (Instant::now(), 0);
-        while start.elapsed() < Duration::from_millis(1500) {
-            if !self.run(Duration::from_millis(16), PadState::default()) {
-                return false;
+        match self.core.read_picture_now(&mut self.frame) {
+            Ok(Some(size)) => {
+                picture::window(&self.frame, size, &mut self.window);
+                true
             }
-            // Written once its size holds.
-            let size = std::fs::metadata(path).map_or(0, |m| m.len());
-            if size > 0 && size == last {
-                return true;
+            Ok(None) => false,
+            Err(why) => {
+                log::warn!(target: "core", "no picture: {why}");
+                false
             }
-            last = size;
         }
-        false
+    }
+
+    /// Writes the title's picture now to `path`, as a JPEG or a BMP. False
+    /// if there is none.
+    fn take(&mut self, path: &Path) -> bool {
+        let _ = std::fs::remove_file(path);
+        if !self.read() {
+            return false;
+        }
+        match picture::write(path, &self.window) {
+            Ok(()) => true,
+            Err(why) => {
+                log::warn!(target: "core", "{}: {why}", path.display());
+                false
+            }
+        }
     }
 
     /// The print of the title's picture now. Notes the first that is not
     /// blank, and each new scene.
     fn look(&mut self, keep: bool) -> Option<Print> {
-        let path = self.folder.join("now.bmp");
-        let taken = self.take(&path);
-        let bmp = std::fs::read(&path).ok().filter(|_| taken);
-        let _ = std::fs::remove_file(&path);
-        let small = thumbnail(&bmp?, 32, 24)?;
-        let print = Print::from_rgba(small.width, small.height, &small.rgba)?;
+        if !self.read() {
+            return None;
+        }
+        let small = picture::shrink(&self.window, picture::WINDOW, (32, 24));
+        let print = Print::from_rgba(32, 24, &small)?;
         if !print.is_blank() {
             self.record.first_picture.get_or_insert(self.ran.as_secs_f64());
             if self.scenes.iter().all(|s| s.distance(&print) > NEW_SCENE) {
@@ -285,7 +300,7 @@ impl Session {
             Command::Load(name) => {
                 let loaded = std::fs::read(self.state_file(name))
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| self.core.load_state(&bytes));
+                    .and_then(|bytes| self.core.load_state(&bytes, None));
                 if loaded.is_ok() {
                     // The route goes back too. A state of another session
                     // was reached in a way that is not known.
@@ -329,7 +344,7 @@ impl Session {
     fn prove(&mut self, time: Duration) -> Result<Control, String> {
         let here = self.core.save_state()?;
         let from_here = |session: &mut Self, held: &str| -> Result<Print, String> {
-            session.core.load_state(&here)?;
+            session.core.load_state(&here, None)?;
             session.run(time, pad_of(&[held]).unwrap_or_default());
             session.look(false).ok_or_else(|| "no picture".to_owned())
         };
@@ -340,7 +355,7 @@ impl Session {
                 prints.push(from_here(self, held)?);
             }
         }
-        self.core.load_state(&here)?;
+        self.core.load_state(&here, None)?;
         let control = Control::measure(&runs[0], &runs[1], &runs[2]).ok_or("too few runs")?;
         if control.proven() || !self.record.control.is_some_and(|c| c.proven()) {
             self.record.control = Some(control);
@@ -444,9 +459,7 @@ impl Session {
             CoreState::Running => (Outcome::Running, String::new()),
             CoreState::Relaunched(path) => (Outcome::Relaunched, path.clone()),
             CoreState::Fatal(why) => (Outcome::Fatal, why.clone()),
-            CoreState::Exited | CoreState::QuitRequested | CoreState::ResetRequested => {
-                (Outcome::Exited, String::new())
-            }
+            CoreState::Exited => (Outcome::Exited, String::new()),
         };
         self.record.outcome = outcome;
         self.record.why = why;

@@ -1,30 +1,35 @@
 //! The machine: boots a title from a disc image and runs it. This is the one
-//! API a front end uses; the standalone app and a libretro core are both thin
-//! shells over [`Core`].
+//! API a front end uses; the standalone app (on forge-app), the lab and a
+//! libretro core are thin layers over [`Core`].
 //!
-//! A front end supplies four things: a way to create the Vulkan surface
-//! ([`SurfaceProvider`]), an audio sink ([`AudioSink`]; [`ring_sink`] gives a
-//! ready-made one to drain from an audio callback), controller state each
-//! frame, and a data directory. Everything else, the in-game menu included,
-//! is the core's.
+//! A front end gives the core a disc image, the folders of the console's hard
+//! disk and of the renderer's caches, its settings, and where its sound goes
+//! ([`AudioSink`]). The console then runs by itself, on threads of its own.
+//! The front end hands it the controllers ([`Core::step`], which never
+//! waits), stops it and lets it go on ([`Core::set_running`]), and takes its
+//! pictures when the renderer says that there is a new one
+//! ([`Core::set_frame_waker`]):
 //!
 //! ```text
 //! let core = Core::boot(config)?;
-//! loop {                                  // the front end's render thread
-//!     let frame = core.frame(width, height, &pads);
-//!     match frame.state { CoreState::Running => {}, _ => break }
-//!     if !frame.presented { sleep a few ms }
+//! core.set_frame_waker(wake_my_thread);
+//! loop {                                    // woken by a picture, or by a timer
+//!     match core.step(&pads) { CoreState::Running => {}, _ => break }
+//!     core.shared_picture()? or core.read_picture(&mut pixels)?
 //! }
 //! core.shutdown();
 //! ```
 //!
+//! A picture is shared with the front end's GPU without a copy
+//! ([`Core::shared_picture`]), or read into memory ([`Core::read_picture`],
+//! and [`Core::read_picture_now`] for a front end that looks now and then).
+//! The menu, the window, slots and screenshots are the front end's.
+//!
 //! Inside, [`Core::boot`] starts the guest-CPU thread, which builds the
 //! machine (`guest`): the CPU backend, the kernel, the GPU, the APU and the
 //! register-level devices, joined by the bus and the platform (`bus`) and by
-//! the state all threads share (`machine`). [`Core::frame`] is the front
-//! end's side: the menu, the pads, the overlay, presenting, pause and
-//! settings. `README.md` has the invariants and the order of boot, pause and
-//! shutdown.
+//! the state all threads share (`machine`). `README.md` has the invariants
+//! and the order of boot, pause and shutdown.
 //!
 //! Titles boot one after another in a process: [`Core::shutdown`] and
 //! [`Core::boot`] again, of the same disc or another. The renderer and the
@@ -43,7 +48,6 @@ mod pacing;
 mod power;
 mod process;
 mod script;
-mod slots;
 mod state;
 
 use std::path::{Path, PathBuf};
@@ -53,26 +57,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use xb_devices::PadPorts;
-use xb_gpu::{Gpu, OverlayImage};
-use xb_menu::{Canvas, Capabilities, Menu, Outcome, Picture, Setting, SlotRow, Status, draw_hud};
+use xb_gpu::Gpu;
 
 pub use disc_info::{DiscInfo, disc_info};
 pub use process::before_exit;
-pub use slots::{STATE_SLOTS, SlotInfo, Thumbnail, age_text, thumbnail};
 pub use state::{StateInfo, info as state_info};
 pub use xb_apu::{
-    AudioSink, Channels, DrainSignal, NullSink, RingSink, RingSource, StreamSpec, ring_sink,
+    AudioSink, Channels, DrainSignal, NullSink, RingSink, RingSource, SAMPLE_RATE, StreamSpec,
+    ring_sink,
 };
-/// Where the renderer looks for the Vulkan library on macOS; a front end
-/// that creates the window's surface itself looks in the same order.
-#[cfg(target_os = "macos")]
-pub use xb_gpu::vulkan_libraries;
-pub use xb_gpu::{DrawStats, HeadlessSurface, SurfaceProvider, VkInstance, VkSurfaceKHR};
+pub use xb_gpu::{DrawStats, SharedPicture};
+#[cfg(unix)]
+pub use xb_gpu::{Shared as SharedPictures, SharedBuffer};
 pub use xb_types::pad::{self, PORTS, PadState, Rumble};
-pub use xb_types::settings::{Aspect, CpuBackend, Settings};
+pub use xb_types::settings::{CpuBackend, Settings};
 
 use machine::{Phase, Shared, lock};
-use script::{Event, Script};
+use script::Script;
 
 /// The environment variable holding a scripted session (see `script.rs` and
 /// `docs/development.md`).
@@ -93,19 +94,14 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 pub struct CoreConfig {
     /// The disc image to boot (`.cci`, `.iso`).
     pub disc: PathBuf,
-    /// Where the core keeps the console's hard disk (`hdd/`, with the EEPROM
-    /// beside it), shader caches (`cache/`) and the settings file
-    /// (`settings.txt`). Created if missing.
-    pub data_dir: PathBuf,
-    /// Settings to start with; `None` loads `data_dir/settings.txt` (or the
-    /// defaults when there is none). The core writes that file whenever the
-    /// menu changes a setting.
-    pub settings: Option<Settings>,
-    /// A CPU backend for this run only, whatever the settings say. It is not
-    /// saved: the settings file keeps the user's own choice.
-    pub cpu_override: Option<CpuBackend>,
-    /// Creates the window's Vulkan surface.
-    pub surface: Arc<dyn SurfaceProvider>,
+    /// The console's hard disk, for all titles: each title's saved games are
+    /// in it, and the EEPROM beside it. Made if missing.
+    pub hdd: PathBuf,
+    /// The renderer's shader caches. Made if missing.
+    pub cache: PathBuf,
+    /// The settings to boot with. The front end keeps them: the core writes
+    /// no file of them.
+    pub settings: Settings,
     /// Receives the console's audio.
     pub audio: Arc<dyn AudioSink>,
     /// Which controller ports have a pad plugged in at boot (bit n: port n).
@@ -124,17 +120,11 @@ impl std::fmt::Display for BootError {
 
 impl std::error::Error for BootError {}
 
-/// What the machine is doing, as of the last [`Core::frame`].
+/// What the machine is doing, as of the last [`Core::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreState {
-    /// The title is running (or paused under the menu).
+    /// The title is running (or stopped by the front end).
     Running,
-    /// The user chose Quit in the menu: the front end should shut down.
-    QuitRequested,
-    /// The user chose Reset in the menu: the front end should shut the core
-    /// down and boot the same disc again ([`Core::boot`], in the same
-    /// process).
-    ResetRequested,
     /// The title ended on its own (returned to the dashboard, rebooted).
     Exited,
     /// The title did nothing but restart, over and over, last into this
@@ -145,18 +135,8 @@ pub enum CoreState {
     Fatal(String),
 }
 
-/// The result of one [`Core::frame`] call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
-    /// A picture was drawn to the surface. When `false` nothing was ready and
-    /// the caller should wait a few milliseconds before calling again.
-    pub presented: bool,
-    /// The machine's state.
-    pub state: CoreState,
-}
-
 /// Facts about the running session, for a window title or a log line.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionInfo {
     /// The title's name from its executable.
     pub title: String,
@@ -164,8 +144,6 @@ pub struct SessionInfo {
     pub title_id: u32,
     /// The CPU backend in use (`"kvm"`, `"x64"`).
     pub cpu_backend: String,
-    /// Frames a second the title is presenting.
-    pub fps: f32,
 }
 
 /// Running totals, to measure a stretch of a session by their difference. A
@@ -178,14 +156,6 @@ pub struct Counters {
     pub guest_cpu_ns: u64,
     /// Times the title restarted into an executable, its own or another.
     pub restarts: u32,
-}
-
-/// What the overlay texture holds now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Overlay {
-    None,
-    Menu,
-    Hud(String),
 }
 
 /// Counter values at the last statistics line.
@@ -209,33 +179,15 @@ struct StatsMark {
     uneven: u64,
 }
 
-/// The front end thread's state: the menu, the overlay and the settings.
-struct Ui {
-    menu: Menu,
-    /// The settings as saved (the CPU choice is the user's, not a run's
-    /// override).
+/// The front end's side: the settings, pause, the pacing and the statistics.
+struct Front {
     settings: Settings,
     paused: bool,
-    /// A Quit, Reset or fatal condition, once seen: reported from then on.
+    /// A fatal or final condition, once seen: reported from then on.
     ended: Option<CoreState>,
-    overlay: Overlay,
-    overlay_size: (u32, u32),
-    pixels: Vec<u8>,
-    last_frame: Instant,
-    first_frame: Option<Instant>,
+    /// When the first step came, which the script counts from.
+    first_step: Option<Instant>,
     script: Script,
-    shots: Vec<PathBuf>,
-    /// The savestate slot the front end's keys save to and load from.
-    slot: usize,
-    /// A slot's picture to take once the menu is off the screen.
-    slot_shot: Option<PathBuf>,
-    /// A line to show for a moment: its text, and from when until when.
-    toast: Option<(String, Instant, Instant)>,
-    /// The slots page: the slot whose picture is loaded, and the picture
-    /// (`None`: it has none).
-    slot_picture: Option<(usize, Option<Thumbnail>)>,
-    /// When the menu's slot list was last read from the folder.
-    slots_at: Option<Instant>,
     /// Whether the frame-latency hold is taken, judged each second from
     /// the flips and vblanks since `pace_at`.
     pace: pacing::HoldPolicy,
@@ -243,17 +195,15 @@ struct Ui {
     pace_mark: (u64, u64),
     stats_at: Instant,
     stats: StatsMark,
-    presents: u64,
+    /// Pictures the front end took.
+    pictures: u64,
     shown: bool,
-    /// The title's frame rate when it last ran.
-    fps: f32,
 }
 
 /// A booted console.
 pub struct Core {
     shared: Arc<Shared>,
     pads: PadPorts,
-    data_dir: PathBuf,
     title: String,
     title_id: u32,
     cpu_backend: &'static str,
@@ -266,44 +216,10 @@ pub struct Core {
     /// The renderer's count of pictures shown when this boot began: it
     /// counts for the whole process.
     flips_base: u64,
-    ui: Mutex<Ui>,
+    booted_at: Instant,
+    front: Mutex<Front>,
     /// The hold on the host's performance profile (the setting).
     power: power::Power,
-}
-
-/// The slot a script's `save=` or `load=` names when it is a number.
-fn slot_of(path: &Path) -> Option<usize> {
-    path.to_str()?.parse().ok().filter(|&slot| slot < STATE_SLOTS)
-}
-
-/// The settings file in a data directory.
-fn settings_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("settings.txt")
-}
-
-/// The saved settings, or the defaults when there is no (readable) file.
-fn load_settings(data_dir: &Path) -> Settings {
-    match std::fs::read_to_string(settings_path(data_dir)) {
-        Ok(text) => Settings::from_text(&text),
-        Err(_) => Settings::default(),
-    }
-}
-
-fn save_settings(data_dir: &Path, settings: &Settings) {
-    let path = settings_path(data_dir);
-    match std::fs::write(&path, settings.to_text()) {
-        Ok(()) => log::debug!(target: "core", "settings saved to {}", path.display()),
-        Err(e) => log::warn!(target: "core", "settings not saved to {}: {e}", path.display()),
-    }
-}
-
-/// Which settings the machine cannot change while a title runs. The CPU
-/// backend is chosen at boot and a title reads the console's widescreen flag
-/// when it starts; the render scale reaches the renderer at once but takes
-/// effect when the title next creates or resets its Direct3D device, which
-/// for most titles is the next boot.
-fn capabilities() -> Capabilities {
-    Capabilities::all_live().next_boot(Setting::Cpu).next_boot(Setting::Widescreen)
 }
 
 /// What the menu says of the picture the title draws: its own shape, as its
@@ -320,27 +236,10 @@ const fn picture_note(title_wide: Option<bool>, console_wide: bool) -> &'static 
     }
 }
 
-/// The overlay's size for a window: whole multiples of the menu's logical
-/// 320x240 that fit the window's height (at least 640x480), as wide as the
-/// picture's shape under `aspect`, so the menu's pixels stay square.
-fn overlay_size(width: u32, height: u32, aspect: Aspect) -> (u32, u32) {
-    let scale = (height / xb_menu::LOGICAL_HEIGHT).clamp(2, 8);
-    let h = xb_menu::LOGICAL_HEIGHT * scale;
-    let w = match aspect {
-        Aspect::Standard => h * 4 / 3,
-        Aspect::Wide => h * 16 / 9,
-        Aspect::Stretch if height != 0 => {
-            (u64::from(h) * u64::from(width) / u64::from(height)).clamp(320, 8192) as u32
-        }
-        Aspect::Stretch => h * 4 / 3,
-    };
-    (w.max(xb_menu::LOGICAL_WIDTH * scale), h)
-}
-
 impl Core {
     /// Boots the disc image: opens it, loads the title, chooses the CPU
     /// backend, starts the devices and the guest. Returns once the guest is
-    /// running; the picture arrives through [`Core::frame`].
+    /// running.
     ///
     /// One title runs at a time in a process; after [`Core::shutdown`]
     /// another boots, or the same again, on the renderer and RAM the first
@@ -350,31 +249,21 @@ impl Core {
     /// The image cannot be read, has no bootable executable, or the host
     /// lacks something the core needs (a Vulkan device, a CPU backend).
     /// Another `Core` is running in this process; or this process's renderer
-    /// cannot take this title: it stopped ([`before_exit`], a lost device), the
-    /// title needs another amount of RAM than the first one booted, or the
-    /// surface provider needs other Vulkan instance extensions than the
-    /// first one's. Those boot in a new process.
+    /// cannot take this title: it stopped ([`before_exit`], a lost device), or
+    /// the title needs another amount of RAM than the first one booted.
+    /// Those boot in a new process.
     pub fn boot(config: CoreConfig) -> Result<Self, BootError> {
         let err = |what: &str, e: &dyn std::fmt::Display| BootError(format!("{what}: {e}"));
         // The machine's threads ask the host for their class as they start;
-        // this one presents the picture (`Core::frame` runs on it).
+        // this one is the front end's.
         host::install();
         xb_types::thread::pacing();
-        let data_dir = config.data_dir;
-        let hdd_root = data_dir.join("hdd");
-        let cache_dir = data_dir.join("cache");
-        for dir in [&hdd_root, &cache_dir] {
+        for dir in [&config.hdd, &config.cache] {
             std::fs::create_dir_all(dir)
                 .map_err(|e| err(&format!("cannot create {}", dir.display()), &e))?;
         }
-        log::debug!(target: "core", "data directory {}", data_dir.display());
-
-        let settings = config.settings.unwrap_or_else(|| load_settings(&data_dir));
-        let mut boot_settings = settings.clone();
-        if let Some(cpu) = config.cpu_override {
-            log::debug!(target: "core", "cpu: {cpu:?} for this run (the saved choice is {:?})", settings.cpu);
-            boot_settings.cpu = cpu;
-        }
+        log::debug!(target: "core", "hard disk {}, caches {}", config.hdd.display(), config.cache.display());
+        let settings = config.settings;
 
         let disc = xb_formats::disc::open(&config.disc)
             .map_err(|e| err(&format!("cannot open {}", config.disc.display()), &e))?;
@@ -388,10 +277,9 @@ impl Core {
         let build = guest::Build {
             disc: disc.source,
             ram,
-            settings: boot_settings,
-            hdd_root,
-            cache_dir,
-            surface: config.surface,
+            settings: settings.clone(),
+            hdd_root: config.hdd,
+            cache_dir: config.cache,
             audio: config.audio,
             pads: pads.clone(),
         };
@@ -437,45 +325,33 @@ impl Core {
         let mut core = Self {
             power,
             flips_base: gpu.flips,
+            booted_at: now,
             claim: Mutex::new(Some(claim)),
             shared: booted.shared,
             pads,
-            data_dir,
             title: booted.title,
             title_id: booted.title_id,
             cpu_backend: booted.cpu_backend,
             console_widescreen: settings.widescreen,
             guest: Mutex::new(Some(thread)),
-            ui: Mutex::new(Ui {
-                menu: Menu::new(settings.clone(), capabilities()),
+            front: Mutex::new(Front {
                 settings,
                 paused: false,
                 ended: None,
-                overlay: Overlay::None,
-                overlay_size: (0, 0),
-                pixels: Vec::new(),
-                last_frame: now,
-                first_frame: None,
+                first_step: None,
                 script,
-                shots: Vec::new(),
-                slot: 0,
-                slot_shot: None,
-                toast: None,
-                slot_picture: None,
-                slots_at: None,
                 pace: pacing::HoldPolicy::default(),
                 pace_at: now,
                 // The renderer counts for the process: from here, for this boot.
                 pace_mark: (gpu.flips, gpu.vblanks),
                 stats_at: now,
                 stats: StatsMark::default(),
-                presents: 0,
+                pictures: 0,
                 shown: false,
-                fps: 0.0,
             }),
         };
         let mark = core.stats_mark(0);
-        core.ui.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).stats = mark;
+        core.front.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).stats = mark;
         Ok(core)
     }
 
@@ -484,7 +360,7 @@ impl Core {
     }
 
     /// Pauses the guest (the menu opened) or lets it go on.
-    fn set_paused(&self, ui: &mut Ui, paused: bool) {
+    fn set_paused(&self, ui: &mut Front, paused: bool) {
         if ui.paused == paused {
             return;
         }
@@ -535,8 +411,8 @@ impl Core {
     }
 
     /// Makes `new` the settings in effect: applied where they can be while
-    /// the title runs, and saved.
-    fn apply_settings(&self, ui: &mut Ui, new: Settings) {
+    /// the title runs.
+    fn apply_settings(&self, ui: &mut Front, new: Settings) {
         let old = std::mem::replace(&mut ui.settings, new.clone());
         if old == new {
             return;
@@ -545,8 +421,6 @@ impl Core {
         // First: a restart reads them for the APU and the drives it makes.
         *lock(&self.shared.settings) = new.clone();
         self.gpu().apply_settings(&new);
-        // The frame rate is the core's overlay, not the presenter's.
-        self.gpu().set_show_fps(false);
         if old.render_scale != new.render_scale {
             // The renderer makes everything again from guest memory, which
             // the guest must not be writing meanwhile.
@@ -571,60 +445,6 @@ impl Core {
         if old.host_performance != new.host_performance {
             self.power.set(new.host_performance);
         }
-        if old.volume != new.volume
-            && let Some(apu) = self.shared.apu()
-        {
-            apu.set_volume(f32::from(new.volume) / 100.0);
-        }
-        save_settings(&self.data_dir, &new);
-    }
-
-    /// Brings the overlay texture up to date with the menu and the HUD.
-    fn update_overlay(&self, ui: &mut Ui, width: u32, height: u32, fps: f32) {
-        let presenter = self.gpu().presenter();
-        let size = overlay_size(width, height, ui.settings.aspect);
-        let want = if ui.menu.is_open() {
-            Overlay::Menu
-        } else if let Some((text, _, _)) =
-            ui.toast.as_ref().filter(|(_, from, until)| (*from..*until).contains(&Instant::now()))
-        {
-            Overlay::Hud(text.clone())
-        } else if ui.settings.show_fps {
-            Overlay::Hud(format!("{fps:.0} FPS"))
-        } else {
-            Overlay::None
-        };
-        let resized = size != ui.overlay_size;
-        let redraw = match &want {
-            Overlay::None => false,
-            Overlay::Menu => ui.menu.is_dirty() || resized || ui.overlay != Overlay::Menu,
-            Overlay::Hud(_) => resized || ui.overlay != want,
-        };
-        if redraw {
-            ui.overlay_size = size;
-            ui.pixels.resize(size.0 as usize * size.1 as usize * 4, 0);
-            let Some(mut canvas) = Canvas::new(&mut ui.pixels, size.0, size.1) else { return };
-            match &want {
-                Overlay::Menu => {
-                    let picture = ui
-                        .slot_picture
-                        .as_ref()
-                        .and_then(|(_, p)| p.as_ref())
-                        .map(|t| Picture { width: t.width, height: t.height, rgba: &t.rgba });
-                    ui.menu.render_with(&mut canvas, picture);
-                }
-                Overlay::Hud(text) => draw_hud(&mut canvas, text),
-                Overlay::None => {}
-            }
-            presenter.set_overlay(Some(OverlayImage {
-                width: size.0,
-                height: size.1,
-                rgba: &ui.pixels,
-            }));
-        } else if want == Overlay::None && ui.overlay != Overlay::None {
-            presenter.set_overlay(None);
-        }
-        ui.overlay = want;
     }
 
     /// The counters the statistics line is the difference of. Write
@@ -654,14 +474,14 @@ impl Core {
     }
 
     /// The statistics line, every few seconds.
-    fn log_stats(&self, ui: &mut Ui, now: Instant) {
+    fn log_stats(&self, ui: &mut Front, now: Instant) {
         let dt = now.duration_since(ui.stats_at);
         if dt < STATS_EVERY {
             return;
         }
         ui.stats_at = now;
         let gpu = self.gpu().stats();
-        let mark = self.stats_mark(ui.presents);
+        let mark = self.stats_mark(ui.pictures);
         let last = std::mem::replace(&mut ui.stats, mark);
         let s = dt.as_secs_f64();
         // (saturating: a savestate loaded since the last line puts the
@@ -706,7 +526,7 @@ impl Core {
 
     /// The machine's state for the front end; a fatal condition is logged in
     /// full the first time it is seen.
-    fn state(&self, ui: &mut Ui) -> CoreState {
+    fn state(&self, ui: &mut Front) -> CoreState {
         if let Some(ended) = &ui.ended {
             return ended.clone();
         }
@@ -730,186 +550,130 @@ impl Core {
         ended.unwrap_or(CoreState::Running)
     }
 
-    /// Call once per display frame on the thread that owns the window's
-    /// surface, with the window's size in pixels and the state of the four
-    /// controller ports. Feeds input to the title, runs the in-game menu
-    /// (which may pause the title and hide input from it), and presents the
-    /// picture with the menu over it. Blocks for about one frame at most.
-    pub fn frame(&self, width: u32, height: u32, pads: &[PadState; PORTS]) -> Frame {
-        let ui = &mut *lock(&self.ui);
+    /// **Hands the title what the four controller ports hold,** and says how
+    /// the machine is. Call it as often as the controllers are read: at
+    /// least once a frame of the title's video mode, and when the renderer
+    /// woke the front end. It never waits.
+    pub fn step(&self, pads: &[PadState; PORTS]) -> CoreState {
+        let ui = &mut *lock(&self.front);
         let now = Instant::now();
-        let dt = now.duration_since(ui.last_frame);
-        ui.last_frame = now;
-        let first = *ui.first_frame.get_or_insert(now);
-
+        let first = *ui.first_step.get_or_insert(now);
         let mut pads = *pads;
-        let events = ui.script.advance(now - first, ui.settings.menu_combo, &mut pads[0]);
-        for event in events {
-            match event {
-                Event::Menu => {
-                    let open = !ui.menu.is_open();
-                    self.open_menu(ui, open);
-                }
-                Event::Shot(path) => {
-                    self.take_screenshot(ui, &path);
-                }
-                Event::Plug(port, plugged) => {
-                    log::debug!(target: "core", "controller port {}: {} (script)", port + 1,
-                        if plugged { "plugged in" } else { "unplugged" });
-                    self.pads.set_connected(port, plugged);
-                }
-                // A number in place of a path is a slot, as a key saves it.
-                Event::Save(path) if slot_of(&path).is_some() => {
-                    let _ = self.save_slot_in(ui, slot_of(&path).unwrap_or(0));
-                }
-                Event::Load(path) if slot_of(&path).is_some() => {
-                    let _ = self.load_slot_in(ui, slot_of(&path).unwrap_or(0));
-                }
-                Event::Save(path) => {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    // To a path: the state carries the disk's files itself.
-                    let saved = self
-                        .state_job(ui, state::StateJob::Save(None, tx), &rx)
-                        .and_then(|s| std::fs::write(&path, s.bytes).map_err(|e| e.to_string()));
-                    if let Err(why) = saved {
-                        log::warn!(target: "core", "no state saved to {}: {why}", path.display());
-                    }
-                }
-                Event::Load(path) => {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let loaded = std::fs::read(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| {
-                            let store = Some(self.disk_store());
-                            self.state_job(ui, state::StateJob::Load(b, store, tx), &rx)
-                        })
-                        .map(drop);
-                    if let Err(why) = loaded {
-                        log::warn!(target: "core", "no state loaded from {}: {why}", path.display());
-                    }
-                }
-                Event::Quit => ui.ended = Some(CoreState::QuitRequested),
-            }
-        }
-
-        // While the guest is paused nothing is flipped; the menu keeps showing
-        // the rate the title ran at.
-        if !ui.paused {
-            ui.fps = self.gpu().presenter().frame_stats().fps;
-        }
-        let fps = ui.fps;
-        let title_wide = self.gpu().title_wide();
-        ui.menu.set_status(&Status {
-            cpu_backend: self.cpu_backend,
-            gpu: "Vulkan",
-            title: &self.title,
-            game: picture_note(title_wide, self.console_widescreen),
-            fps,
-        });
-        match ui.menu.update(dt, &pads) {
-            Outcome::None => {}
-            Outcome::Opened => {
-                log::debug!(target: "core", "menu opened");
-                self.set_paused(ui, true);
-            }
-            Outcome::Closed => {
-                log::debug!(target: "core", "menu closed");
-                self.set_paused(ui, false);
-            }
-            Outcome::SettingsChanged(settings) => self.apply_settings(ui, settings),
-            Outcome::SaveSlot(slot) => {
-                // The menu has closed: the title goes on, and the picture
-                // is the game's.
-                self.set_paused(ui, false);
-                ui.slot = slot;
-                let _ = self.save_slot_in(ui, slot);
-            }
-            Outcome::LoadSlot(slot) => {
-                self.set_paused(ui, false);
-                ui.slot = slot;
-                let _ = self.load_slot_in(ui, slot);
-            }
-            Outcome::ResetRequested => {
-                log::debug!(target: "core", "reset chosen in the menu");
-                ui.ended = Some(CoreState::ResetRequested);
-            }
-            Outcome::QuitRequested => {
-                log::debug!(target: "core", "quit chosen in the menu");
-                ui.ended = Some(CoreState::QuitRequested);
-            }
+        for (port, plugged) in ui.script.advance(now - first, &mut pads[0]) {
+            log::debug!(target: "core", "controller port {}: {} (script)", port + 1,
+                if plugged { "plugged in" } else { "unplugged" });
+            self.pads.set_connected(port, plugged);
         }
         for (port, pad) in pads.iter().enumerate() {
-            self.pads.set_pad(port, &ui.menu.filter_pad(*pad));
+            self.pads.set_pad(port, pad);
         }
-
-        self.update_slots_page(ui, Instant::now());
-        self.update_overlay(ui, width, height, fps);
-        let presented = self.gpu().presenter().present(width, height);
-        if presented {
-            ui.presents += 1;
-            // (the presenter may still show the last boot's picture)
-            if !ui.shown
-                && self.gpu().presenter().shown()
-                && self.gpu().stats().flips > self.flips_base
-            {
-                ui.shown = true;
-                log::debug!(target: "core", "the title's first frame is on screen ({:.1} s after the first present call)",
-                    (now - first).as_secs_f64());
-            }
-        }
-        if !ui.menu.is_open()
-            && ui.overlay != Overlay::Menu
-            && let Some(picture) = ui.slot_shot.take()
-        {
-            self.take_screenshot(ui, &picture);
-        }
-        self.finish_screenshots(ui);
         self.update_pacing(ui, now);
         self.log_stats(ui, now);
-        Frame { presented, state: self.state(ui) }
+        self.state(ui)
     }
 
-    fn open_menu(&self, ui: &mut Ui, open: bool) {
-        if ui.menu.is_open() == open {
-            return;
-        }
-        if open {
-            ui.menu.open();
-            log::debug!(target: "core", "menu opened (by the front end)");
-        } else {
-            ui.menu.close();
-            log::debug!(target: "core", "menu closed (by the front end)");
-        }
-        self.set_paused(ui, open);
+    /// **Stops the title, or lets it go on:** the guest CPU, the renderer and
+    /// the sound stand still while it is stopped (a menu is open, a state is
+    /// written). Guest time does not pass.
+    pub fn set_running(&self, running: bool) {
+        let ui = &mut *lock(&self.front);
+        self.set_paused(ui, !running);
     }
 
-    fn take_screenshot(&self, ui: &mut Ui, path: &Path) -> bool {
-        let gpu = self.gpu();
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if !gpu.presenter().screenshot(path) {
-            log::warn!(target: "core", "screenshot: {} cannot be used as a path", path.display());
-            return false;
-        }
-        ui.shots.push(path.to_owned());
-        true
+    /// **What is called when the renderer has a new picture,** from its own
+    /// threads, with no lock of the GPU held: a front end that waits for
+    /// pictures wakes there. It must return at once.
+    pub fn set_frame_waker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.gpu().set_frame_waker(Some(wake));
     }
 
-    /// Logs how the screenshots asked for ended.
-    fn finish_screenshots(&self, ui: &mut Ui) {
-        let presenter = self.gpu().presenter();
-        ui.shots.retain(|path| match presenter.screenshot_result(path) {
-            None => true,
-            Some(Ok(())) => {
-                log::info!(target: "core", "screenshot saved to {}", path.display());
-                false
-            }
-            Some(Err(why)) => {
-                log::warn!(target: "core", "screenshot {} failed: {why}", path.display());
-                false
-            }
-        });
+    /// The device and driver UUIDs of the renderer's GPU, when it can share
+    /// pictures (`VkPhysicalDeviceIDProperties`).
+    #[must_use]
+    pub fn gpu_uuids(&self) -> Option<([u8; 16], [u8; 16])> {
+        self.gpu().uuids()
+    }
+
+    /// Turns sharing pictures with the front end's GPU on or off
+    /// ([`Core::shared_picture`]). Off frees the buffers, which the front
+    /// end must no longer use.
+    ///
+    /// # Errors
+    /// On: the GPU cannot share, and why.
+    #[cfg(unix)]
+    pub fn share_pictures(&self, on: bool) -> Result<(), String> {
+        self.gpu().share_pictures(on)
+    }
+
+    /// **The new picture, in a buffer that the front end shares,** never
+    /// copied: or nothing for "the same as before". The protocol of the
+    /// buffers is `xb_gpu::share`'s.
+    ///
+    /// # Errors
+    /// The renderer could not make it.
+    #[cfg(unix)]
+    pub fn shared_picture(&self) -> Result<SharedPictures, String> {
+        let shared = self.gpu().shared_picture()?;
+        if shared.picture.is_some() {
+            self.took_picture();
+        }
+        Ok(shared)
+    }
+
+    /// **The picture through memory:** RGBA rows from the top, without gaps,
+    /// one call late (each call starts the next), or `None` when the call
+    /// before started none.
+    ///
+    /// # Errors
+    /// The renderer could not make it.
+    pub fn read_picture(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
+        let size = self.gpu().read_picture(into)?;
+        if size.is_some() {
+            self.took_picture();
+        }
+        Ok(size)
+    }
+
+    /// The picture shown now, read at once: for a front end that looks now
+    /// and then, such as the lab. `None` before the title showed one.
+    ///
+    /// # Errors
+    /// The renderer could not make it.
+    pub fn read_picture_now(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
+        self.gpu().read_picture_now(into)
+    }
+
+    /// Counts a picture the front end took, and logs the title's first.
+    fn took_picture(&self) {
+        let ui = &mut *lock(&self.front);
+        ui.pictures += 1;
+        if !ui.shown && self.gpu().stats().flips > self.flips_base {
+            ui.shown = true;
+            log::debug!(target: "core", "the title's first frame is shown ({:.1} s after the boot)",
+                self.booted_at.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Whether the title draws 16:9, as its Direct3D presentation flags say;
+    /// `None` before it says.
+    #[must_use]
+    pub fn title_wide(&self) -> Option<bool> {
+        self.gpu().title_wide()
+    }
+
+    /// What a menu says of the running title: the CPU backend, and the shape
+    /// that it draws.
+    #[must_use]
+    pub fn about(&self) -> String {
+        let backend = match self.cpu_backend {
+            "kvm" => "KVM",
+            "x64" => "translator",
+            other => other,
+        };
+        match picture_note(self.title_wide(), self.console_widescreen) {
+            "" => backend.to_owned(),
+            note => format!("{backend}, {note}"),
+        }
     }
 
     /// Tells the core a host controller for `port` (0 to 3) came or went.
@@ -939,51 +703,23 @@ impl Core {
     }
 
     /// The rumble motor speeds the title last set for `port`. Zero while the
-    /// title is paused.
+    /// title is stopped.
     #[must_use]
     pub fn rumble(&self, port: usize) -> Rumble {
-        if lock(&self.ui).paused { Rumble::default() } else { self.pads.rumble(port) }
-    }
-
-    /// Opens or closes the in-game menu, for a front end's own key or
-    /// button (the standalone app: F1 and a gamepad's Guide button). This is
-    /// how the menu opens unless [`Settings::menu_combo`] names a combo.
-    pub fn set_menu_open(&self, open: bool) {
-        self.open_menu(&mut lock(&self.ui), open);
-    }
-
-    /// Whether the in-game menu is open (the pad closes it too, with Resume,
-    /// B or Start, so a front end's hotkey asks before it toggles).
-    #[must_use]
-    pub fn menu_open(&self) -> bool {
-        lock(&self.ui).menu.is_open()
-    }
-
-    /// Saves a picture of the window as the next [`Core::frame`] draws it
-    /// (the title's frame with the overlay) to `path`: a JPEG if the name
-    /// ends in `.jpg`, else a 32-bit BMP. The result is logged. Returns
-    /// `false` if the request could not be made.
-    pub fn screenshot(&self, path: &Path) -> bool {
-        self.take_screenshot(&mut lock(&self.ui), path)
-    }
-
-    /// The window's surface was lost or replaced: the next frame creates the
-    /// swapchain again through the [`SurfaceProvider`].
-    pub fn surface_changed(&self) {
-        self.gpu().presenter().reset_surface();
+        if lock(&self.front).paused { Rumble::default() } else { self.pads.rumble(port) }
     }
 
     /// The settings in effect.
     #[must_use]
     pub fn settings(&self) -> Settings {
-        lock(&self.ui).settings.clone()
+        lock(&self.front).settings.clone()
     }
 
-    /// Replaces the settings (a front end's own options interface). Applied
-    /// at once where possible and saved.
+    /// Replaces the settings, applied at once where they can be while the
+    /// title runs. The CPU backend and the widescreen flag are taken at the
+    /// next boot.
     pub fn set_settings(&self, settings: Settings) {
-        let ui = &mut *lock(&self.ui);
-        ui.menu.set_settings(settings.clone());
+        let ui = &mut *lock(&self.front);
         self.apply_settings(ui, settings);
     }
 
@@ -994,145 +730,66 @@ impl Core {
             title: self.title.clone(),
             title_id: self.title_id,
             cpu_backend: self.cpu_backend.to_owned(),
-            fps: self.gpu().presenter().frame_stats().fps,
         }
     }
 
     /// The whole machine as bytes: a savestate, which [`Core::load_state`]
     /// puts back while this title runs (in this session or a later one).
-    /// The title is paused for it and goes on afterwards. The shape a
+    /// The title is stopped for it and goes on afterwards. The shape a
     /// libretro core's `retro_serialize` needs. The bytes stand alone: they
     /// hold the files of the title's cache partitions too, which can be
     /// hundreds of megabytes (a slot keeps those beside it instead,
-    /// [`Core::save_slot`]).
+    /// [`Core::save_state_into`]).
     ///
     /// # Errors
     /// The title has ended, or part of the machine did not stop in time;
     /// nothing has changed then.
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.state_job(&mut lock(&self.ui), state::StateJob::Save(None, tx), &rx).map(|s| s.bytes)
+        self.state_job(&mut lock(&self.front), state::StateJob::Save(None, tx), &rx)
+            .map(|s| s.bytes)
     }
 
-    /// Puts a state of this title back ([`Core::save_state`]'s bytes, or a
-    /// slot's file while the slots' store has its hard disk files). The
-    /// title's cache partitions become the state's; its saved games stay as
-    /// they are, and the log says when they differ from the state's.
+    /// A savestate whose hard disk files are kept in `files`, once each, by
+    /// the names of their hashes: it gives the state, and the names of the
+    /// files there that it needs. A front end keeps the files that any of
+    /// its states needs.
+    ///
+    /// # Errors
+    /// As [`Core::save_state`], or a file could not be kept.
+    pub fn save_state_into(&self, files: &Path) -> Result<(Vec<u8>, Vec<String>), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = state::StateJob::Save(Some(files.to_owned()), tx);
+        let saved = self.state_job(&mut lock(&self.front), job, &rx)?;
+        let names = saved.disk.iter().map(xb_kernel::disk_hash_name).collect();
+        Ok((saved.bytes, names))
+    }
+
+    /// Puts a state of this title back: [`Core::save_state`]'s bytes, or
+    /// [`Core::save_state_into`]'s with the files it kept. The title's cache
+    /// partitions become the state's; its saved games stay as they are, and
+    /// the log says when they differ from the state's.
     ///
     /// # Errors
     /// The bytes are not a state of the running title on this RAM size, are
     /// cut short, of a newer build or from before states held the hard
-    /// disk, or name hard disk files that are neither in them nor in the
-    /// store: nothing has changed. Or a section
-    /// did not load, which leaves the machine unusable: the text says so,
-    /// and [`Core::frame`] reports the title as it then is.
-    pub fn load_state(&self, bytes: &[u8]) -> Result<(), String> {
+    /// disk, or name hard disk files that are neither in them nor in
+    /// `files`: nothing has changed. Or a section did not load, which leaves
+    /// the machine unusable: the text says so, and [`Core::step`] reports the
+    /// title as it then is.
+    pub fn load_state(&self, bytes: &[u8], files: Option<&Path>) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = state::StateJob::Load(bytes.to_vec(), Some(self.disk_store()), tx);
-        self.state_job(&mut lock(&self.ui), job, &rx).map(drop)
-    }
-
-    /// Where the slots of the running title keep their hard disk files.
-    fn disk_store(&self) -> PathBuf {
-        slots::store(&self.data_dir, self.title_id)
-    }
-
-    /// The savestate slot [`Core::save_slot`] and [`Core::load_slot`] use
-    /// when a front end's keys ask (0 to [`STATE_SLOTS`] - 1).
-    #[must_use]
-    pub fn state_slot(&self) -> usize {
-        lock(&self.ui).slot
-    }
-
-    /// Chooses the slot, and says so on screen for a moment.
-    pub fn set_state_slot(&self, slot: usize) {
-        let ui = &mut *lock(&self.ui);
-        ui.slot = slot.min(STATE_SLOTS - 1);
-        let used = slots::list(&self.data_dir, self.title_id)[ui.slot].used;
-        Self::toast(ui, format!("Slot {}{}", ui.slot, if used { "" } else { " (empty)" }), 0);
-    }
-
-    /// What each slot of the running title holds.
-    #[must_use]
-    pub fn state_slots(&self) -> Vec<SlotInfo> {
-        slots::list(&self.data_dir, self.title_id)
-    }
-
-    /// Saves a state into `slot` and takes its picture at the next frame
-    /// shown without the menu.
-    ///
-    /// # Errors
-    /// As [`Core::save_state`], or the file could not be written.
-    pub fn save_slot(&self, slot: usize) -> Result<(), String> {
-        self.save_slot_in(&mut lock(&self.ui), slot)
-    }
-
-    /// Loads the state in `slot`.
-    ///
-    /// # Errors
-    /// The slot is empty, or as [`Core::load_state`].
-    pub fn load_slot(&self, slot: usize) -> Result<(), String> {
-        self.load_slot_in(&mut lock(&self.ui), slot)
-    }
-
-    fn save_slot_in(&self, ui: &mut Ui, slot: usize) -> Result<(), String> {
-        let slot = slot.min(STATE_SLOTS - 1);
-        let (path, picture) = slots::paths(&self.data_dir, self.title_id, slot);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let store = self.disk_store();
-        let job = state::StateJob::Save(Some(store.clone()), tx);
-        let saved = self.state_job(ui, job, &rx).and_then(|s| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let job = state::StateJob::Load(bytes.to_vec(), files.map(Path::to_owned), tx);
+        self.state_job(&mut lock(&self.front), job, &rx).map(|differ| {
+            for line in differ {
+                log::info!(target: "core", "state: the saved games differ: {line}");
             }
-            std::fs::write(&path, s.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            slots::keep(&path, &store, &s.disk);
-            Ok(())
-        });
-        match &saved {
-            Ok(()) => {
-                log::info!(target: "core", "state saved to slot {slot} ({})", path.display());
-                ui.slot_shot = Some(picture);
-                // After the picture: it must not be in it.
-                Self::toast(ui, format!("Saved to slot {slot}"), 250);
-            }
-            Err(why) => {
-                log::warn!(target: "core", "slot {slot} not saved: {why}");
-                Self::toast(ui, format!("Slot {slot} not saved"), 0);
-            }
-        }
-        saved
-    }
-
-    fn load_slot_in(&self, ui: &mut Ui, slot: usize) -> Result<(), String> {
-        let slot = slot.min(STATE_SLOTS - 1);
-        let (path, _) = slots::paths(&self.data_dir, self.title_id, slot);
-        let loaded = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let job = state::StateJob::Load(bytes, Some(self.disk_store()), tx);
-                self.state_job(ui, job, &rx)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("the slot is empty".into()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        };
-        match &loaded {
-            Ok(saves) => {
-                log::info!(target: "core", "state loaded from slot {slot}");
-                let note = if saves.is_empty() { "" } else { " (saved games differ)" };
-                Self::toast(ui, format!("Loaded slot {slot}{note}"), 0);
-            }
-            Err(why) => {
-                log::warn!(target: "core", "slot {slot} not loaded: {why}");
-                Self::toast(ui, format!("Slot {slot}: {why}"), 0);
-            }
-        }
-        loaded.map(drop)
+        })
     }
 
     /// Once a second: whether the title keeps its rate, and with that
     /// whether the frame-latency hold is taken (`pacing.rs`).
-    fn update_pacing(&self, ui: &mut Ui, now: Instant) {
+    fn update_pacing(&self, ui: &mut Front, now: Instant) {
         let dt = now.duration_since(ui.pace_at).as_secs_f64();
         if dt < 1.0 {
             return;
@@ -1168,43 +825,11 @@ impl Core {
         }
     }
 
-    /// Keeps the menu's slots page told: what each slot holds (read from
-    /// the folder now and then while the page is up) and the highlighted
-    /// slot's picture, scaled once when the highlight moves.
-    fn update_slots_page(&self, ui: &mut Ui, now: Instant) {
-        let Some(slot) = ui.menu.shown_slot() else {
-            ui.slot_picture = None;
-            ui.slots_at = None;
-            return;
-        };
-        if ui.slots_at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
-            ui.slots_at = Some(now);
-            let labels: Vec<(bool, String)> = slots::list(&self.data_dir, self.title_id)
-                .iter()
-                .map(|s| (s.used, age_text(s.age_secs)))
-                .collect();
-            let rows: Vec<SlotRow<'_>> =
-                labels.iter().map(|(used, label)| SlotRow { used: *used, label }).collect();
-            ui.menu.set_slots(&rows);
-        }
-        if ui.slot_picture.as_ref().is_none_or(|(of, _)| *of != slot) {
-            let (_, picture) = slots::paths(&self.data_dir, self.title_id, slot);
-            let thumb = std::fs::read(picture).ok().and_then(|bmp| thumbnail(&bmp, 480, 360));
-            ui.slot_picture = Some((slot, thumb));
-        }
-    }
-
-    /// Shows `text` for two seconds, starting `after_ms` from now.
-    fn toast(ui: &mut Ui, text: String, after_ms: u64) {
-        let from = Instant::now() + Duration::from_millis(after_ms);
-        ui.toast = Some((text, from, from + Duration::from_secs(2)));
-    }
-
     /// Hands the guest-CPU thread a savestate job at a pause and waits for
     /// its answer.
     fn state_job<T>(
         &self,
-        ui: &mut Ui,
+        ui: &mut Front,
         job: state::StateJob,
         answer: &std::sync::mpsc::Receiver<Result<T, String>>,
     ) -> Result<T, String> {
@@ -1248,9 +873,8 @@ impl Core {
         self.gpu().stats().draws
     }
 
-    /// Stops the guest, saves the shader caches and settings, and releases
-    /// the devices. Call before the window is destroyed. Another title can
-    /// boot afterwards, or the same one again.
+    /// Stops the guest and releases the devices, and the renderer's caches
+    /// are saved. Another title can boot afterwards, or the same one again.
     pub fn shutdown(self) {
         self.stop();
     }
@@ -1289,8 +913,8 @@ impl Core {
             }
         }
         self.pads.stop_rumble();
+        self.gpu().set_frame_waker(None);
         let gpu = self.gpu();
-        gpu.presenter().set_overlay(None);
         let stats = gpu.stats();
         log::debug!(target: "core", "video: {} frames rendered, {} flipped, {} presents, {} vblanks (in this process)",
             stats.frames, stats.flips, stats.presents, stats.vblanks);
@@ -1302,7 +926,6 @@ impl Core {
         // The title ends in the renderer, its caches are saved, and the
         // renderer, RAM and write tracking are as a new process has them.
         drop(lock(&self.claim).take());
-        save_settings(&self.data_dir, &lock(&self.ui).settings);
         log::debug!(target: "core", "shut down");
     }
 }
@@ -1348,29 +971,6 @@ mod tests {
         assert_eq!(picture_note(Some(true), false), "draws 16:9");
         assert_eq!(picture_note(Some(false), false), "draws 4:3");
         assert_eq!(picture_note(Some(false), true), "draws 4:3, ignores widescreen");
-    }
-
-    #[test]
-    fn the_overlay_is_a_whole_multiple_of_the_menu_in_the_picture_s_shape() {
-        assert_eq!(overlay_size(640, 480, Aspect::Standard), (640, 480));
-        assert_eq!(overlay_size(1920, 1080, Aspect::Standard), (1280, 960));
-        assert_eq!(overlay_size(1920, 1080, Aspect::Wide), (1706, 960));
-        assert_eq!(overlay_size(1920, 1080, Aspect::Stretch), (1706, 960));
-        // A window smaller than the menu still gets a whole menu.
-        assert_eq!(overlay_size(100, 50, Aspect::Standard), (640, 480));
-        assert_eq!(overlay_size(0, 0, Aspect::Stretch), (640, 480));
-    }
-
-    #[test]
-    fn saved_settings_come_back_and_a_missing_file_gives_the_defaults() {
-        let dir = std::env::temp_dir().join(format!("xb-core-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(load_settings(&dir), Settings::default());
-        std::fs::create_dir_all(&dir).expect("a temporary directory");
-        let s = Settings { render_scale: 2, show_fps: true, volume: 30, ..Settings::default() };
-        save_settings(&dir, &s);
-        assert_eq!(load_settings(&dir), s);
-        std::fs::remove_dir_all(&dir).expect("cleaning up");
     }
 
     #[test]

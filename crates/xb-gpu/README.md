@@ -12,17 +12,18 @@ push-buffer renderer as vendored C (Vulkan).
 - The renderer, `vendor/xbased-hle` (C), built by `build.rs`, and its host
   interface `host.h`, implemented in `src/ffi.rs` and forwarded to the
   machine through the `GpuHost` trait (`src/host.rs`).
-- Presentation: the picture letterboxed into the front end's window with the
-  core's RGBA overlay composited over it (`Presenter`, `src/present.rs`).
-  The drawing is the vendored presenter's.
-- The picture for a front end that draws it itself (`src/share.rs`): one
+- The picture for the front end, which draws it itself (`src/share.rs`): one
   compute pass over the newest front frame, with FXAA when it is on and the
   display's gamma ramp, into buffers that the front end's OpenGL imports
   (`Gpu::shared_picture`, exported as file descriptors) or into memory the
   host reads (`Gpu::read_picture`, one call late, and
   `Gpu::read_picture_now`), and the waker that says when there may be a new
   one (`Gpu::set_frame_waker`). The pass is Rust (ash) on the renderer's
-  device and queue.
+  device and queue. This is how the app and the lab take pictures.
+- The old presenter (`Presenter`, `src/present.rs`, the vendored
+  `vk/swapchain.c`): the picture letterboxed into a window of its own with an
+  RGBA overlay over it. No front end uses it since the app moved to forge-app,
+  and it is to be removed; `xb-core` makes the `Gpu` without a surface.
 
 `docs/hw/nv2a-front.md` describes the register front end and the host
 interface. `vendor/xbased-hle/README.md` and `PATCHES.md` describe the
@@ -47,8 +48,9 @@ vendored code.
   and every C symbol Rust exports. No other module declares `extern`.
 - The display's gamma ramp is applied by whatever takes the frames (the
   presenter, or the pass of `src/share.rs`), never baked into them.
-- A front end uses either the presenter or the pictures of `src/share.rs`,
-  not both: each holds and gives back the display's slots on its own.
+- A front end uses either the old presenter or the pictures of
+  `src/share.rs`, not both: each holds and gives back the display's slots on
+  its own. `xb-core` uses only the second.
 - `mmio_read`, `mmio_write` and the `hle_host_*` functions do not allocate.
   The only lock on those paths is the one around evaluating the interrupt
   line (as in the C), and the DAC palette's on its byte writes.
@@ -106,8 +108,8 @@ cargo test -p xb-gpu
   OpenGL would and reads the same bytes. It runs on the device the renderer
   picks (`XBASED_GPU=N` for another); on one that cannot share (llvmpipe) it
   says so and checks the pixels alone.
-- `examples/window.rs` (not run automatically): a window with the presenter
-  and a test overlay, no game.
+- `examples/window.rs` (not run automatically): a window with the old
+  presenter and a test overlay, no game. It goes with the presenter.
   `cargo run -p xb-gpu --example window -- --seconds 5 --resize --shot /tmp/shot.bmp`
 
 Renderer debug switches are environment variables: the vendored C's own

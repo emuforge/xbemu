@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 mod live;
+mod picture;
 mod record;
 mod session;
 

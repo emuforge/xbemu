@@ -48,10 +48,11 @@ Set by the project's owner; these outrank convenience.
   [ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md)**
   say what every core has to have. `docs/status.md` lists those xbemu does not
   keep yet.
-- **The core owns the menu** and keeps it simple (KISS): gamepad navigation,
-  one screen. It is for standalone use. When a front end is in charge
-  (`--core`, the C API or libretro; none is built yet), the menu is off and the
-  front end controls the settings.
+- **The menu is forge-app's,** as for every emuforge emulator: the standalone
+  app (`apps/xbemu`) is forge-app with a thin layer over `xb-core`, and the core
+  has no menu, window, slots or settings file. When a front end is in charge
+  (`--core`, the C API or libretro; none is built yet), it controls the
+  settings.
 - **emuforge's own interface is the standard.** libretro is a shared adapter on
   it, and no crate here has code for libretro.
 - **One binary for each platform.** How it is started decides the mode, and no
@@ -98,7 +99,7 @@ A crate MUST NOT depend on a crate in a higher layer.
 | Layer | Crates |
 |---|---|
 | L0 | `xb-types`, `xb-formats`, `xb-testkit` (tests only) |
-| L1 | `xb-cpu` (interface), `xb-mem`, `xb-fs`, `xb-menu` |
+| L1 | `xb-cpu` (interface), `xb-mem`, `xb-fs` |
 | L2 | `xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp`, `xb-kernel`, `xb-devices`, `xb-gpu`, `xb-apu` |
 | L3 | `xb-core` |
 | apps | `apps/xbemu`, `apps/xbemu-lab` |
@@ -111,9 +112,8 @@ implements the trait.
 
 - **`unsafe`** is allowed only in `xb-mem`, `xb-cpu-kvm`, `xb-cpu-x64`,
   `xb-cpu-interp` (its code generator, `src/jit`, alone), `xb-gpu`,
-  `xb-apu`, `xb-core`, the app's `surface.rs` (creating the Vulkan
-  surface) and its `pads/macos` module (the GameController and Core Haptics
-  frameworks). Every other crate has `#![forbid(unsafe_code)]`. Every `unsafe` block MUST have a `// SAFETY:`
+  `xb-apu` and `xb-core`. Every other crate has `#![forbid(unsafe_code)]`, the
+  app (`apps/xbemu`) included. Every `unsafe` block MUST have a `// SAFETY:`
   comment and every `unsafe fn` a `# Safety` section.
 - **C code** exists only as vendored libraries under `vendor/` (the GPU
   renderer and the APU), each behind one crate. New C glue MUST NOT be added
@@ -140,10 +140,12 @@ implements the trait.
 
 Rules that outlive any one change. Breaking one needs the owner's word.
 
-- **Front ends are thin.** The core owns the menu, settings, savestates,
-  pacing and scripted input (`XBEMU_SCRIPT`); a front end supplies a Vulkan
-  surface through a callback, pad state, an audio sink and a data directory,
-  and nothing else. No front end may need SDL or reach past `xb-core`.
+- **Front ends are thin.** The core owns the machine, its savestates, pacing
+  and scripted input (`XBEMU_SCRIPT`); a front end supplies the disc, the
+  folders of the hard disk and the caches, the settings, pad state and an audio
+  sink, and takes the pictures (`Core::shared_picture`, `Core::read_picture`).
+  The menu, the window, slots and screenshots are the front end's: forge-app's
+  in the standalone app. No front end may need SDL or reach past `xb-core`.
 - **The savestate interface is bytes** (`Core::save_state`,
   `Core::load_state`); slots, pictures and keys are built on it.
 - **Savestates stay readable.** Each section has a version
@@ -170,8 +172,8 @@ Rules that outlive any one change. Breaking one needs the owner's word.
 - **A title forge blocks is never run**, and its files are left alone like
   all of the operator's.
 - **A setting applies while a title runs** unless the console or the
-  machine makes that impossible; one that needs a restart says so in the
-  menu.
+  machine makes that impossible; one that needs the console turned on
+  again says so in the menu (`Setting::at_reset`).
 - **Changes to vendored C** are small, sit inside `#if defined(XBEMU_HOST)`,
   are marked `xbemu:` in the source and are listed in that directory's
   `PATCHES.md` with what they change and why. Without the define the file

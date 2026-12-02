@@ -16,7 +16,7 @@ level those libraries use it. There is no BIOS, no boot ROM and no dashboard.
 | GPU | the vendored renderer's decoder and Vulkan back end | talks to the machine only through the host interface in `xb-gpu` |
 | APU | audio frames (voice processor, DSP) | reads and writes guest RAM by physical address |
 | I/O workers | slow file and disc reads | complete requests back to the guest CPU thread |
-| front end | window, input, audio output | calls the `xb-core` API; the thread that calls `Core::frame` is the presenting thread |
+| front end | window, input, audio output | calls the `xb-core` API, which never blocks it; in the standalone app this is forge-app's event loop thread, and there is no thread of the app's own that emulates |
 
 Other threads reach the guest CPU thread in two ways only: asserting an
 interrupt line (`xb_types::irq::IrqHub`), or queueing work and kicking the CPU
@@ -87,8 +87,8 @@ Guest physical `0xE000_0000` to `0xE040_5000` is reserved by the KVM backend
 
 `Settings::cpu` chooses: `auto` prefers KVM and falls back to the translator.
 On a host with neither, `auto` and `translator` both mean the interpreter.
-A front end can override the choice for one run (`CoreConfig::cpu_override`)
-without changing what is saved.
+The front end gives the settings at boot, so a run can use another backend
+without changing what it saves (the standalone app's `--cpu`).
 
 The backends are tested against each other: the same guest code and
 initial context must give the same final context and memory.
@@ -128,9 +128,8 @@ not, the kernel resumes with `RunFlags::exit_when_interruptible`.
 | `xb-devices` | OHCI, hub, XID pad, legacy ports, AC'97, NIC stub |
 | `xb-gpu` | NV2A register front end (Rust) and the renderer (vendored C) |
 | `xb-apu` | MCPX APU (vendored C) with a Rust interface |
-| `xb-menu` | in-game menu state and its RGBA overlay |
 | `xb-core` | the machine and the public API |
-| `apps/xbemu` | window, pads, audio output |
+| `apps/xbemu` | the standalone app: forge-app with a thin layer over `xb-core` |
 | `apps/xbemu-lab` | the compatibility lab: titles without a window, unattended or driven live |
 
 ### Vendored C
@@ -145,42 +144,50 @@ Both are to be replaced with Rust, piece by piece (`ROADMAP.md`).
 
 ## The menu
 
-The menu is part of the core so every front end gets it. A front end
-forwards pad state and says when to open it: `Core::set_menu_open` from a
-button or key of its own that the console's controller does not have (the
-standalone app: a gamepad's Guide button, F1 or Escape). A front end with no
-such button sets `Settings::menu_combo` instead, console buttons that held
-together for half a second open the menu; `xb-menu` watches the pad for
-them. No combo (0) is the default. While the menu is open
-the guest is paused, the title sees a released pad, and the core composites the
-menu's RGBA image over the last frame. The D-pad moves, A changes or enters, B
-goes back.
-
-Pausing is the core's: it asks the kernel to pause, waits until the guest CPU
-has left `Kernel::run` (guest time then stands still), and only then holds
-the GPU's vertical blank and the APU's frame thread, so a guest that was
-waiting for the renderer is not left waiting. The frame-rate line, when on,
-is drawn by the same overlay while the menu is closed. With the guest paused
-no new frame arrives, so the presenter draws a refresh for the overlay's
-sake whenever an overlay image is new to it.
+The menu is forge-app's (`forge-menu`), as in every emuforge emulator, and
+not the core's. While it is open the front end stops the title
+(`Core::set_running(false)`): the core asks the kernel to pause, waits until
+the guest CPU has left `Kernel::run` (guest time then stands still), and only
+then holds the GPU's vertical blank and the APU's frame thread, so a guest that
+was waiting for the renderer is not left waiting. No new frame arrives then, and
+forge-app draws the menu over the last picture.
 
 ## Front-end API
 
-`xb-core` exposes one type that boots a disc image and runs it. A front end
-supplies a way to create the Vulkan surface, pad state, an audio sink and a
-directory for the console's hard disk and settings. The standalone app is a thin
-shell over it, and the only mode there is today. `ROADMAP.md` has the planned ones,
-in which the menu is off and the front end controls the settings.
+`xb-core` exposes one type that boots a disc image and runs it (`Core`). A
+front end gives `Core::boot` the disc, the folders of the console's hard disk
+and of the renderer's caches, the settings, the controller ports that are
+plugged in and an audio sink. The core keeps no settings file, slots,
+screenshots, menu or window: those are the front end's. The standalone app is
+forge-app with a thin layer (`apps/xbemu`), and the only mode there is today.
+`ROADMAP.md` has the planned ones.
 
-The front end calls `Core::boot` and then `Core::frame` once per display
-refresh on one thread; `frame` takes the pads, runs the menu, feeds the
-title's controller ports, keeps the overlay current and presents. After
-`Core::shutdown` the front end can boot the same disc again or another, in
+The console runs by itself, on its own threads. The front end:
+
+- calls `Core::step` with the four ports' pads at least once a frame of the
+  title's video mode, and when the renderer woke it; `step` never waits, and
+  says whether the title still runs;
+- gives `Core::set_frame_waker` a function that the renderer calls when a new
+  picture exists;
+- takes the picture: shared with its own GPU without a copy
+  (`Core::shared_picture`, after `Core::share_pictures`, when
+  `Core::gpu_uuids` names the device and driver that it draws with), or
+  through memory (`Core::read_picture`, one call late, and
+  `Core::read_picture_now` for a front end that looks now and then, such as the
+  lab). FXAA and the console's gamma ramp are applied in that last pass;
+  scaling to the window is the front end's;
+- stops and lets the title go on (`Core::set_running`);
+- saves and loads states: `Core::save_state` gives bytes that stand alone,
+  `Core::save_state_into` keeps the hard disk files in a folder that the front
+  end gives and names those it needs, and `Core::load_state` takes either, with
+  that folder or none.
+
+After `Core::shutdown` the front end can boot the same disc again or another, in
 the same process: the renderer and the guest RAM are made by the first boot
 and kept, and everything else (the CPU backend, the kernel, the APU, the
 devices) is made anew. `xb_core::before_exit` stops the renderer before the
-window goes. `crates/xb-core/README.md` has what is kept and when a title
-needs a new process. The data
-directory holds `hdd/` (the hard disk's partitions), `eeprom.bin`, `cache/`
-(the renderer's caches) and `settings.txt`. `docs/development.md` has the
-layout and the hooks for automated runs.
+process ends. `crates/xb-core/README.md` has what is kept and when a title
+needs a new process. The standalone app's data folder holds `hdd/` (the hard
+disk's partitions), `eeprom.bin`, `cache/` (the renderer's caches) and
+forge-app's files. `docs/development.md` has the layout and the hooks for
+automated runs.

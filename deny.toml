@@ -33,6 +33,10 @@ allow = [
     "Unlicense",
     "Unicode-3.0",
 ]
+exceptions = [
+    # Parts of it. It asks for the line in ATTRIBUTION.md.
+    { allow = ["IJG"], crate = "jpeg-encoder" },
+]
 confidence-threshold = 0.8
 
 [bans]

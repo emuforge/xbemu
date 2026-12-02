@@ -19,13 +19,14 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | Kernel (HLE) | 219 exports implemented, 36 stand-ins, 82 unimplemented, which stop the guest with a clear message (`docs/hw/kernel-exports.md`) |
 | GPU | the vendored C renderer on Vulkan, behind a Rust register front end; render scale up to 4x. On macOS through MoltenVK, which lacks point-mode polygons, sampler LOD bias and wide lines |
 | Audio | the vendored C APU, 48 kHz stereo output |
-| Input | up to four gamepads; the keyboard plays port 1. On macOS pads are read through Apple's GameController framework; an Xbox pad rumbles over Bluetooth but not on USB, where macOS does not pass rumble on |
-| In-game menu | Guide button, F1 or Escape; pauses the title; settings are saved |
-| Savestates | ten slots a title, with pictures; a title can start from one (`--state`) |
+| App | forge-app's, as in every emuforge emulator: window, menu, keys, gamepads, sound, slots and screenshots (`apps/xbemu/README.md`). Pictures are shared with its OpenGL without a copy where both are on one GPU and driver, and go through memory otherwise |
+| Input | up to four gamepads through `gilrs`, with pressure for the analog buttons and both rumble motors; the keyboard plays port 1. The mapping is changed on the menu's Controls page |
+| Menu | Guide button, F1 or Escape; stops the title; settings are saved |
+| Savestates | ten slots a title, with pictures; the hard disk files they need are kept once beside them. A title can start from one (`--state`). The old app's settings and slots are read into forge-app's files once (`apps/xbemu/src/migrate.rs`) |
 | Restarts | a title restarts into another of its executables, or its own, in the same process (`XLaunchNewImage`), with its launch data, the memory it keeps and what else it left in RAM |
 | Disc speed | console speed or fast loading, switchable while a title runs. A read that goes to a drive makes its thread wait at either speed: fast loading leaves out the transfer's time |
 | Compatibility lab | titles run without a window, a whole collection unattended or one driven live, and made into published results (`apps/xbemu-lab/README.md`). Replaying a recorded route is experimental. Live sessions need a Unix host |
-| Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; `host_performance = false` in `settings.txt` leaves the host as it is set |
+| Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; the menu's Performance profile (`host_performance = 0` in `settings.txt`) leaves the host as it is set |
 
 ## Titles
 
@@ -58,8 +59,8 @@ Known problems with titles:
 ## Limitations
 
 - Pad input is read while the window is unfocused.
-- Widescreen and the CPU backend apply at the next boot; the other settings
-  apply while a title runs.
+- Widescreen and the CPU backend apply when the console is turned on again
+  (the menu's Reset game); the other settings apply while a title runs.
 - A title that does nothing but restart is ended: after eight restarts in a
   row that each come within three seconds and without a picture, the next one
   ends the session. One that shows pictures is left to go on.
@@ -79,8 +80,6 @@ Known problems with titles:
 - Xbox Music Mixer has code to run in ring 3. With KVM a thread's ring is not
   kept when another thread runs. The translator and the interpreter stop the
   title there. Its menus do not go there.
-- `--frames` and `--screenshot-at` count window refreshes, not the title's
-  frames.
 - A savestate holds the title's cache partitions but not its saved games
   nor the console's stored settings. It names the executable it is of, which is
   booted first when another one runs; all of a disc's are kept under the title
@@ -96,7 +95,11 @@ Known problems with titles:
 - Platforms other than Linux x86-64 (`ROADMAP.md`).
 - Modes other than standalone: `--core`, a library with the C API, and
   libretro (see below).
-- Changing the button mapping.
+- On macOS: the GameController framework for gamepads (some, such as an Xbox
+  pad on USB, cannot be read otherwise), Core Haptics for their rumble, and an
+  Open panel when the app is started without a disc. The app before forge-app
+  had them; forge-app does not have them yet.
+- A choice of GPU in the menu. `XBASED_GPU` (`development.md`) chooses one.
 - CHD and extracted-folder images.
 - Networking, memory units, the Communicator headset.
 
@@ -119,8 +122,7 @@ that are known: the rest of the list has not been checked point by point.
 | 1. The interface | `xb-core` has an interface of its own, in Rust only. emuforge's is a draft |
 | 2. One binary | the published binary has only standalone mode, and cannot be loaded as a library. Its entry point and packaging are its own, as forge has no standard wrapping yet. It is built with `panic = "abort"`, and a library has to unwind |
 | 3. Steps aside | there is no mode with the menu off and a front end in charge |
-| 4. Button mapping | it is fixed, and is the app's own |
-| 5. The base and settings | the base is xbemu's own features, apart from button mapping (4). Its settings are not a list of data that a front end can read. Widescreen applies at the next boot |
+| 5. The base and settings | the base is xbemu's own features. Its settings are a list of data in the app (`apps/xbemu/src/main.rs`), not in the core, so another front end cannot read them. Widescreen applies when the console is turned on again |
 | 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
 | 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |

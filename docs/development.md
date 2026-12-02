@@ -27,33 +27,31 @@ for anything about speed.
 
 ## Running
 
+The app is forge-app's (`apps/xbemu/README.md`), and so is its command line:
+
 ```
-xbemu <disc image> [--data-dir DIR] [--fullscreen] [--log LEVEL]
-      [--cpu auto|kvm|translator] [--frames N]
-      [--screenshot-dir DIR] [--screenshot-at N]
+xbemu <disc image> [--data-dir DIR] [--fullscreen] [--volume N] [--log LEVEL]
+      [--cpu auto|kvm|translator] [--state STATE] [--frames N]
+      [--screenshot-at N] [--screenshot-dir DIR]
 ```
 
-- F1, Escape or a gamepad's Guide button (the Xbox button in its centre)
-  opens and closes the in-game menu. `--log debug` logs every gamepad button
-  as it goes down, with the name it is taken for (on macOS the Guide button
-  alone). Fullscreen is a setting (`fullscreen` in `settings.txt`, the menu's row); F11, Alt+Enter and a double click on the picture switch it, and `--fullscreen` turns it on. F12 saves a screenshot (JPEG)
-  into `--screenshot-dir`, by default `screenshots/` in the data directory.
-- In the menu the keyboard's Enter chooses the highlighted row and
-  Backspace goes back (they are Start and Back in a title, and Start closes
-  the menu); the arrows move, and Z, X and C are A, B and X as in a title.
+- F1, Escape or a gamepad's Guide button opens and closes the menu. F11,
+  Alt+Enter and a double click switch fullscreen, and F12 saves a screenshot
+  (JPEG) into `--screenshot-dir`, by default `screenshots/` in the data
+  directory.
 - F2 saves a state to the current slot and F4 loads it; F6 and F7 choose
   the slot (0 to 9). The menu's "Save states" page lists the slots with the
-  picture each was saved at (A loads, X saves). `--state N` or `--state
-  FILE` starts the title from a savestate instead of from its boot.
+  picture each was saved at. `--state N` or `--state FILE` starts the title
+  from a savestate instead of from its boot.
 - `--cpu` chooses the CPU backend for one run; the menu's "CPU backend" is
   the saved choice. Auto takes KVM when `/dev/kvm` is usable and logs why
   not otherwise.
-- `--frames N` ends the run after N window refreshes and `--screenshot-at N`
-  saves a picture at the Nth. They count `Core::frame` calls that presented,
-  several a title frame (144 a second on a 144 Hz display), not the title's
-  frames. For timed automation use `XBEMU_SCRIPT` below.
-- Exit status: 0 a normal end, 1 the core did not boot, 2 a usage error,
-  3 a fatal guest condition.
+- `--frames N` ends the run after N pictures of the title, and
+  `--screenshot-at N` saves a picture after the Nth. For automated runs:
+  `--frames` with a data folder of its own, and forge's `tools/drive.py` to
+  press keys on a hidden screen.
+- Exit status: 0 a normal end, 1 the title did not boot, 2 a usage error,
+  3 the title stopped with an error or ended by itself.
 
 ### The data directory
 
@@ -61,14 +59,15 @@ xbemu <disc image> [--data-dir DIR] [--fullscreen] [--log LEVEL]
 
 | Path | What |
 |---|---|
-| `settings.txt` | the settings, `key = value` lines (`xb_types::settings`); written when the menu changes one and at shutdown. `menu_combo` is a mask of pad buttons that open the menu when held together, `0x0000` for none (the default). `host_performance` (on by default, no menu row) asks the host's power profiles service for its performance profile while a title runs: set it to `false` when measuring how a title runs under the host's own power settings |
+| `settings.txt`, `controls.txt` | forge-app's settings and controls, `name = value` lines; written when the menu changes one. `host_performance` (the menu's Performance profile, on by default) asks the host's power profiles service for its performance profile while a title runs: set it to `0` when measuring how a title runs under the host's own power settings. An old app's `settings.txt` is read once, and kept as `settings.before-forge-app.txt` |
 | `eeprom.bin` | the console's EEPROM, made at the first boot |
 | `hdd/PartitionN/` | the hard disk's partitions 1 and 2 as host folders (saves under `Partition1/UDATA/<title id>`) |
 | `hdd/cache/<title id>/` | that title's cache partitions (`Partition3` to `Partition5`) and what is kept of their raw sectors |
 | `cache/` | the renderer's pipeline and shader caches, per title |
 | `screenshots/` | F12's pictures |
-| `states/<title id>/` | the savestate slots: `slotN.state`, the picture `slotN.bmp`, and `slotN.disk`, the list of files in `disk/` the slot needs |
-| `states/<title id>/disk/` | the cache partitions' files as the slots were saved with them, each once, named by its hash; a file no slot lists is removed at the next save |
+| `states/<game id>/` | forge-app's savestate slots: `slotN.state`, the picture `slotN.bmp`, and `slotN.needs`, the list of files in `files/` the slot needs |
+| `states/<game id>/files/` | the cache partitions' files as the slots were saved with them, each once, named by its hash; a file no slot lists is removed at the next save |
+| `states/<title id>/` | the old app's slots, which are read into the new folder once and left as they are |
 
 Deleting the directory gives a factory-new console. Automated runs should
 use their own (`--data-dir target/test-data`).
@@ -78,7 +77,6 @@ use their own (`--data-dir target/test-data`).
 | Variable | Read by | Effect |
 |---|---|---|
 | `XBEMU_SCRIPT` | `xb-core` | a scripted session, below |
-| `XBEMU_AUDIO_PERIOD` | the app | the audio callback size asked of the device, in frames (default 2048); 0 leaves it to the device |
 | `XBEMU_WAIT_LOOPS` | `xb-core` | `off`: the title's wait loops run as guest code instead of being waited out on the host (to compare) |
 | `XBEMU_CENSUS` | `xb-cpu-kvm`, `xb-kernel` | `1`: INFO lines starting `census:`. Under `cpu`, each second: how often and why the guest left `KVM_RUN`, and for how long. Under `kernel`: about 1,000 samples a second at uneven times, each saying whether `spin.rs` proves a wait there and, if not, the first thing that stopped the proof and its address. A reason is only the first obstacle, and a sample with one may be real work. It changes nothing else; off by default |
 | `XBEMU_FRAME_HOLD` | `xb-core` | `on` or `off`: the frame-latency hold always or never taken, instead of judged (to compare) |
@@ -92,37 +90,24 @@ use their own (`--data-dir target/test-data`).
 ### `XBEMU_SCRIPT`
 
 A list of `milliseconds:action` steps separated by commas; the time counts
-from the first frame call (about when the window opens). The script is the
+from the first `Core::step` (about when the window opens). The script is the
 process's first boot's: a title booted after it in the same process (the
-menu's Reset) runs without one.
+menu's Reset game) runs without one.
 
 | Action | Effect |
 |---|---|
 | `a` `b` `x` `y` `black` `white` `lt` `rt` `start` `back` `up` `down` `left` `right` `lthumb` `rthumb` | the button held on port 1 for 120 ms |
-| `menu` | toggles the menu as the app's F1 and Guide button do |
-| `combo` | the menu combo (`menu_combo` in `settings.txt`) held for 700 ms; nothing when none is set, which is the default |
-| `shot=PATH` | a screenshot of the next presented frame (`.jpg`, else BMP) |
 | `plug=N` `unplug=N` | a controller plugged into port N (1 to 4), or pulled |
-| `save=PATH` `load=PATH` | a savestate written to the file, or loaded from it; a number in place of the path is a slot, saved and loaded as the keys do |
-| `quit` | ends the session as the menu's Quit does |
 
-A screenshot is what the presenter drew, and asking for one makes it draw:
-a picture that is not being refreshed on screen still comes out right in
-the file. To see what the window shows, capture the window (run under
-XWayland with `WAYLAND_DISPLAY` unset and use `import -window <id>`).
-
-Presses take the same path as a real pad's: the menu sees them and the title
-does unless the menu hides them. Examples for Halo (the title's own menu is
-up about 20 seconds after boot):
+Presses are added to what the app gives for port 1. The menu, screenshots,
+savestates and the end of a run are the app's: its keys, `--frames`,
+`--screenshot-at` and `--state`. An example for Halo (the title's own menu is
+up about 20 seconds after boot), into the campaign with a picture after 1,500
+of its pictures:
 
 ```
-# Into the campaign: A on Campaign, the profile, the difficulty; pictures on the way.
-XBEMU_SCRIPT='21000:a,23500:a,26500:a,29500:a,32500:a,60000:shot=/tmp/s/loading.jpg,75000:shot=/tmp/s/cutscene.jpg,80000:quit' \
-  target/release/xbemu game.cci --data-dir /tmp/xbemu-data
-
-# The in-game menu: open, down to "Show FPS", toggle, close.
-XBEMU_SCRIPT='26000:menu,27000:shot=/tmp/s/menu.jpg,27200:down,27500:down,27800:down,28100:down,28400:down,28700:down,29000:down,29400:a,30500:b,32500:shot=/tmp/s/hud.jpg,34000:quit' \
-  target/release/xbemu game.cci --data-dir /tmp/xbemu-data
+XBEMU_SCRIPT='21000:a,23500:a,26500:a,29500:a,32500:a' \
+  target/release/xbemu game.cci --data-dir /tmp/xbemu-data --screenshot-at 1500 --frames 2000
 ```
 
 ## Reading a session's log
@@ -139,13 +124,14 @@ address 1`, `gamepad: address 2`), and every five seconds the machine's
 statistics:
 
 ```
-core: per s: 30.0 flips, 144.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 33 page faults
+core: per s: 30.0 flips, 30.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 33 page faults
   (3 first writes, 30 stale, 0 the title's), 48011 audio frames, 5 APU interrupt acks, 0 mailbox waits,
   61 USB register reads | holds 0 (...) | guest CPU thread 100% of a host core | irq pending 0000,
   guest time 25.0 s
 ```
 
-- *flips*: frames the title showed. *presents*: window refreshes.
+- *flips*: frames the title showed. *presents*: pictures the app took of
+  them.
 - *traps*: kernel calls plus the kernel's return sentinels. *cpu exits*:
   every return of `Cpu::run` (traps, kicks, halts).
 - *mmio*: device register accesses. *page faults*: guest faults handed to

@@ -11,8 +11,8 @@
 //! - write tracking and the shared copy of the guest's page table, which the
 //!   renderer reads on its hot paths, and [`Link`], the `GpuHost` that
 //!   reaches the rest of the machine of the moment;
-//! - forwarders for the CPU backend's page protection and the front end's
-//!   window, both of which a boot brings anew.
+//! - a forwarder for the CPU backend's page protection, which a boot brings
+//!   anew.
 //!
 //! Everything else is made again for each boot: the CPU backend (a KVM VM or
 //! a translator), the kernel and its handles, the APU, the devices and
@@ -22,11 +22,10 @@
 //! the kept parts back as a new process has them. [`before_exit`] stops the
 //! renderer for good.
 
-use std::ffi::CStr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use xb_gpu::{Gpu, GpuConfig, SurfaceProvider, VkInstance, VkSurfaceKHR};
+use xb_gpu::{Gpu, GpuConfig};
 use xb_mem::{Ram, WriteTracker};
 use xb_types::irq::IrqHub;
 use xb_types::mem::{Access, PageProtector};
@@ -45,7 +44,6 @@ pub(crate) struct Process {
     pub(crate) cpu: Arc<CpuShared>,
     pub(crate) link: Arc<Link>,
     protector: Arc<ProtectorSlot>,
-    surface: Arc<SurfaceSlot>,
 }
 
 /// The process-wide slot.
@@ -128,14 +126,13 @@ pub(crate) fn for_boot(
     ram: &Ram,
     settings: &Settings,
     cache_dir: &Path,
-    surface: Arc<dyn SurfaceProvider>,
 ) -> Result<&'static Process, String> {
     let mut slot = slot();
     if let Some(process) = slot.process {
-        process.prepare(settings, surface)?;
+        process.prepare(settings);
         return Ok(process);
     }
-    let process = Process::new(ram, settings, cache_dir, surface)?;
+    let process = Process::new(ram, settings, cache_dir)?;
     let process: &'static Process = Box::leak(Box::new(process));
     slot.process = Some(process);
     Ok(process)
@@ -160,12 +157,7 @@ pub fn before_exit() {
 
 impl Process {
     /// The first boot's: the renderer and what it keeps.
-    fn new(
-        ram: &Ram,
-        settings: &Settings,
-        cache_dir: &Path,
-        surface: Arc<dyn SurfaceProvider>,
-    ) -> Result<Self, String> {
+    fn new(ram: &Ram, settings: &Settings, cache_dir: &Path) -> Result<Self, String> {
         let protector = Arc::new(ProtectorSlot::default());
         let tracker = Arc::new(WriteTracker::new(ram.size(), protector.clone()));
         let cpu = Arc::new(CpuShared::new());
@@ -175,9 +167,8 @@ impl Process {
             let link = link.clone();
             move || xb_gpu::GpuHost::kick(&*link)
         }));
-        let surface = Arc::new(SurfaceSlot(RwLock::new(surface)));
         let mut gpu_cfg = GpuConfig::from_settings(settings, cache_dir);
-        // The frame rate is drawn by the core's own overlay (`xb-menu`).
+        // The front end shows the frame rate.
         gpu_cfg.show_fps = false;
         // SAFETY: `ram` is the mapping this process keeps (`Process::ram`,
         // which is never dropped: the process is leaked into the slot), so
@@ -191,23 +182,19 @@ impl Process {
                 ram.size(),
                 hub.clone(),
                 gpu_cfg,
-                Some(surface.clone()),
+                // No window: the front end takes the pictures
+                // (`Gpu::shared_picture`, `Gpu::read_picture`).
+                None,
             )
         }
         .map_err(|e| format!("the GPU: {e}"))?;
         tracker.set_events(Some(Arc::new(ToRenderer(gpu.mem_events()))));
-        Ok(Self { gpu, ram: ram.clone(), hub, tracker, cpu, link, protector, surface })
+        Ok(Self { gpu, ram: ram.clone(), hub, tracker, cpu, link, protector })
     }
 
     /// Ready for another title, as a new process would be: RAM zero, no
-    /// mapping, no line asserted, the settings of this boot, the window of
-    /// this boot.
-    fn prepare(
-        &self,
-        settings: &Settings,
-        surface: Arc<dyn SurfaceProvider>,
-    ) -> Result<(), String> {
-        self.surface.replace(surface, &self.gpu)?;
+    /// mapping, no line asserted, the settings of this boot.
+    fn prepare(&self, settings: &Settings) {
         self.ram.fill(0, 0, self.ram.size() as usize);
         self.cpu.clear();
         self.hub.lower_all();
@@ -215,7 +202,6 @@ impl Process {
         self.gpu.set_show_fps(false);
         self.gpu.set_title_wide(None);
         self.gpu.set_paused(false);
-        Ok(())
     }
 
     /// The CPU backend whose page protection write tracking uses from now on.
@@ -256,53 +242,6 @@ impl PageProtector for ProtectorSlot {
         if let Some(p) = self.0.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
             p.protect(pa, len, access);
         }
-    }
-}
-
-/// The window of the boot that runs now, for the renderer's presenter,
-/// which was made with the first boot's.
-struct SurfaceSlot(RwLock<Arc<dyn SurfaceProvider>>);
-
-impl SurfaceSlot {
-    fn current(&self) -> Arc<dyn SurfaceProvider> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    /// Takes `next`'s window: the presenter makes its surface again. The
-    /// renderer's Vulkan instance has the first window's extensions, so
-    /// one that needs others cannot be taken.
-    fn replace(&self, next: Arc<dyn SurfaceProvider>, gpu: &Gpu) -> Result<(), String> {
-        let current = self.current();
-        if Arc::ptr_eq(&current, &next) {
-            return Ok(());
-        }
-        let names = |p: &dyn SurfaceProvider| -> Vec<&'static CStr> {
-            let mut v = p.instance_extensions();
-            v.sort_unstable();
-            v
-        };
-        if names(&*current) != names(&*next) {
-            return Err(
-                "the window needs other Vulkan extensions than this process's first one: a new process is needed"
-                    .into(),
-            );
-        }
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
-        gpu.presenter().reset_surface();
-        Ok(())
-    }
-}
-
-impl SurfaceProvider for SurfaceSlot {
-    fn instance_extensions(&self) -> Vec<&'static CStr> {
-        self.current().instance_extensions()
-    }
-
-    unsafe fn create_surface(&self, instance: VkInstance) -> Option<VkSurfaceKHR> {
-        // SAFETY: the caller's promise about `instance` (the trait's
-        // contract) is passed on unchanged; the provider of the moment has
-        // the same instance extensions as the first (`replace`).
-        unsafe { self.current().create_surface(instance) }
     }
 }
 

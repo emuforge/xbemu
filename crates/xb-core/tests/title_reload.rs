@@ -9,28 +9,12 @@
 //!
 //! One test only: a process runs one title at a time.
 
-use std::ffi::CStr;
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use xb_core::{
-    Core, CoreConfig, CoreState, CpuBackend, NullSink, PORTS, PadState, Settings, SurfaceProvider,
-    VkInstance, VkSurfaceKHR,
-};
-
-/// A front end without a window.
-struct NoWindow;
-
-impl SurfaceProvider for NoWindow {
-    fn instance_extensions(&self) -> Vec<&'static CStr> {
-        Vec::new()
-    }
-
-    unsafe fn create_surface(&self, _instance: VkInstance) -> Option<VkSurfaceKHR> {
-        None
-    }
-}
+use xb_core::{Core, CoreState, CpuBackend, Settings};
 
 const FUZION_FRENZY: u32 = 0x4D53_0002;
 const HALO: u32 = 0x4D53_0004;
@@ -40,16 +24,8 @@ const CHICAGO_ENFORCER: u32 = 0x4B42_0005;
 const PICTURES: u64 = 60;
 
 fn boot(image: &Path, data_dir: &Path, cpu: Option<CpuBackend>) -> Result<Core, String> {
-    Core::boot(CoreConfig {
-        disc: image.to_owned(),
-        data_dir: data_dir.to_owned(),
-        settings: Some(Settings::default()),
-        cpu_override: cpu,
-        surface: Arc::new(NoWindow),
-        audio: Arc::new(NullSink::default()),
-        pads_connected: 1,
-    })
-    .map_err(|e| e.0)
+    let settings = Settings { cpu: cpu.unwrap_or_default(), ..Settings::default() };
+    common::boot(image, data_dir, settings)
 }
 
 /// Runs until the title has shown `flips` pictures since its boot.
@@ -63,9 +39,8 @@ fn shows_pictures(core: &Core, flips: u64) {
             core.info().title,
             core.counters().flips
         );
-        let frame = core.frame(640, 480, &[PadState::default(); PORTS]);
-        assert_eq!(frame.state, CoreState::Running, "the title stopped");
-        std::thread::sleep(Duration::from_millis(8));
+        let (state, _) = common::run(core, Duration::from_millis(8), &common::NOTHING);
+        assert_eq!(state, CoreState::Running, "the title stopped");
     }
 }
 

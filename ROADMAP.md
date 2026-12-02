@@ -30,12 +30,11 @@ Where xbemu is going. `docs/status.md` says where it is.
 
 1. **Compatibility.** More titles: missing kernel exports first, then what
    each title needs.
-2. **The modes of the one binary.** `--core` is first, once forge has a draft
-   of its control channel: it needs nothing new from the renderer while xbemu
-   keeps its own window. emuforge's button mapping replaces the app's fixed one.
-   Then come the front end's own Vulkan device, the C API, and the shared
-   libretro adapter. All of them use forge's
-   standard wrapping.
+2. **The modes of the one binary.** The standalone app is forge-app's.
+   `--core` is next, once forge has a draft of its control channel: the core
+   already hands its pictures to a front end, shared on the GPU or through
+   memory. Then come the C API and the shared libretro adapter. All of them use
+   forge's standard wrapping.
 3. **Performance.** First the one
    [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
    and an automatic measurement of it. Then work where a measurement shows a title

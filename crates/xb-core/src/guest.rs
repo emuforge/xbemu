@@ -17,7 +17,7 @@ use xb_apu::{Apu, ApuOptions, AudioSink, GuestRam};
 use xb_cpu::Cpu;
 use xb_devices::{Aci, Nic, Ohci, PadPorts, Ports};
 use xb_formats::block::BlockSource;
-use xb_gpu::{MemEvents, SurfaceProvider};
+use xb_gpu::MemEvents;
 use xb_kernel::{
     BootInfo, BootOptions, ConsoleConfig, Handles, Kernel, KernelConfig, Persisted, RunOutcome,
     TitleExit,
@@ -43,7 +43,6 @@ pub(crate) struct Build {
     pub(crate) settings: Settings,
     pub(crate) hdd_root: PathBuf,
     pub(crate) cache_dir: PathBuf,
-    pub(crate) surface: Arc<dyn SurfaceProvider>,
     pub(crate) audio: Arc<dyn AudioSink>,
     pub(crate) pads: PadPorts,
 }
@@ -205,7 +204,7 @@ pub(crate) fn disc_speed_forced() -> bool {
 fn hardware(b: Build) -> Result<Hardware, String> {
     let ram = b.ram;
     let backend = make_cpu(b.settings.cpu, &ram)?;
-    let process = crate::process::for_boot(&ram, &b.settings, &b.cache_dir, b.surface)?;
+    let process = crate::process::for_boot(&ram, &b.settings, &b.cache_dir)?;
     let mut cpu = MachineCpu::new(backend, process.cpu.clone());
     process.set_protector(Some(cpu.protector()));
     let handles = Handles::default();

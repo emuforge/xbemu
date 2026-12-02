@@ -12,28 +12,14 @@
 //! goes on drawing (a process runs one title at a time, so it is one
 //! test).
 
-use std::ffi::CStr;
-use std::sync::Arc;
+mod common;
+
 use std::time::{Duration, Instant};
 
 use xb_core::pad::button;
-use xb_core::{
-    Core, CoreConfig, CoreState, NullSink, PORTS, PadState, Settings, SurfaceProvider, VkInstance,
-    VkSurfaceKHR,
-};
+use xb_core::{CoreState, PORTS, PadState, Settings};
 
-/// A front end without a window.
-struct NoWindow;
-
-impl SurfaceProvider for NoWindow {
-    fn instance_extensions(&self) -> Vec<&'static CStr> {
-        Vec::new()
-    }
-
-    unsafe fn create_surface(&self, _instance: VkInstance) -> Option<VkSurfaceKHR> {
-        None
-    }
-}
+use common::NOTHING;
 
 /// Draws to wait for: a few seconds of a title's menu.
 const ENOUGH_DRAWS: u64 = 300_000;
@@ -46,16 +32,7 @@ fn consecutive_draws_with_unchanged_constants_share_one_block() {
     let Some(image) = xb_testkit::title("fuzion-frenzy") else { return };
     let data_dir = std::env::temp_dir().join(format!("xb-core-draws-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
-    let core = Core::boot(CoreConfig {
-        disc: image,
-        data_dir: data_dir.clone(),
-        settings: Some(Settings::default()),
-        cpu_override: None,
-        surface: Arc::new(NoWindow),
-        audio: Arc::new(NullSink::default()),
-        pads_connected: 1,
-    })
-    .expect("the title boots");
+    let core = common::boot(&image, &data_dir, Settings::default()).expect("the title boots");
     let info = core.info();
     println!("booted '{}' ({:08x}) on {}", info.title, info.title_id, info.cpu_backend);
 
@@ -66,9 +43,8 @@ fn consecutive_draws_with_unchanged_constants_share_one_block() {
         if begin.elapsed().as_millis() % 2000 < 120 {
             pads[0].buttons = button::START;
         }
-        let frame = core.frame(640, 480, &pads);
-        assert_eq!(frame.state, CoreState::Running, "the title stopped");
-        std::thread::sleep(Duration::from_millis(8));
+        let (state, _) = common::run(&core, Duration::from_millis(8), &pads);
+        assert_eq!(state, CoreState::Running, "the title stopped");
     }
     let stats = core.draw_stats();
     println!(
@@ -85,16 +61,12 @@ fn consecutive_draws_with_unchanged_constants_share_one_block() {
     for scale in [2, 1] {
         core.set_settings(Settings { render_scale: scale, ..core.settings() });
         let before = core.draw_stats().draws;
-        let end = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < end {
-            let frame = core.frame(640, 480, &[PadState::default(); PORTS]);
-            assert_eq!(frame.state, CoreState::Running, "the title stopped at {scale}x");
-            std::thread::sleep(Duration::from_millis(8));
-        }
+        let (state, fps) = common::run(&core, Duration::from_secs(4), &NOTHING);
+        assert_eq!(state, CoreState::Running, "the title stopped at {scale}x");
         let drawn = core.draw_stats().draws - before;
-        println!("at {scale}x: {drawn} draws in 4 s, {:.1} frames a second", core.info().fps);
+        println!("at {scale}x: {drawn} draws in 4 s, {fps:.1} frames a second");
         assert!(drawn > 0, "nothing was drawn after the change to {scale}x");
-        assert!(core.info().fps > 1.0, "no frame was shown after the change to {scale}x");
+        assert!(fps > 1.0, "no frame was shown after the change to {scale}x");
     }
 
     // A savestate: taken, the title run on, the state put back, twice. The
@@ -112,29 +84,21 @@ fn consecutive_draws_with_unchanged_constants_share_one_block() {
     for round in 1..=2 {
         let run_on = |secs: u64| {
             let before = core.draw_stats().draws;
-            let end = Instant::now() + Duration::from_secs(secs);
-            while Instant::now() < end {
-                let frame = core.frame(640, 480, &[PadState::default(); PORTS]);
-                assert_eq!(frame.state, CoreState::Running, "the title stopped (round {round})");
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            core.draw_stats().draws - before
+            let (state, fps) = common::run(&core, Duration::from_secs(secs), &NOTHING);
+            assert_eq!(state, CoreState::Running, "the title stopped (round {round})");
+            (core.draw_stats().draws - before, fps)
         };
-        assert!(run_on(2) > 0);
-        core.load_state(&state).expect("the state loads");
-        let drawn = run_on(3);
-        println!(
-            "round {round}: {drawn} draws in the 3 s after the load, {:.1} fps",
-            core.info().fps
-        );
+        assert!(run_on(2).0 > 0);
+        core.load_state(&state, None).expect("the state loads");
+        let (drawn, fps) = run_on(3);
+        println!("round {round}: {drawn} draws in the 3 s after the load, {fps:.1} fps");
         assert!(drawn > 0, "nothing was drawn after the load");
-        assert!(core.info().fps > 1.0, "no frame was shown after the load");
+        assert!(fps > 1.0, "no frame was shown after the load");
     }
     // A state cut short or of nothing is refused and changes nothing.
-    assert!(core.load_state(&state[..state.len() / 2]).is_err());
-    assert!(core.load_state(b"not a state").is_err());
-    let frame = core.frame(640, 480, &[PadState::default(); PORTS]);
-    assert_eq!(frame.state, CoreState::Running, "a refused state stopped the title");
+    assert!(core.load_state(&state[..state.len() / 2], None).is_err());
+    assert!(core.load_state(b"not a state", None).is_err());
+    assert_eq!(core.step(&NOTHING), CoreState::Running, "a refused state stopped the title");
 
     core.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);

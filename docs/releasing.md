@@ -48,9 +48,9 @@ the build supports, so that nothing newer can be linked by accident;
 `xbemu.app` runs on Apple silicon with macOS 12 or newer. It carries
 MoltenVK (Vulkan on Metal) in `Contents/Frameworks`, so nothing else needs
 installing; the renderer finds it there before any Vulkan loader on the
-system. Started from the Finder or the Dock, the app asks for a disc image
-with the system's Open panel; from a terminal it takes the same arguments as
-on Linux (`xbemu.app/Contents/MacOS/xbemu game.iso`, or `open -a xbemu
+system. The app is forge-app's, which has no Open panel yet: started from the
+Finder or the Dock without a disc it does not ask for one. From a terminal it
+takes the same arguments as on Linux (`xbemu.app/Contents/MacOS/xbemu game.iso`, or `open -a xbemu
 --args game.iso`).
 
 The build runs on a macOS runner, not in a container: Homebrew's

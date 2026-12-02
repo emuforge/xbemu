@@ -7,27 +7,11 @@
 //! while the launcher does: each boots its own executable first. (A process
 //! runs one title at a time, so it is one test.)
 
-use std::ffi::CStr;
-use std::sync::Arc;
+mod common;
+
 use std::time::{Duration, Instant};
 
-use xb_core::{
-    Core, CoreConfig, CoreState, NullSink, PORTS, PadState, Settings, SurfaceProvider, VkInstance,
-    VkSurfaceKHR,
-};
-
-/// A front end without a window.
-struct NoWindow;
-
-impl SurfaceProvider for NoWindow {
-    fn instance_extensions(&self) -> Vec<&'static CStr> {
-        Vec::new()
-    }
-
-    unsafe fn create_surface(&self, _instance: VkInstance) -> Option<VkSurfaceKHR> {
-        None
-    }
-}
+use xb_core::{Core, CoreState, Settings};
 
 /// Chicago Enforcer's title id.
 const CHICAGO_ENFORCER: u32 = 0x4B42_0005;
@@ -37,9 +21,8 @@ fn run_for(core: &Core, flips: u64) {
     let (begin, from) = (Instant::now(), core.counters().flips);
     while core.counters().flips < from + flips {
         assert!(begin.elapsed() < Duration::from_secs(60), "the title shows no more frames");
-        let frame = core.frame(640, 480, &[PadState::default(); PORTS]);
-        assert_eq!(frame.state, CoreState::Running, "the title stopped");
-        std::thread::sleep(Duration::from_millis(8));
+        let (state, _) = common::run(core, Duration::from_millis(8), &common::NOTHING);
+        assert_eq!(state, CoreState::Running, "the title stopped");
     }
 }
 
@@ -48,16 +31,7 @@ fn a_title_restarts_into_its_game_and_the_games_state_loads() {
     let Some(image) = xb_testkit::title("chicago-enforcer") else { return };
     let data_dir = std::env::temp_dir().join(format!("xb-core-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
-    let core = Core::boot(CoreConfig {
-        disc: image,
-        data_dir: data_dir.clone(),
-        settings: Some(Settings::default()),
-        cpu_override: None,
-        surface: Arc::new(NoWindow),
-        audio: Arc::new(NullSink::default()),
-        pads_connected: 1,
-    })
-    .expect("the title boots");
+    let core = common::boot(&image, &data_dir, Settings::default()).expect("the title boots");
     assert_eq!(core.info().title_id, CHICAGO_ENFORCER, "another title under the key");
 
     // At once, as the launcher does not stay for long.
@@ -72,17 +46,17 @@ fn a_title_restarts_into_its_game_and_the_games_state_loads() {
     assert_ne!(xbe(&launcher), xbe(&game));
 
     run_for(&core, 30);
-    core.load_state(&game).expect("the game's state loads in the game");
+    core.load_state(&game, None).expect("the game's state loads in the game");
     assert_eq!(core.counters().restarts, 1, "the game runs already");
     run_for(&core, 30);
 
-    core.load_state(&launcher).expect("the launcher's state loads in the game");
+    core.load_state(&launcher, None).expect("the launcher's state loads in the game");
     assert_eq!(core.counters().restarts, 2, "the launcher is booted");
-    core.load_state(&game).expect("the game's state loads in the launcher");
+    core.load_state(&game, None).expect("the game's state loads in the launcher");
     assert_eq!(core.counters().restarts, 3, "the game is booted");
     run_for(&core, 60);
 
-    core.load_state(&launcher).expect("the launcher's state loads again");
+    core.load_state(&launcher, None).expect("the launcher's state loads again");
     run_for(&core, 60);
     assert_eq!(core.counters().restarts, 5, "the launcher went on to its game");
 

@@ -1,74 +1,39 @@
-//! A scripted session for automated runs: timed button presses, menu
-//! toggles, screenshots and a quit, read from the `XBEMU_SCRIPT` environment
-//! variable.
+//! A scripted session for automated runs: timed button presses and
+//! controllers plugged in or pulled, read from the `XBEMU_SCRIPT`
+//! environment variable.
 //!
 //! The script is a list of `milliseconds:action` steps separated by commas,
-//! the time counted from the first [`crate::Core::frame`] call:
+//! the time counted from the first [`crate::Core::step`] call:
 //!
 //! ```text
-//! XBEMU_SCRIPT='8000:shot=/tmp/a.jpg,9000:combo,9800:down,10000:a,12000:b,15000:quit'
+//! XBEMU_SCRIPT='9800:down,10000:a,12000:b,15000:unplug=2'
 //! ```
 //!
 //! | Action | Effect |
 //! |---|---|
 //! | `a` `b` `x` `y` `black` `white` `lt` `rt` `start` `back` `up` `down` `left` `right` `lthumb` `rthumb` | the button held on port 1 for 120 ms |
-//! | `menu` | toggles the menu as a front end's key or button does |
-//! | `combo` | the menu combo (`Settings::menu_combo`) held on port 1 for 700 ms; nothing when no combo is set, which is the default |
-//! | `shot=PATH` | a screenshot of the next presented frame (`.jpg` or `.bmp`) |
-//! | `quit` | ends the session as the menu's Quit does |
+//! | `plug=N`, `unplug=N` | a controller plugged into port N (1 to 4), or pulled |
 //!
-//! Presses go through the same path as a real pad: the menu sees them, and
-//! the title does unless the menu hides them.
+//! Presses are added to what the front end gives for port 1. The menu,
+//! screenshots, savestates and the end of a run are the front end's: in the
+//! standalone app, its keys and `--frames`, `--screenshot-at` and `--state`.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use xb_types::pad::{PadState, analog, button};
 
 /// How long a scripted button stays down.
 const PRESS: Duration = Duration::from_millis(120);
-/// How long the scripted combo stays down (the menu wants 500 ms).
-const COMBO_PRESS: Duration = Duration::from_millis(700);
 
 /// What a step does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
+enum Action {
     /// Digital buttons held for a while.
     Buttons(u16),
     /// An analog button pressed fully for a while.
     Analog(usize),
-    /// The menu combo held long enough to open the menu (nothing is held
-    /// when the settings name no combo).
-    Combo,
-    /// The menu toggled without the pad.
-    Menu,
-    /// A screenshot written to the path.
-    Shot(PathBuf),
     /// A controller plugged into a port (0 to 3), or pulled.
     Plug(usize, bool),
-    /// A savestate written to the path.
-    Save(PathBuf),
-    /// The savestate at the path loaded.
-    Load(PathBuf),
-    /// The session ends.
-    Quit,
-}
-
-/// Something the core must do itself for a step that came due.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Event {
-    /// Toggle the menu.
-    Menu,
-    /// Take a screenshot.
-    Shot(PathBuf),
-    /// Plug a controller into the port (0 to 3), or pull it.
-    Plug(usize, bool),
-    /// Save a state to the file.
-    Save(PathBuf),
-    /// Load the state in the file.
-    Load(PathBuf),
-    /// End the session.
-    Quit,
 }
 
 /// A parsed script and its progress.
@@ -81,9 +46,6 @@ pub(crate) struct Script {
 }
 
 fn parse_action(text: &str) -> Option<Action> {
-    if let Some(path) = text.strip_prefix("shot=") {
-        return (!path.is_empty()).then(|| Action::Shot(PathBuf::from(path)));
-    }
     for (prefix, plugged) in [("plug=", true), ("unplug=", false)] {
         if let Some(port) = text.strip_prefix(prefix) {
             // Ports as the console numbers them, 1 to 4.
@@ -93,12 +55,6 @@ fn parse_action(text: &str) -> Option<Action> {
                 .filter(|p| (1..=4).contains(p))
                 .map(|p: usize| Action::Plug(p - 1, plugged));
         }
-    }
-    if let Some(path) = text.strip_prefix("save=") {
-        return (!path.is_empty()).then(|| Action::Save(PathBuf::from(path)));
-    }
-    if let Some(path) = text.strip_prefix("load=") {
-        return (!path.is_empty()).then(|| Action::Load(PathBuf::from(path)));
     }
     Some(match text {
         "a" => Action::Analog(analog::A),
@@ -117,9 +73,6 @@ fn parse_action(text: &str) -> Option<Action> {
         "right" => Action::Buttons(button::DPAD_RIGHT),
         "lthumb" => Action::Buttons(button::LEFT_THUMB),
         "rthumb" => Action::Buttons(button::RIGHT_THUMB),
-        "combo" => Action::Combo,
-        "menu" => Action::Menu,
-        "quit" => Action::Quit,
         _ => return None,
     })
 }
@@ -148,27 +101,16 @@ impl Script {
         self.steps.is_empty()
     }
 
-    /// Advances to `elapsed`: adds the presses in effect to `pad` (the combo
-    /// as `combo`) and returns what the core must do itself.
-    pub(crate) fn advance(
-        &mut self,
-        elapsed: Duration,
-        combo: u16,
-        pad: &mut PadState,
-    ) -> Vec<Event> {
-        let mut events = Vec::new();
+    /// Advances to `elapsed`: adds the presses in effect to `pad`, and gives
+    /// the ports whose controllers are plugged in or pulled now.
+    pub(crate) fn advance(&mut self, elapsed: Duration, pad: &mut PadState) -> Vec<(usize, bool)> {
+        let mut plugs = Vec::new();
         while let Some((at, action)) = self.steps.get(self.next) {
             if *at > elapsed {
                 break;
             }
             match action {
-                Action::Menu => events.push(Event::Menu),
-                Action::Shot(path) => events.push(Event::Shot(path.clone())),
-                Action::Plug(port, plugged) => events.push(Event::Plug(*port, *plugged)),
-                Action::Save(path) => events.push(Event::Save(path.clone())),
-                Action::Load(path) => events.push(Event::Load(path.clone())),
-                Action::Quit => events.push(Event::Quit),
-                Action::Combo => self.held.push((elapsed + COMBO_PRESS, action.clone())),
+                Action::Plug(port, plugged) => plugs.push((*port, *plugged)),
                 Action::Buttons(_) | Action::Analog(_) => {
                     self.held.push((elapsed + PRESS, action.clone()));
                 }
@@ -180,16 +122,10 @@ impl Script {
             match action {
                 Action::Buttons(mask) => pad.buttons |= mask,
                 Action::Analog(index) => pad.analog[*index] = 0xFF,
-                Action::Combo => pad.buttons |= combo,
-                Action::Menu
-                | Action::Shot(_)
-                | Action::Plug(..)
-                | Action::Save(_)
-                | Action::Load(_)
-                | Action::Quit => {}
+                Action::Plug(..) => {}
             }
         }
-        events
+        plugs
     }
 }
 
@@ -199,43 +135,27 @@ mod tests {
 
     #[test]
     fn a_press_is_held_for_a_while_and_then_released() {
-        let (mut s, bad) = Script::parse("100:a, 100:down ,400:combo");
+        let (mut s, bad) = Script::parse("100:a, 100:down");
         assert!(bad.is_empty());
         let mut pad = PadState::default();
-        assert!(s.advance(Duration::from_millis(50), 0xC0, &mut pad).is_empty());
+        assert!(s.advance(Duration::from_millis(50), &mut pad).is_empty());
         assert_eq!(pad, PadState::default());
-        s.advance(Duration::from_millis(110), 0xC0, &mut pad);
+        s.advance(Duration::from_millis(110), &mut pad);
         assert_eq!(pad.analog[analog::A], 0xFF);
         assert_eq!(pad.buttons, button::DPAD_DOWN);
         let mut pad = PadState::default();
-        s.advance(Duration::from_millis(300), 0xC0, &mut pad);
-        assert_eq!(pad, PadState::default());
-        s.advance(Duration::from_millis(1000), 0xC0, &mut pad);
-        assert_eq!(pad.buttons, 0xC0);
-        let mut pad = PadState::default();
-        s.advance(Duration::from_millis(1800), 0xC0, &mut pad);
+        s.advance(Duration::from_millis(300), &mut pad);
         assert_eq!(pad, PadState::default());
     }
 
     #[test]
-    fn the_scripted_combo_holds_nothing_when_no_combo_is_set() {
-        let (mut s, _) = Script::parse("100:combo");
-        let mut pad = PadState::default();
-        assert!(s.advance(Duration::from_millis(200), 0, &mut pad).is_empty());
-        assert_eq!(pad, PadState::default());
-    }
-
-    #[test]
-    fn core_events_come_once_in_time_order_and_bad_steps_are_reported() {
+    fn plugs_come_once_in_time_order_and_bad_steps_are_reported() {
         let (mut s, bad) =
-            Script::parse("300:quit,100:shot=/tmp/x.jpg,200:menu,7:jump,zz:a,5:shot=");
-        assert_eq!(bad, ["7:jump", "zz:a", "5:shot="]);
+            Script::parse("300:unplug=2,100:plug=3,7:jump,zz:a,5:plug=9,6:quit,8:shot=/tmp/x");
+        assert_eq!(bad, ["7:jump", "zz:a", "5:plug=9", "6:quit", "8:shot=/tmp/x"]);
         let mut pad = PadState::default();
-        assert_eq!(
-            s.advance(Duration::from_millis(250), 0, &mut pad),
-            [Event::Shot(PathBuf::from("/tmp/x.jpg")), Event::Menu]
-        );
-        assert_eq!(s.advance(Duration::from_millis(250), 0, &mut pad), []);
-        assert_eq!(s.advance(Duration::from_millis(350), 0, &mut pad), [Event::Quit]);
+        assert_eq!(s.advance(Duration::from_millis(250), &mut pad), [(2, true)]);
+        assert_eq!(s.advance(Duration::from_millis(250), &mut pad), []);
+        assert_eq!(s.advance(Duration::from_millis(350), &mut pad), [(1, false)]);
     }
 }

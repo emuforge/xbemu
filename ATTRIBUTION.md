@@ -20,10 +20,12 @@ checked against. The vendored renderer and audio processor are xbased
 GPL-3.0-or-later. The aim is a core in pure Rust; the vendored code below is
 what has not been rewritten yet.
 
-**Two parts are not from xbased:** the menu (`crates/xb-menu`, whose font is in the public domain), and how
-a savestate is encoded. They were written for xbemu. What a savestate has, and
-in which order, does follow xbased. [forge](https://github.com/emuforge/forge) has its own versions of
-both parts, under the MPL-2.0.
+**Two parts were not from xbased:** the menu that xbemu had before its app
+moved to forge-app (`crates/xb-menu`, whose font is in the public domain), and
+how a savestate is encoded. They were written for xbemu. What a savestate has,
+and in which order, does follow xbased. [forge](https://github.com/emuforge/forge)
+has its own versions of both parts, under the MPL-2.0, and the app's menu is now
+forge's (below).
 
 Thanks to the authors of xbased, hakuX and xemu, and of the projects xemu
 itself builds on (QEMU, and Hatari for the DSP56300 emulator).
@@ -51,9 +53,14 @@ Each vendored directory has a `README.md` naming its source revision and a
 Third-party libraries fetched at build time by `tools/fetch-deps.sh` and Rust
 crates from crates.io keep their own licenses; all are GPLv3-compatible.
 
-On Linux, the app's sound uses `forge-pulse` from [forge](https://github.com/emuforge/forge),
-MPL-2.0. The `pulseaudio` crate by Colin Marc, MIT, makes and reads its messages:
-<https://github.com/colinmarc/pulseaudio-rs>.
+The app is [forge](https://github.com/emuforge/forge)'s `forge-app`, MPL-2.0: the window,
+the menu (its font is from `font8x8` by Daniel Hepper, in the public domain), sound, gamepads
+and savestate slots. On Linux its sound uses `forge-pulse`, whose messages the `pulseaudio`
+crate by Colin Marc, MIT, makes and reads: <https://github.com/colinmarc/pulseaudio-rs>. The
+gamepad mappings that `gilrs` has are from the SDL game controller database.
+
+This software is based in part on the work of the Independent JPEG Group (through the
+`jpeg-encoder` crate, which writes screenshots and the lab's pictures).
 
 ## Shipped beside the binary
 

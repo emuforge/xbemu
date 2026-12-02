@@ -22,7 +22,6 @@ xb-kernel = { path = "../xb-kernel" }
 xb-devices = { path = "../xb-devices" }
 xb-gpu = { path = "../xb-gpu" }
 xb-apu = { path = "../xb-apu" }
-xb-menu = { path = "../xb-menu" }
 log = "0.4"
 # The savestate's compression (the tree's LZ4, as the disc images'). MIT.
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }

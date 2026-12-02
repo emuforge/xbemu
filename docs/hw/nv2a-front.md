@@ -197,7 +197,9 @@ what a title leaves for the next one it launches, with what it persists
    its recorded pipelines, starts its render, timeline and decode threads
    and turns push-buffer mode on. Errors come back as `Fatal`.
 4. The kernel's `AvSetDisplayMode` calls `Gpu::av_set_display_mode`.
-5. The front end's presenting thread loops on `Presenter::present(w, h)`.
+5. The front end takes pictures when the renderer wakes it
+   (`Gpu::set_frame_waker`): `Gpu::shared_picture` or `Gpu::read_picture`
+   (`crates/xb-gpu/README.md`).
 6. When the title restarts into an XBE: `Gpu::write_back()`, then
    `Gpu::title_stop()`, which parks the decoder before it ends it. The
    registers are as at power-on, and step 3 follows. `hle_title_start` does
@@ -206,20 +208,13 @@ what a title leaves for the next one it launches, with what it persists
 
 ## Presentation
 
-`Presenter::present(width, height)` is one refresh of the window, called in
-a loop on one thread of the front end's choosing. It creates the surface
-through `SurfaceProvider` on first use, makes the swapchain again when the
-size changes, and draws: the newest flipped frame letterboxed to the aspect
-setting (4:3 for standard-definition frames, their own shape for HD frames,
-16:9, or stretched), FXAA if set, the gamma ramp, the frame-rate digits if
-set, then the overlay. With nothing new to draw it waits up to 4 ms for a
-frame instead of redrawing.
+A front end takes the newest flipped frame through `src/share.rs`: one
+compute pass applies FXAA when it is on and the display's gamma ramp, and
+writes the picture at the frame's own size into buffers shared with the front
+end's GPU or into host memory. Scaling it to the window, the picture's shape
+and anything drawn over it (a menu, the frame rate) are the front end's; in
+the standalone app, forge-app's.
 
-The overlay (`Presenter::set_overlay`) uses the mechanism the reference's
-own in-game interface is drawn with (`hle_present_set_overlay`, `hle_ov_tex_*`
-in `vk/swapchain.c`): one texture holding the RGBA image (straight alpha)
-and one quad over the picture's rectangle, composited by the presenter
-after the picture. While an overlay is set every `present` draws, so the
-menu stays live while the guest is paused and no new frames arrive. Before
-the title has shown a frame the overlay takes the rectangle a 640x480
-picture would.
+The renderer's old presenter (`Presenter::present`, `vk/swapchain.c`) drew
+the frame into a window of its own, with an overlay over it. No front end uses
+it any more, and `xb-core` makes the renderer without a surface.
