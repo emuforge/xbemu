@@ -20,7 +20,7 @@ if [ -w /dev/kvm ]; then
   kvm=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)")
 fi
 # The commit the build is named by and reports (`xbemu --version`).
-commit="${XBEMU_BUILD_COMMIT:-$(git -C "$root" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)}"
+commit="${EMUFORGE_BUILD_COMMIT:-$(git -C "$root" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)}"
 exec "$engine" run --rm \
     -u "$(id -u):$(id -g)" "${kvm[@]}" \
     -v "$root:/src" \
@@ -29,5 +29,5 @@ exec "$engine" run --rm \
     -e CARGO_HOME=/src/target/docker/cargo-home \
     -e CARGO_TARGET_DIR=/src/target/docker \
     -e XBEMU_DEPS_DIR=/src/target/docker/deps \
-    -e XBEMU_BUILD_COMMIT="$commit" \
+    -e EMUFORGE_BUILD_COMMIT="$commit" \
     "$image" "$@"

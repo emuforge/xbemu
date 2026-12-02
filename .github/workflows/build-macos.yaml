@@ -64,7 +64,7 @@ jobs:
 
       - name: Build
         env:
-          XBEMU_BUILD_COMMIT: ${{ inputs.label }}
+          EMUFORGE_BUILD_COMMIT: ${{ inputs.label }}
         run: cargo release-build --locked
 
       - name: Package

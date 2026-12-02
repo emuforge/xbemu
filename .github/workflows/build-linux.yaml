@@ -60,7 +60,7 @@ jobs:
       - name: Build and package
         env:
           XBEMU_BUILD_IMAGE: xbemu-build:ci
-          XBEMU_BUILD_COMMIT: ${{ inputs.label }}
+          EMUFORGE_BUILD_COMMIT: ${{ inputs.label }}
         run: tools/docker-build.sh
 
       # On systems with nothing installed but what the binary links, the

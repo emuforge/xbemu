@@ -9,5 +9,5 @@ exec "$(dirname "$0")/in-container.sh" bash -euo pipefail -c '
   tools/fetch-deps.sh
   cargo release-build --locked
   rm -rf target/docker/dist
-  tools/package-linux.sh target/docker/release/xbemu target/docker/dist "$XBEMU_BUILD_COMMIT"
+  tools/package-linux.sh target/docker/release/xbemu target/docker/dist "$EMUFORGE_BUILD_COMMIT"
 '
