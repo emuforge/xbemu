@@ -30,8 +30,9 @@ vendored code.
   the GPU drew in guest memory, `Gpu::title_stop` ends the decoder and sets the
   registers as at power-on, and `Gpu::title_start` takes the next title. The
   vblank thread goes on, so it calls the decoder under `decoder_mu`, which a
-  stop holds. The shader caches stay the first title's: what the later ones
-  add is prepared at its next start.
+  stop holds. `Gpu::save_caches` writes the caches after a stop, as
+  `Gpu::shutdown` does. The shader caches stay the first title's: what the
+  later ones add is prepared at its next start.
 - The RAM pointer given to `Gpu::new` and the `GpuHost` stay in use for the
   life of the process.
 - All foreign functions are declared in `src/ffi.rs`: what Rust calls in C,

@@ -26,6 +26,11 @@
 //! settings. `README.md` has the invariants and the order of boot, pause and
 //! shutdown.
 //!
+//! Titles boot one after another in a process: [`Core::shutdown`] and
+//! [`Core::boot`] again, of the same disc or another. The renderer and the
+//! guest RAM are made by the first boot and kept for the next (`process`);
+//! [`before_exit`] stops the renderer at the end.
+//!
 //! `unsafe` is allowed in this crate: it hands the RAM mapping to the
 //! vendored C behind `xb-gpu` and `xb-apu` and reads two host clocks.
 
@@ -36,6 +41,7 @@ mod host;
 mod machine;
 mod pacing;
 mod power;
+mod process;
 mod script;
 mod slots;
 mod state;
@@ -51,6 +57,7 @@ use xb_gpu::{Gpu, OverlayImage};
 use xb_menu::{Canvas, Capabilities, Menu, Outcome, Picture, Setting, SlotRow, Status, draw_hud};
 
 pub use disc_info::{DiscInfo, disc_info};
+pub use process::before_exit;
 pub use slots::{STATE_SLOTS, SlotInfo, Thumbnail, age_text, thumbnail};
 pub use state::{StateInfo, info as state_info};
 pub use xb_apu::{
@@ -70,6 +77,11 @@ use script::{Event, Script};
 /// The environment variable holding a scripted session (see `script.rs` and
 /// `docs/development.md`).
 const SCRIPT_ENV: &str = "XBEMU_SCRIPT";
+
+/// The scripted session is the process's first boot's: a title booted after
+/// it (the menu's Reset) runs without one, so a script that resets does not
+/// start over.
+static SCRIPT_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long a pause request waits for the guest CPU to stop.
 const PAUSE_WAIT: Duration = Duration::from_secs(2);
@@ -120,8 +132,8 @@ pub enum CoreState {
     /// The user chose Quit in the menu: the front end should shut down.
     QuitRequested,
     /// The user chose Reset in the menu: the front end should shut the core
-    /// down and start the same disc again in a new process (the renderer
-    /// cannot be created twice in one process).
+    /// down and boot the same disc again ([`Core::boot`], in the same
+    /// process).
     ResetRequested,
     /// The title ended on its own (returned to the dashboard, rebooted).
     Exited,
@@ -248,6 +260,12 @@ pub struct Core {
     /// The widescreen flag the console booted with (the setting then).
     console_widescreen: bool,
     guest: Mutex<Option<JoinHandle<()>>>,
+    /// This boot's hold on what the process keeps between boots; let go of
+    /// at shutdown (`process`).
+    claim: Mutex<Option<process::Claim>>,
+    /// The renderer's count of pictures shown when this boot began: it
+    /// counts for the whole process.
+    flips_base: u64,
     ui: Mutex<Ui>,
     /// The hold on the host's performance profile (the setting).
     power: power::Power,
@@ -324,9 +342,18 @@ impl Core {
     /// backend, starts the devices and the guest. Returns once the guest is
     /// running; the picture arrives through [`Core::frame`].
     ///
+    /// One title runs at a time in a process; after [`Core::shutdown`]
+    /// another boots, or the same again, on the renderer and RAM the first
+    /// boot made.
+    ///
     /// # Errors
     /// The image cannot be read, has no bootable executable, or the host
     /// lacks something the core needs (a Vulkan device, a CPU backend).
+    /// Another `Core` is running in this process; or this process's renderer
+    /// cannot take this title: it stopped ([`before_exit`], a lost device), the
+    /// title needs another amount of RAM than the first one booted, or the
+    /// surface provider needs other Vulkan instance extensions than the
+    /// first one's. Those boot in a new process.
     pub fn boot(config: CoreConfig) -> Result<Self, BootError> {
         let err = |what: &str, e: &dyn std::fmt::Display| BootError(format!("{what}: {e}"));
         // The machine's threads ask the host for their class as they start;
@@ -353,7 +380,9 @@ impl Core {
             .map_err(|e| err(&format!("cannot open {}", config.disc.display()), &e))?;
         log::debug!(target: "core", "disc {} ({:?})", config.disc.display(), disc.kind);
         let ram_size = xb_kernel::ram_size_for(Some(&disc.source));
-        let ram = xb_mem::Ram::new(ram_size).map_err(|e| err("cannot create guest RAM", &e))?;
+        // Let go of (dropped) on every way out below, after the guest CPU
+        // thread has ended.
+        let (claim, ram) = process::claim(ram_size).map_err(BootError)?;
 
         let pads = PadPorts::new(config.pads_connected);
         let build = guest::Build {
@@ -388,7 +417,11 @@ impl Core {
         };
 
         let (script, bad) = match std::env::var(SCRIPT_ENV) {
-            Ok(text) => Script::parse(&text),
+            Ok(text) if !SCRIPT_TAKEN.swap(true, Ordering::Relaxed) => Script::parse(&text),
+            Ok(_) => {
+                log::debug!(target: "core", "{SCRIPT_ENV}: the first boot's; this one has none");
+                (Script::default(), Vec::new())
+            }
             Err(_) => (Script::default(), Vec::new()),
         };
         for step in bad {
@@ -400,8 +433,11 @@ impl Core {
         let now = Instant::now();
         let power = power::Power::default();
         power.set(settings.host_performance);
-        Ok(Self {
+        let gpu = booted.shared.gpu.stats();
+        let mut core = Self {
             power,
+            flips_base: gpu.flips,
+            claim: Mutex::new(Some(claim)),
             shared: booted.shared,
             pads,
             data_dir,
@@ -429,18 +465,22 @@ impl Core {
                 slots_at: None,
                 pace: pacing::HoldPolicy::default(),
                 pace_at: now,
-                pace_mark: (0, 0),
+                // The renderer counts for the process: from here, for this boot.
+                pace_mark: (gpu.flips, gpu.vblanks),
                 stats_at: now,
                 stats: StatsMark::default(),
                 presents: 0,
                 shown: false,
                 fps: 0.0,
             }),
-        })
+        };
+        let mark = core.stats_mark(0);
+        core.ui.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).stats = mark;
+        Ok(core)
     }
 
-    fn gpu(&self) -> Option<&Gpu> {
-        self.shared.gpu.get()
+    fn gpu(&self) -> &Gpu {
+        self.shared.gpu
     }
 
     /// Pauses the guest (the menu opened) or lets it go on.
@@ -474,9 +514,7 @@ impl Core {
             if !stopped {
                 log::warn!(target: "core", "pause: the guest CPU did not stop within {PAUSE_WAIT:?}");
             }
-            if let Some(gpu) = self.gpu() {
-                gpu.set_paused(true);
-            }
+            self.gpu().set_paused(true);
             if let Some(apu) = self.shared.apu()
                 && !apu.pause()
             {
@@ -488,9 +526,7 @@ impl Core {
             if let Some(apu) = self.shared.apu() {
                 apu.resume();
             }
-            if let Some(gpu) = self.gpu() {
-                gpu.set_paused(false);
-            }
+            self.gpu().set_paused(false);
             log::debug!(target: "core", "resume: guest time stood at {:.3} s", stood as f64 / 1e9);
             lock(&self.shared.run).want_pause = false;
             self.shared.run_cv.notify_all();
@@ -508,17 +544,15 @@ impl Core {
         log::debug!(target: "core", "settings changed: {}", describe_change(&old, &new));
         // First: a restart reads them for the APU and the drives it makes.
         *lock(&self.shared.settings) = new.clone();
-        if let Some(gpu) = self.gpu() {
-            gpu.apply_settings(&new);
-            // The frame rate is the core's overlay, not the presenter's.
-            gpu.set_show_fps(false);
-        }
+        self.gpu().apply_settings(&new);
+        // The frame rate is the core's overlay, not the presenter's.
+        self.gpu().set_show_fps(false);
         if old.render_scale != new.render_scale {
             // The renderer makes everything again from guest memory, which
             // the guest must not be writing meanwhile.
             let was_paused = ui.paused;
             self.set_paused(ui, true);
-            let done = self.gpu().is_some_and(Gpu::rescale);
+            let done = self.gpu().rescale();
             log::debug!(
                 target: "core",
                 "render scale {}x: {}",
@@ -547,8 +581,7 @@ impl Core {
 
     /// Brings the overlay texture up to date with the menu and the HUD.
     fn update_overlay(&self, ui: &mut Ui, width: u32, height: u32, fps: f32) {
-        let Some(gpu) = self.gpu() else { return };
-        let presenter = gpu.presenter();
+        let presenter = self.gpu().presenter();
         let size = overlay_size(width, height, ui.settings.aspect);
         let want = if ui.menu.is_open() {
             Overlay::Menu
@@ -594,17 +627,13 @@ impl Core {
         ui.overlay = want;
     }
 
-    /// The statistics line, every few seconds.
-    fn log_stats(&self, ui: &mut Ui, now: Instant) {
-        let dt = now.duration_since(ui.stats_at);
-        if dt < STATS_EVERY {
-            return;
-        }
-        ui.stats_at = now;
+    /// The counters the statistics line is the difference of. Write
+    /// tracking's and the renderer's count for the process.
+    fn stats_mark(&self, presents: u64) -> StatsMark {
         let c = &self.shared.counters;
         let tracker = self.shared.tracker.stats();
-        let gpu = self.gpu().map(|g| g.stats()).unwrap_or_default();
-        let mark = StatsMark {
+        let gpu = self.gpu().stats();
+        StatsMark {
             traps: self.shared.cpu.traps.load(Ordering::Relaxed),
             exits: self.shared.cpu.exits.load(Ordering::Relaxed),
             mmio: c.mmio.load(Ordering::Relaxed),
@@ -613,7 +642,7 @@ impl Core {
             flips: gpu.flips,
             draws: gpu.draws,
             uneven: gpu.frame.uneven,
-            presents: ui.presents,
+            presents,
             audio_frames: self.shared.apu().map_or(0, |a| a.frames_pushed()),
             first_writes: tracker.first_writes,
             stale: tracker.stale_accesses,
@@ -621,7 +650,18 @@ impl Core {
             mailbox_waits: c.mailbox_waits.load(Ordering::Relaxed),
             usb: c.usb.load(Ordering::Relaxed),
             guest_cpu_ns: machine::guest_thread_cpu_ns(),
-        };
+        }
+    }
+
+    /// The statistics line, every few seconds.
+    fn log_stats(&self, ui: &mut Ui, now: Instant) {
+        let dt = now.duration_since(ui.stats_at);
+        if dt < STATS_EVERY {
+            return;
+        }
+        ui.stats_at = now;
+        let gpu = self.gpu().stats();
+        let mark = self.stats_mark(ui.presents);
         let last = std::mem::replace(&mut ui.stats, mark);
         let s = dt.as_secs_f64();
         // (saturating: a savestate loaded since the last line puts the
@@ -677,7 +717,7 @@ impl Core {
             Phase::Running | Phase::Paused | Phase::Stopped => None,
         };
         let ended = ended.or_else(|| {
-            let fatal = self.gpu()?.fatal()?;
+            let fatal = self.gpu().fatal()?;
             log::error!(target: "core", "the GPU cannot continue: {fatal}");
             Some(CoreState::Fatal(fatal.to_string()))
         });
@@ -755,10 +795,10 @@ impl Core {
         // While the guest is paused nothing is flipped; the menu keeps showing
         // the rate the title ran at.
         if !ui.paused {
-            ui.fps = self.gpu().map_or(0.0, |g| g.presenter().frame_stats().fps);
+            ui.fps = self.gpu().presenter().frame_stats().fps;
         }
         let fps = ui.fps;
-        let title_wide = self.gpu().and_then(Gpu::title_wide);
+        let title_wide = self.gpu().title_wide();
         ui.menu.set_status(&Status {
             cpu_backend: self.cpu_backend,
             gpu: "Vulkan",
@@ -804,10 +844,14 @@ impl Core {
 
         self.update_slots_page(ui, Instant::now());
         self.update_overlay(ui, width, height, fps);
-        let presented = self.gpu().is_some_and(|g| g.presenter().present(width, height));
+        let presented = self.gpu().presenter().present(width, height);
         if presented {
             ui.presents += 1;
-            if !ui.shown && self.gpu().is_some_and(|g| g.presenter().shown()) {
+            // (the presenter may still show the last boot's picture)
+            if !ui.shown
+                && self.gpu().presenter().shown()
+                && self.gpu().stats().flips > self.flips_base
+            {
                 ui.shown = true;
                 log::debug!(target: "core", "the title's first frame is on screen ({:.1} s after the first present call)",
                     (now - first).as_secs_f64());
@@ -840,7 +884,7 @@ impl Core {
     }
 
     fn take_screenshot(&self, ui: &mut Ui, path: &Path) -> bool {
-        let Some(gpu) = self.gpu() else { return false };
+        let gpu = self.gpu();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -854,8 +898,7 @@ impl Core {
 
     /// Logs how the screenshots asked for ended.
     fn finish_screenshots(&self, ui: &mut Ui) {
-        let Some(gpu) = self.gpu() else { return };
-        let presenter = gpu.presenter();
+        let presenter = self.gpu().presenter();
         ui.shots.retain(|path| match presenter.screenshot_result(path) {
             None => true,
             Some(Ok(())) => {
@@ -927,9 +970,7 @@ impl Core {
     /// The window's surface was lost or replaced: the next frame creates the
     /// swapchain again through the [`SurfaceProvider`].
     pub fn surface_changed(&self) {
-        if let Some(gpu) = self.gpu() {
-            gpu.presenter().reset_surface();
-        }
+        self.gpu().presenter().reset_surface();
     }
 
     /// The settings in effect.
@@ -953,7 +994,7 @@ impl Core {
             title: self.title.clone(),
             title_id: self.title_id,
             cpu_backend: self.cpu_backend.to_owned(),
-            fps: self.gpu().map_or(0.0, |g| g.presenter().frame_stats().fps),
+            fps: self.gpu().presenter().frame_stats().fps,
         }
     }
 
@@ -1096,7 +1137,7 @@ impl Core {
         if dt < 1.0 {
             return;
         }
-        let Some(stats) = self.gpu().map(Gpu::stats) else { return };
+        let stats = self.gpu().stats();
         let mark = (stats.flips, stats.vblanks);
         let last = std::mem::replace(&mut ui.pace_mark, mark);
         ui.pace_at = now;
@@ -1194,7 +1235,7 @@ impl Core {
     #[must_use]
     pub fn counters(&self) -> Counters {
         Counters {
-            flips: self.gpu().map_or(0, |g| g.stats().flips),
+            flips: self.gpu().stats().flips.saturating_sub(self.flips_base),
             guest_cpu_ns: machine::guest_thread_cpu_ns(),
             restarts: self.shared.restarts.load(Ordering::Relaxed),
         }
@@ -1204,19 +1245,20 @@ impl Core {
     /// runs): how many shared constants and were joined into batches.
     #[must_use]
     pub fn draw_stats(&self) -> DrawStats {
-        self.gpu().map(|g| g.stats().draws).unwrap_or_default()
+        self.gpu().stats().draws
     }
 
     /// Stops the guest, saves the shader caches and settings, and releases
-    /// the devices. Call before the window is destroyed.
+    /// the devices. Call before the window is destroyed. Another title can
+    /// boot afterwards, or the same one again.
     pub fn shutdown(self) {
         self.stop();
     }
 
     /// The shutdown, in an order in which nothing waits on a part that is
     /// already gone: the guest CPU first (it may be waiting for the renderer
-    /// or the APU), then the APU's frame thread, then the renderer, then the
-    /// link from write tracking to the renderer.
+    /// or the APU), then the APU's frame thread, then the title in the
+    /// renderer, which the process keeps for the next boot (`process`).
     fn stop(&self) {
         let Some(thread) = lock(&self.guest).take() else { return };
         log::debug!(target: "core", "shutting down");
@@ -1236,20 +1278,30 @@ impl Core {
                 log::warn!(target: "core", "the APU's frame thread did not park");
             }
             log::debug!(target: "core", "audio: {} frames went to the sink", apu.frames_pushed());
+            // A process has one APU at a time: the next boot makes its own
+            // once this one is gone. Other threads hold it only for a call.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&apu) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if Arc::strong_count(&apu) > 1 {
+                log::warn!(target: "core", "the APU is still in use: the next boot cannot make one");
+            }
         }
-        if let Some(gpu) = self.gpu() {
-            gpu.presenter().set_overlay(None);
-            let stats = gpu.stats();
-            log::debug!(target: "core", "video: {} frames rendered, {} flipped, {} presents, {} vblanks",
-                stats.frames, stats.flips, stats.presents, stats.vblanks);
-            gpu.shutdown();
-        }
+        self.pads.stop_rumble();
+        let gpu = self.gpu();
+        gpu.presenter().set_overlay(None);
+        let stats = gpu.stats();
+        log::debug!(target: "core", "video: {} frames rendered, {} flipped, {} presents, {} vblanks (in this process)",
+            stats.frames, stats.flips, stats.presents, stats.vblanks);
         let waits = self.shared.counters.frame_waits.load(Ordering::Relaxed);
         if waits != 0 {
             let held = self.shared.counters.frame_holds.load(Ordering::Relaxed);
             log::debug!(target: "core", "the renderer asked {waits} times for a frame-latency hold; {held} were taken");
         }
-        self.shared.tracker.set_events(None);
+        // The title ends in the renderer, its caches are saved, and the
+        // renderer, RAM and write tracking are as a new process has them.
+        drop(lock(&self.claim).take());
         save_settings(&self.data_dir, &lock(&self.ui).settings);
         log::debug!(target: "core", "shut down");
     }

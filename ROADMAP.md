@@ -33,8 +33,8 @@ Where xbemu is going. `docs/status.md` says where it is.
 2. **The modes of the one binary.** `--core` is first, once forge has a draft
    of its control channel: it needs nothing new from the renderer while xbemu
    keeps its own window. emuforge's button mapping replaces the app's fixed one.
-   Then come loading a title again in one process, the front end's own Vulkan
-   device, the C API, and the shared libretro adapter. All of them use forge's
+   Then come the front end's own Vulkan device, the C API, and the shared
+   libretro adapter. All of them use forge's
    standard wrapping.
 3. **Performance.** First the one
    [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)

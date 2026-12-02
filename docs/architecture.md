@@ -174,7 +174,13 @@ in which the menu is off and the front end controls the settings.
 
 The front end calls `Core::boot` and then `Core::frame` once per display
 refresh on one thread; `frame` takes the pads, runs the menu, feeds the
-title's controller ports, keeps the overlay current and presents. The data
+title's controller ports, keeps the overlay current and presents. After
+`Core::shutdown` the front end can boot the same disc again or another, in
+the same process: the renderer and the guest RAM are made by the first boot
+and kept, and everything else (the CPU backend, the kernel, the APU, the
+devices) is made anew. `xb_core::before_exit` stops the renderer before the
+window goes. `crates/xb-core/README.md` has what is kept and when a title
+needs a new process. The data
 directory holds `hdd/` (the hard disk's partitions), `eeprom.bin`, `cache/`
 (the renderer's caches) and `settings.txt`. `docs/development.md` has the
 layout and the hooks for automated runs.

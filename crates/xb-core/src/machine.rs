@@ -2,10 +2,15 @@
 //! implementations of the traits the leaf crates ask the machine for
 //! ([`GpuHost`], [`ApuHost`], [`TrackerEvents`], [`RelocateHooks`], the
 //! devices' clock and vblank counter).
+//!
+//! The renderer is made once in a process (`process.rs`), so the `GpuHost` it
+//! calls is [`Link`], which outlives the boots: what the renderer reads on its
+//! hot paths (RAM, write tracking, the page table) is the process's own, and
+//! the rest reaches the machine of the moment through it.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use xb_apu::{Apu, ApuHost};
 use xb_cpu::{
@@ -187,6 +192,13 @@ impl PageTable {
         self.entries[(va >> PAGE_SHIFT) as usize].load(Ordering::Acquire)
     }
 
+    /// Nothing mapped, as before a boot.
+    fn clear(&self) {
+        for e in &self.entries {
+            e.store(0, Ordering::Release);
+        }
+    }
+
     /// The physical address behind `va` if RAM is mapped there.
     pub(crate) fn translate(&self, va: u32) -> Option<u32> {
         let e = self.entry(va);
@@ -226,6 +238,16 @@ impl CpuShared {
             traps: AtomicU64::new(0),
             exits: AtomicU64::new(0),
         }
+    }
+
+    /// As [`CpuShared::new`] has it, for the next boot's CPU backend: no
+    /// mapping, no registers, no counts.
+    pub(crate) fn clear(&self) {
+        self.table.clear();
+        *lock(&self.regs) = Regs::default();
+        self.ran.store(false, Ordering::Relaxed);
+        self.traps.store(0, Ordering::Relaxed);
+        self.exits.store(0, Ordering::Relaxed);
     }
 }
 
@@ -389,8 +411,8 @@ pub(crate) struct Shared {
     pub(crate) control: RunControl,
     /// The kernel's frame-latency hold (`GpuHost::frame_wait`).
     pub(crate) frame: FrameHold,
-    /// The GPU, once created. It lives until the process ends.
-    pub(crate) gpu: OnceLock<Gpu>,
+    /// The GPU. It lives until the process ends (`process.rs`).
+    pub(crate) gpu: &'static Gpu,
     /// The APU while the machine is up. The guest-CPU thread's bus holds its
     /// own reference for register accesses.
     pub(crate) apu: Mutex<Option<Arc<Apu>>>,
@@ -417,6 +439,7 @@ impl Shared {
         hub: Arc<IrqHub>,
         kernel: Handles,
         settings: Settings,
+        gpu: &'static Gpu,
     ) -> Self {
         let Handles { clock, wake, control, frame } = kernel;
         Self {
@@ -428,7 +451,7 @@ impl Shared {
             wake,
             control,
             frame,
-            gpu: OnceLock::new(),
+            gpu,
             apu: Mutex::new(None),
             run: Mutex::new(RunState {
                 phase: Phase::Running,
@@ -462,7 +485,77 @@ impl Shared {
     }
 }
 
-impl GpuHost for Shared {
+impl Shared {
+    /// [`GpuHost::guest_hold`].
+    fn guest_hold(&self, on: bool) {
+        if !on_guest_thread() {
+            return;
+        }
+        if on {
+            if self.holds.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.hold_on.store(self.clock.hold_begin(), Ordering::Relaxed);
+            }
+        } else if self.holds.load(Ordering::Relaxed) != 0
+            && self.holds.fetch_sub(1, Ordering::Relaxed) == 1
+            && self.hold_on.swap(false, Ordering::Relaxed)
+        {
+            let end = self.clock.hold_end();
+            if end.left_out_ns != 0
+                && let Some(apu) = self.apu()
+            {
+                apu.guest_time_held(end.left_out_ns);
+            }
+        }
+    }
+
+    /// [`GpuHost::frame_wait`].
+    fn frame_wait(&self) {
+        // Taken by the kernel at its next kicked entry (`xb_kernel`'s
+        // `frame.rs`): the thread that finished the frame waits for a flip.
+        self.counters.frame_waits.fetch_add(1, Ordering::Relaxed);
+        // Only while the title keeps its rate with it (`pacing.rs`).
+        if self.hold_wanted.load(Ordering::Relaxed) {
+            self.counters.frame_holds.fetch_add(1, Ordering::Relaxed);
+            self.frame.request();
+            self.wake.wake();
+        }
+    }
+}
+
+/// The machine as the renderer sees it ([`GpuHost`]), for the life of the
+/// process: the renderer keeps the host it was made with.
+///
+/// What it reads and writes on its hot paths, guest memory by virtual
+/// address and write tracking, is the process's own (`process.rs`) and is
+/// reached without a lock. The rest is the machine that runs now
+/// ([`Link::attach`]): its clock, its wake and its APU; between boots there is
+/// none, and those calls do nothing (the GPU is paused then, so its timers
+/// do not ask).
+pub(crate) struct Link {
+    ram: Ram,
+    tracker: Arc<WriteTracker>,
+    cpu: Arc<CpuShared>,
+    machine: RwLock<Option<Arc<Shared>>>,
+}
+
+impl Link {
+    pub(crate) fn new(ram: Ram, tracker: Arc<WriteTracker>, cpu: Arc<CpuShared>) -> Self {
+        Self { ram, tracker, cpu, machine: RwLock::new(None) }
+    }
+
+    /// The machine the calls go to from now on, or `None` for none.
+    pub(crate) fn attach(&self, machine: Option<Arc<Shared>>) {
+        *self.machine.write().unwrap_or_else(PoisonError::into_inner) = machine;
+    }
+
+    /// The machine of the moment. A clone, so no lock is held while it is
+    /// called (it may call back).
+    fn machine(&self) -> Option<Arc<Shared>> {
+        self.machine.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl GpuHost for Link {
     fn va_read(&self, va: u32, buf: &mut [u8]) -> bool {
         let mut va = va;
         let mut done = 0;
@@ -545,50 +638,33 @@ impl GpuHost for Shared {
     }
 
     fn kick(&self) {
-        self.wake.wake();
+        if let Some(m) = self.machine() {
+            m.wake.wake();
+        }
     }
 
     fn guest_hold(&self, on: bool) {
-        if !on_guest_thread() {
-            return;
-        }
-        if on {
-            if self.holds.fetch_add(1, Ordering::Relaxed) == 0 {
-                self.hold_on.store(self.clock.hold_begin(), Ordering::Relaxed);
-            }
-        } else if self.holds.load(Ordering::Relaxed) != 0
-            && self.holds.fetch_sub(1, Ordering::Relaxed) == 1
-            && self.hold_on.swap(false, Ordering::Relaxed)
-        {
-            let end = self.clock.hold_end();
-            if end.left_out_ns != 0
-                && let Some(apu) = self.apu()
-            {
-                apu.guest_time_held(end.left_out_ns);
-            }
+        if let Some(m) = self.machine() {
+            m.guest_hold(on);
         }
     }
 
     fn frame_wait(&self) {
-        // Taken by the kernel at its next kicked entry (`xb_kernel`'s
-        // `frame.rs`): the thread that finished the frame waits for a flip.
-        self.counters.frame_waits.fetch_add(1, Ordering::Relaxed);
-        // Only while the title keeps its rate with it (`pacing.rs`).
-        if self.hold_wanted.load(Ordering::Relaxed) {
-            self.counters.frame_holds.fetch_add(1, Ordering::Relaxed);
-            self.frame.request();
-            self.wake.wake();
+        if let Some(m) = self.machine() {
+            m.frame_wait();
         }
     }
 
     fn frame_flipped(&self) {
-        if self.frame.flipped() {
-            self.wake.wake();
+        if let Some(m) = self.machine()
+            && m.frame.flipped()
+        {
+            m.wake.wake();
         }
     }
 
     fn frame_holds_timed_out(&self) -> u32 {
-        self.frame.timed_out()
+        self.machine().map_or(0, |m| m.frame.timed_out())
     }
 
     fn cpu_regs(&self) -> Option<CpuRegs> {
@@ -606,11 +682,12 @@ impl GpuHost for Shared {
     }
 
     fn guest_time_ns(&self) -> u64 {
-        self.clock.now_ns()
+        self.machine().map_or(0, |m| m.clock.now_ns())
     }
 
     fn guest_to_host_ns(&self, guest_ns: u64) -> u64 {
-        monotonic_ns() + self.clock.host_delay(guest_ns).as_nanos() as u64
+        let delay = self.machine().map_or(0, |m| m.clock.host_delay(guest_ns).as_nanos() as u64);
+        monotonic_ns() + delay
     }
 }
 
@@ -626,7 +703,7 @@ impl ApuHost for Shared {
 
 impl xb_devices::VblankCounter for Shared {
     fn vblanks(&self) -> u64 {
-        self.gpu.get().map_or(0, Gpu::vblank_count)
+        self.gpu.vblank_count()
     }
 }
 

@@ -597,6 +597,27 @@ impl Gpu {
         })
     }
 
+    /// Writes the pipeline cache and the record of the pipelines made, as
+    /// [`Gpu::shutdown`] does, for a title that has ended. Call after
+    /// [`Gpu::title_stop`] returned `true`. False if there was nothing to
+    /// write: the renderer never ran, or it lost its device.
+    pub fn save_caches(&self) -> bool {
+        let s = self.shared;
+        if !s.started.load(Ordering::Acquire) || s.fatal_set.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: plain getter.
+        if !unsafe { ffi::hle_back_running() } {
+            return false;
+        }
+        // SAFETY: the decoder is gone and the render thread has finished
+        // what it queued (`title_stop`, the caller's contract), so nothing
+        // else touches the caches' bookkeeping; as in `shutdown`.
+        unsafe { ffi::hle_back_save_caches() };
+        log::debug!(target: "gpu", "shader caches saved");
+        true
+    }
+
     /// Waits up to two seconds, with the decoder stopped, for the render
     /// thread and the GPU to finish what it queued.
     fn drain() -> bool {

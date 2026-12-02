@@ -63,9 +63,12 @@ Known problems with titles:
 - A title that does nothing but restart is ended: after eight restarts in a
   row that each come within three seconds and without a picture, the next one
   ends the session. One that shows pictures is left to go on.
-- One disc a process. A title restarts into any of its executables in the same
-  process, but the renderer cannot be torn down, and the amount of RAM is the
-  first executable's. The menu's Reset starts a new process.
+- Titles boot one after another in one process, and the menu's Reset boots the
+  disc again in it. A disc that needs another amount of RAM than the first one
+  booted in the process (a debug kit's 128 MiB after a retail title's 64, or
+  the other way round), or another GPU device, needs a new process: the
+  renderer is made once in a process. When a title restarts into another of
+  its executables, the amount of RAM stays the first executable's.
 - A title that changes the processor's own tables (its page directory or its
   interrupt table) has no savestates, as they do not hold the tables: Fable,
   Fable: The Lost Chapters, Hitman 2 and Xbox Music Mixer. With the translator
@@ -118,7 +121,7 @@ that are known: the rest of the list has not been checked point by point.
 | 3. Steps aside | there is no mode with the menu off and a front end in charge |
 | 4. Button mapping | it is fixed, and is the app's own |
 | 5. The base and settings | the base is xbemu's own features, apart from button mapping (4). Its settings are not a list of data that a front end can read. Widescreen applies at the next boot |
-| 6. Loading again | one disc a process |
+| 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
 | 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |
 | 9. Tested in every mode | there is only one mode to test |

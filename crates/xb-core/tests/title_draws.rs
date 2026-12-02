@@ -9,7 +9,7 @@
 //! constants block of its own.
 //!
 //! The same boot then changes the render scale twice and checks the title
-//! goes on drawing (a process can create the renderer once, so it is one
+//! goes on drawing (a process runs one title at a time, so it is one
 //! test).
 
 use std::ffi::CStr;

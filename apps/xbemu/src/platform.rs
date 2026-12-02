@@ -1,6 +1,6 @@
-//! The host-specific odds and ends: where data lives by default and how the
-//! program starts itself again. Each has one function with a `cfg` branch per
-//! platform, so a new host is added here and nowhere else.
+//! The host-specific odds and ends: where data lives by default. Each has one
+//! function with a `cfg` branch per platform, so a new host is added here and
+//! nowhere else.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -38,28 +38,6 @@ fn xdg_data_dir(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Opti
         .and_then(absolute)
         .or_else(|| home.and_then(absolute).map(|h| h.join(".local/share")))
         .map(|base| base.join("xbemu"))
-}
-
-/// Starts the program again with the same arguments, for the menu's Reset
-/// (the renderer cannot be created twice in one process). On Unix the new
-/// program replaces this one and the call returns only on failure; elsewhere
-/// it is started as a child and its exit status is returned.
-///
-/// # Errors
-/// The program could not be started.
-pub fn restart() -> std::io::Result<i32> {
-    let exe = std::env::current_exe()?;
-    let mut command = std::process::Command::new(exe);
-    command.args(std::env::args_os().skip(1));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec())
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(command.status()?.code().unwrap_or(1))
-    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! The emulation thread: boots the core, calls [`Core::frame`] in a loop
-//! and shuts the core down. Everything that touches the core or the
-//! gamepads happens here; see `main.rs` for the threading design.
+//! and shuts the core down; the menu's Reset shuts it down and boots the
+//! disc again. Everything that touches the core or the gamepads happens
+//! here; see `main.rs` for the threading design.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,8 +53,6 @@ pub enum Outcome {
     /// The window was closed, the menu's Quit was chosen, the title ended
     /// or the frame limit was reached.
     Finished,
-    /// The menu's Reset was chosen: start again in a new process.
-    Reset,
     /// The title cannot continue; the text says why.
     Fatal(String),
 }
@@ -150,29 +149,34 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
     let shared = session.shared;
     let mut hub = PadHub::new();
 
-    log::info!(target: "app", "booting {}", session.disc.display());
-    let core = match Core::boot(CoreConfig {
-        disc: session.disc,
-        data_dir: session.data_dir,
-        settings: None,
-        cpu_override: session.cpu,
-        surface: session.surface.clone(),
-        audio: session.audio,
-        pads_connected: hub.connected_mask(),
-    }) {
-        Ok(core) => core,
+    // The settings are the data directory's, which the last core saved.
+    let boot = |hub: &PadHub| {
+        log::info!(target: "app", "booting {}", session.disc.display());
+        let core = Core::boot(CoreConfig {
+            disc: session.disc.clone(),
+            data_dir: session.data_dir.clone(),
+            settings: None,
+            cpu_override: session.cpu,
+            surface: session.surface.clone(),
+            audio: session.audio.clone(),
+            pads_connected: hub.connected_mask(),
+        })?;
+        let info = core.info();
+        log::info!(
+            target: "app",
+            "running '{}' ({:08X}) on the {} CPU backend",
+            info.title, info.title_id, info.cpu_backend
+        );
+        Ok::<_, xb_core::BootError>((core, info))
+    };
+    let (mut core, mut info) = match boot(&hub) {
+        Ok(booted) => booted,
         Err(e) => {
             let _ = booted.send(Err(e.0.clone()));
             return Outcome::BootFailed(e.0);
         }
     };
     let _ = booted.send(Ok(()));
-    let info = core.info();
-    log::info!(
-        target: "app",
-        "running '{}' ({:08X}) on the {} CPU backend",
-        info.title, info.title_id, info.cpu_backend
-    );
 
     let stopping = || shared.stop.load(Ordering::Relaxed);
     // The surface is made for the window, which the event loop creates.
@@ -290,8 +294,17 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
                 break;
             }
             CoreState::ResetRequested => {
-                outcome = Outcome::Reset;
-                break;
+                // The console off and on: the same disc, in this process.
+                log::debug!(target: "app", "reset chosen in the menu");
+                core.shutdown();
+                (core, info) = match boot(&hub) {
+                    Ok(booted) => booted,
+                    Err(e) => {
+                        xb_core::before_exit();
+                        return Outcome::BootFailed(e.0);
+                    }
+                };
+                continue;
             }
             CoreState::Fatal(why) => {
                 outcome = Outcome::Fatal(why);
@@ -321,6 +334,7 @@ pub fn run(session: Session, booted: &Sender<Result<(), String>>) -> Outcome {
     log::debug!(target: "app", "shutting down after {frames} presented frame(s)");
     // Before the window can go: the core's presenter draws into it.
     core.shutdown();
+    xb_core::before_exit();
     outcome
 }
 

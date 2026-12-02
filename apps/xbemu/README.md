@@ -127,9 +127,11 @@ a fatal guest condition, `--frames`), the event loop only leaves. The main
 thread then sets the stop flag and joins the emulation thread, whose last
 act is `Core::shutdown`. The window outlives that by construction: the
 surface provider holds it and the core holds the provider. The audio stream
-is closed after the join. The menu's Reset shuts down the same way and then
-starts the program again (`exec` on Unix), because the renderer cannot be
-created twice in one process.
+is closed after the join. Before it returns, the emulation thread calls
+`xb_core::before_exit`, which stops the renderer while the window is still
+there. The menu's Reset shuts the core down on the emulation thread and
+boots the same disc again there, in the same window; the settings are the
+ones the core saved as it shut down.
 
 ## Audio
 

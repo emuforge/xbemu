@@ -9,7 +9,8 @@ title from a disc image and runs it. `Core` is the one API a front end uses.
 |---|---|
 | `lib.rs` | `Core` and the front-end API; the per-frame work (menu, pads, overlay, present, statistics); pause and resume; settings and their file; shutdown |
 | `guest.rs` | the guest-CPU thread: choosing the CPU backend, building the machine, booting the title, the run loop |
-| `machine.rs` | the state every thread may reach (`Shared`) and the traits the leaf crates ask the machine to implement: `GpuHost`, `ApuHost`, `TrackerEvents`, `RelocateHooks`, the devices' clock and vblank counter; the shared copy of the guest's page table |
+| `process.rs` | what a process keeps from one boot to the next: the renderer, the guest RAM, the interrupt hub, write tracking and the page table's shared copy, and the forwarders to the machine of the moment |
+| `machine.rs` | the state every thread may reach (`Shared`) and the traits the leaf crates ask the machine to implement: `GpuHost` (`Link`), `ApuHost`, `TrackerEvents`, `RelocateHooks`, the devices' clock and vblank counter; the shared copy of the guest's page table |
 | `bus.rs` | `xb_cpu::Bus` (registers by physical address, ports, the page-fault policy, the TSC) and `xb_kernel::Platform` |
 | `disc_info.rs` | what a disc image holds, without booting it |
 | `script.rs` | `XBEMU_SCRIPT`, a scripted session for automated runs |
@@ -29,14 +30,17 @@ Core::surface_changed(&self)
 Core::settings(&self) -> Settings;  Core::set_settings(&self, Settings)
 Core::info(&self) -> SessionInfo { title, title_id, cpu_backend, fps }
 Core::counters(&self) -> Counters { flips, guest_cpu_ns }
-Core::shutdown(self)                           // also on drop
+Core::shutdown(self)                           // also on drop; then a title can boot again
+before_exit()                                  // stops the renderer for good, before the window goes
 
 disc_info(&Path) -> Result<DiscInfo, String>   // the title on an image, without booting it
 HeadlessSurface                                // a SurfaceProvider with no window
 ```
 
 `Core::frame` is called in a loop on the thread that owns the window's
-surface. `Frame::presented` is the presenter's answer: it is also `true` for
+surface. One `Core` runs at a time in a process; after `Core::shutdown`
+another boots, of the same disc or another (below, "Titles one after
+another"). A front end calls `before_exit` after the last shutdown. `Frame::presented` is the presenter's answer: it is also `true` for
 a refresh that had no new frame of the title to show, so it counts window
 refreshes, not the title's frames (`SessionInfo::fps` is the title's rate).
 
@@ -52,24 +56,63 @@ refreshes, not the title's frames (`SessionInfo::fps` is the title's rate).
 booted the title; a failure there is the boot's error. The two threads share
 `machine::Shared` (an `Arc`): atomics, the write tracker, the kernel's
 handles, the GPU, and the pause protocol (`RunState` under a mutex with a
-condition variable).
+condition variable). The renderer's timers and threads belong to the
+process and outlive a boot.
 
 ## What boot does, in order
 
 1. Data directory: `hdd/` (the hard disk; the kernel keeps the EEPROM beside
    it, so `eeprom.bin` is in the data directory), `cache/` (the renderer's
    caches), `settings.txt`.
-2. Opens the disc; RAM of `xb_kernel::ram_size_for` bytes.
+2. Opens the disc, and claims the process (`process::claim`): RAM of
+   `xb_kernel::ram_size_for` bytes, new for the first boot and the
+   process's own after that.
 3. On the guest-CPU thread: the CPU backend (`Settings::cpu`, or
    `CoreConfig::cpu_override`; Auto takes KVM when `KvmCpu::probe` and
-   `KvmCpu::new` succeed, else the translator, and logs which and why), the
-   write tracker over `cpu.protector()`, the kernel, the GPU, the APU, the
-   register-level devices.
+   `KvmCpu::new` succeed, else the translator, and logs which and why); the
+   process's parts (`process::for_boot`: made the first time, made ready
+   for another title after that), with write tracking over the backend's
+   `protector()`; the kernel's handles and `Shared`, which the renderer's
+   `Link` is pointed at; then the kernel, the APU and the register-level
+   devices.
 4. Device windows mapped: the NV2A's 16 MiB at `0xFD00_0000`, and
    `0xFE00_0000..0xFFFE_0000` as one run (the KVM backend keeps the pages
    above).
 5. `Kernel::boot`, `Kernel::sync_cpu` (so the renderer can read the XBE's
    headers through the page table), `Gpu::title_start`, `Apu::start`.
+
+## Titles one after another
+
+The renderer keeps its state in C globals and is made once in a process
+(`xb-gpu`, "One `Gpu` per process"); it keeps the RAM pointer, the interrupt
+hub and the `GpuHost` it was made with. So the first boot makes them and
+`process.rs` keeps them for the life of the process: the `Gpu`, the guest
+RAM, the `IrqHub`, the write tracker, the page table's shared copy
+(`CpuShared`) and `Link`, the `GpuHost`. `Link` serves the renderer's hot
+paths (guest memory by virtual address, write tracking) from the process's
+own parts without a lock; its other calls (the guest's clock, kicks, the
+frame-latency hold, `guest_hold`) go to the `Shared` of the boot that runs,
+behind a read lock, and do nothing between boots. The hub's kick goes the
+same way. Write tracking reaches the backend's page protection, and the
+renderer's presenter the boot's window, through forwarders.
+
+Each boot makes everything else again: the CPU backend (a KVM VM, or a
+translator), the kernel and its handles, `Shared`, the APU, the devices and
+the pads. Taking the process (`process::for_boot`) zeroes RAM, clears the
+page table's copy, lowers every line, applies the boot's settings to the
+renderer, takes the boot's surface provider (`reset_surface`) and lets the
+vertical blank go again.
+
+A boot is refused, with a reason, while another `Core` runs; after
+`before_exit` or a renderer that failed (it lost the device, or a title
+did not stop); when the title needs another amount of RAM than the
+process's first (a debug kit's 128 MiB after a retail title's 64: the
+renderer takes the size once); and when the surface provider needs other
+Vulkan instance extensions than the first one's. Those need a new process,
+and so does another GPU device.
+
+The renderer's caches stay in the first boot's data directory, and are
+the first title's ("Titles can follow each other" in `xb-gpu`'s README).
 
 ## A title restarts
 
@@ -122,8 +165,17 @@ in a state's header, and the slots' folder, are the disc's first title's.
   working until then), then `Gpu::set_paused(true)` and `Apu::pause`. Guest
   time stands still while paused. Resuming goes the other way round.
 - **Shutdown order:** the guest-CPU thread (stop and join; the kernel, CPU
-  and devices are dropped there), the APU (stop, then dropped), the overlay
-  and `Gpu::shutdown`, `tracker.set_events(None)`, the settings file.
+  and devices are dropped there), the APU (stop, then dropped, so the next
+  boot can make one), the motors, the overlay; then the claim on the
+  process ends (`process::Claim`): the vertical blank is held,
+  `Gpu::title_stop`, `Gpu::save_caches`, `Link` points at no machine, write
+  tracking has no backend and every page is open and untracked
+  (`set_dirty`, `reset`), every line is lowered. Then the settings file.
+  `Gpu::shutdown` runs once, in `before_exit`. Write tracking's link to the
+  renderer (`set_events`) is made with the renderer and stays.
+- **One title at a time.** The claim on the process is taken in
+  `Core::boot` before anything is made and given back after the guest CPU
+  and the APU have stopped, on every way out.
 - **The frame rate HUD is the core's overlay** (`xb_menu::draw_hud`); the
   presenter's own counter stays off.
 - `GpuHost::guest_hold` acts only on the guest-CPU thread (a thread-local
@@ -150,9 +202,10 @@ Everything else applies while the title runs.
 
 ## `unsafe`
 
-Allowed. Five blocks, each with a `// SAFETY:` comment: `Gpu::new` and
-`GuestRam::new` (handing the RAM mapping to the C), and three libc clock
-calls in `machine.rs`.
+Allowed. Six blocks, each with a `// SAFETY:` comment: `Gpu::new` and
+`GuestRam::new` (handing the RAM mapping to the C), the surface
+forwarder's `create_surface` in `process.rs`, and three libc clock calls in
+`machine.rs`.
 
 ## Logs
 
@@ -169,6 +222,7 @@ tracking's.
 ```
 cargo test -p xb-core
 cargo test -p xb-core --test title_session -- --nocapture
+cargo test -p xb-core --test title_reload -- --nocapture
 ```
 
 Unit tests cover the shared page table, the fault policy's table check, the
@@ -179,4 +233,10 @@ translator and a Vulkan device), waits for a steady frame rate, pauses and
 resumes it through the menu, checks that the stick clicks open the menu only
 once `menu_combo` names them, changes a setting and shuts down. It passes
 with a printed note when the titles stash has no `halo-ce`
-(`titles/README.md`).
+(`titles/README.md`). `tests/title_reload.rs` boots titles one after another
+in one process (Fuzion Frenzy twice, Halo on the translator, Chicago
+Enforcer with its restart) and sees each show pictures; it checks that no
+second title boots beside one, that a shut-down title leaves no thread
+behind, and that nothing boots after `before_exit`. It needs `fuzion-frenzy`,
+`halo-ce` and `chicago-enforcer`. Each test file is one test: a process
+runs one title at a time.

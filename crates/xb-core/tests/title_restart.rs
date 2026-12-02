@@ -5,7 +5,7 @@
 //! once (`XLaunchNewImage`). The game then has to draw in the same process.
 //! A state of the launcher has to load while the game runs, and the game's
 //! while the launcher does: each boots its own executable first. (A process
-//! can create the renderer once, so it is one test.)
+//! runs one title at a time, so it is one test.)
 
 use std::ffi::CStr;
 use std::sync::Arc;
