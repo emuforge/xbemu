@@ -25,4 +25,4 @@ log = "0.4.29"
 xb-testkit = { path = "../xb-testkit" }
 # Tests only: guest programs run under the real kernel on hardware
 # virtualization (a same-layer crate, allowed for cross-checking).
-xb-cpu-kvm = { path = "../xb-cpu-kvm" }
+xb-cpu-kvm = { path = "../xb-cpu-kvm", features = ["testing"] }

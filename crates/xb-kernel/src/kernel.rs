@@ -23,11 +23,12 @@ use xb_mem::{Ram, RelocateHooks, WriteTracker};
 use xb_types::CONTIG_WINDOW;
 use xb_types::irq::IrqHub;
 
-use crate::clock::{GuestClock, RunControl, Ticker, WakeHandle};
+use crate::clock::{GuestClock, RunControl, Sampler, Ticker, WakeHandle};
 use crate::exports::{self, Abi, ORDINAL_MAX};
 use crate::gm::{Fault, GuestMem, KResult};
 use crate::platform::Platform;
 use crate::run::{ConsoleConfig, Stop};
+use crate::spin::Why;
 use crate::{apc, ex, fast, intr, io, ke, loader, mm, ob, pool, ps, seh, timer, xc};
 
 /// Where the kernel's area starts: the address the real kernel image has.
@@ -301,6 +302,16 @@ pub(crate) struct SpinState {
     /// When the thread held in a wait loop next runs whatever the proof
     /// says ([`SPIN_RUN_EVERY`]); `None` while no loop is being waited out.
     pub run_at: Option<std::time::Instant>,
+    /// The last proof, if the last look was one.
+    pub proof: Option<crate::spin::Proof>,
+    /// What the samples said, while the census runs. It decides nothing.
+    pub census: crate::spin::SpinCensus,
+}
+
+/// Whether the census runs (`XBEMU_CENSUS=1`).
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XBEMU_CENSUS").is_some_and(|v| v != "0"))
 }
 
 impl KernelConfig {
@@ -333,6 +344,8 @@ pub struct Kernel {
     pub(crate) control: RunControl,
     pub(crate) flip_hold: crate::frame::FrameHold,
     pub(crate) ticker: Ticker,
+    /// The census's sampler, while it runs.
+    sampler: Option<Sampler>,
     pub(crate) hub: Arc<IrqHub>,
     pub(crate) console: ConsoleConfig,
 
@@ -427,6 +440,7 @@ impl Kernel {
         }
         let Handles { clock, wake, control, frame: flip_hold } = cfg.handles.restart();
         let ticker = Ticker::new(clock.clone(), wake.clone());
+        let sampler = census_on().then(|| Sampler::new(wake.clone()));
         let mut k = Self {
             gm: GuestMem::new(cfg.ram, cfg.tracker, cfg.relocate_hooks),
             clock,
@@ -434,6 +448,7 @@ impl Kernel {
             control,
             flip_hold,
             ticker,
+            sampler,
             hub: cfg.irq,
             console: cfg.console,
             tramp_va: [0; ORDINAL_MAX],
@@ -1239,7 +1254,12 @@ impl Kernel {
     /// guest looks at (completed I/O, interrupt lines, the scheduler).
     pub(crate) fn entry(&mut self, p: &mut dyn Platform, exit: Exit) {
         self.stats.entries += 1;
-        self.ticker.refreshed();
+        // The census's kick is no reason to look for a wait, nor for the
+        // clock to leave its tick out: with it, the kernel does as without.
+        let sampled = matches!(exit, Exit::Kicked) && self.census_sample();
+        if !sampled {
+            self.ticker.refreshed();
+        }
         match exit {
             Exit::Trap => {
                 let ordinal = self.eip().wrapping_sub(TRAP_VA);
@@ -1249,7 +1269,7 @@ impl Kernel {
                 // The guest stopped for an asserted line, the clock or a
                 // request; EIP stays.
                 self.stats.kicked += 1;
-                self.spin.sample = true;
+                self.spin.sample = !sampled;
                 self.update_time();
                 self.clock_tick(p);
                 self.io_take_timing();
@@ -1350,15 +1370,16 @@ impl Kernel {
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
-        let running =
-            self.current.is_some_and(|t| self.threads[t].state == ps::ThreadState::Running);
-        if !running || regs.eflags & eflags::IF == 0 || self.irql() >= 2 || self.stop.is_some() {
-            return false;
+        let began = census_on().then(std::time::Instant::now);
+        let walk = self.look_here();
+        if let Some(began) = began {
+            self.spin.census.looks += 1;
+            self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
         }
-        let gm = &self.gm;
-        let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
-        let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN) };
-        if !crate::spin::is_wait_loop(&regs, &env) {
+        if let Err(miss) = walk {
+            if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
+                return false;
+            }
             self.spin.run_at = None;
             return false;
         }
@@ -1377,6 +1398,67 @@ impl Kernel {
             log::debug!(target: "kernel", "wait loop at {:08x}: the host waits with it (the first found; later ones are not logged)", regs.eip);
         }
         self.spin.eip = regs.eip;
+        true
+    }
+
+    /// [`Kernel::walk_here`], with the last proof in place of the walk while
+    /// it holds: a wait is proven again up to a thousand times a second, and
+    /// a walk can have 2,000 instructions.
+    fn look_here(&mut self) -> Result<(), crate::spin::Miss> {
+        let walk = self.walk_here(self.spin.proof.as_ref());
+        match walk {
+            Ok(None) => Ok(()),
+            Ok(proof) => {
+                self.spin.proof = proof;
+                Ok(())
+            }
+            Err(miss) => {
+                self.spin.proof = None;
+                Err(miss)
+            }
+        }
+    }
+
+    /// The walk (`spin.rs`) from where the running thread is, or why no
+    /// wait is looked for there. `None` in place of a new proof: `last`
+    /// holds.
+    fn walk_here(
+        &self,
+        last: Option<&crate::spin::Proof>,
+    ) -> Result<Option<crate::spin::Proof>, crate::spin::Miss> {
+        let regs = self.frame.regs;
+        let running =
+            self.current.is_some_and(|t| self.threads[t].state == ps::ThreadState::Running);
+        let not_walked = if !running || self.stop.is_some() {
+            Some(Why::NoThread)
+        } else if regs.eflags & eflags::IF == 0 {
+            Some(Why::Masked)
+        } else if self.irql() >= 2 {
+            Some(Why::Irql)
+        } else {
+            None
+        };
+        if let Some(why) = not_walked {
+            return Err(crate::spin::Miss { why, at: regs.eip });
+        }
+        let gm = &self.gm;
+        let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+        let alone = self.yield_finds_none();
+        let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN), alone };
+        if last.is_some_and(|last| last.holds(&regs, &env)) {
+            return Ok(None);
+        }
+        crate::spin::prove_wait_loop(&regs, &env).map(Some)
+    }
+
+    /// Counts where the thread is if the census asked for this kick, before
+    /// an interrupt's handler takes its place. Whether it did.
+    fn census_sample(&mut self) -> bool {
+        if !self.sampler.as_ref().is_some_and(Sampler::take) {
+            return false;
+        }
+        let walk = self.walk_here(None);
+        self.spin.census.add(walk);
         true
     }
 
@@ -1414,9 +1496,7 @@ impl Kernel {
 
     /// The per-second statistics line, at DEBUG.
     fn stats_tick(&mut self) {
-        static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let census =
-            *CENSUS.get_or_init(|| std::env::var_os("XBEMU_CENSUS").is_some_and(|v| v != "0"));
+        let census = census_on();
         if self.stats.entries & 0xFF != 0
             || !(census || log::log_enabled!(target: "kernel", log::Level::Debug))
         {
@@ -1467,6 +1547,11 @@ impl Kernel {
             (self.mm.decommits - st.decommits_seen) as f64 / s,
             st.dpc_wait_max_ns as f64 / 1e6, st.dpc_run_max_ns as f64 / 1e6, st.dpc_slow,
             holds.holds, holds.longest_ns as f64 / 1e6, holds.left_out_ns as f64 / 1e6);
+        if census {
+            let waiting = self.sampler.as_ref().map_or(0, Sampler::take_waiting);
+            let line = self.spin.census.take_line();
+            log::info!(target: "kernel", "census: samples in {s:.1} s: host waits {waiting} {line}");
+        }
         self.io_stats_log(s);
         let (contig, virt, blocks) = self.mm_usage();
         log::debug!(target: "kernel",

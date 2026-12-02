@@ -230,6 +230,8 @@ struct WakeState {
 struct WakeShared {
     state: Mutex<WakeState>,
     cv: Condvar,
+    /// A host wait is under way (for the census's sampler).
+    waiting: AtomicBool,
 }
 
 /// Brings the guest-CPU thread back to the kernel: kicks the CPU out of guest
@@ -247,6 +249,7 @@ impl WakeHandle {
         Self(Arc::new(WakeShared {
             state: Mutex::new(WakeState { pending: false, kicker: None }),
             cv: Condvar::new(),
+            waiting: AtomicBool::new(false),
         }))
     }
 
@@ -286,12 +289,14 @@ impl WakeHandle {
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
         let mut s = lock(&self.0.state);
         if !s.pending && !timeout.is_zero() {
+            self.0.waiting.store(true, Ordering::Relaxed);
             s = self
                 .0
                 .cv
                 .wait_timeout_while(s, timeout, |s| !s.pending)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+            self.0.waiting.store(false, Ordering::Relaxed);
         }
         std::mem::take(&mut s.pending)
     }
@@ -477,6 +482,75 @@ impl Drop for Ticker {
     }
 }
 
+/// The census's own look at the guest (`XBEMU_CENSUS=1`): a kick about every
+/// millisecond, at uneven times.
+///
+/// The other kicks cannot say where a title's time goes. The clock's tick
+/// leaves alone a guest that keeps entering the kernel, and lines are
+/// asserted when the hardware does something, which is when a title has
+/// something to do.
+pub(crate) struct Sampler {
+    shared: Arc<SamplerShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct SamplerShared {
+    quit: AtomicBool,
+    /// A kick was sent for a sample.
+    due: AtomicBool,
+    /// Looks that found the guest CPU's thread in a host wait.
+    waiting: AtomicU32,
+}
+
+impl Sampler {
+    pub(crate) fn new(wake: WakeHandle) -> Self {
+        let shared = Arc::new(SamplerShared {
+            quit: AtomicBool::new(false),
+            due: AtomicBool::new(false),
+            waiting: AtomicU32::new(0),
+        });
+        let s = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("xb-census".to_owned())
+            .spawn(move || {
+                let mut x = 0x9E37_79B9_u32;
+                while !s.quit.load(Ordering::Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    std::thread::sleep(Duration::from_micros(700 + u64::from(x % 600)));
+                    if wake.0.waiting.load(Ordering::Relaxed) {
+                        s.waiting.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        s.due.store(true, Ordering::Release);
+                        wake.kick();
+                    }
+                }
+            })
+            .ok();
+        Self { shared, thread }
+    }
+
+    /// Whether a kick was sent for a sample since the last call.
+    pub(crate) fn take(&self) -> bool {
+        self.shared.due.swap(false, Ordering::AcqRel)
+    }
+
+    /// Looks that found a host wait since the last call.
+    pub(crate) fn take_waiting(&self) -> u32 {
+        self.shared.waiting.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// The longest the clock thread sleeps between looks, in clock periods.
 const MAX_BACKOFF: u64 = 4;
 
@@ -608,6 +682,23 @@ mod tests {
         assert!(w.wait(Duration::from_secs(10)));
         assert!(!w.take());
         t.join().unwrap();
+    }
+
+    #[test]
+    fn the_sampler_kicks_a_running_guest_and_only_counts_a_host_wait() {
+        let wake = WakeHandle::new();
+        let kicks = Arc::new(AtomicU32::new(0));
+        let k = Arc::clone(&kicks);
+        wake.set_kicker(Some(Kicker::new(move || {
+            k.fetch_add(1, Ordering::SeqCst);
+        })));
+        let s = Sampler::new(wake.clone());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(kicks.load(Ordering::SeqCst) > 3);
+        assert!(s.take());
+        s.take_waiting();
+        assert!(!wake.wait(Duration::from_millis(30)), "a sample does not end a wait");
+        assert!(s.take_waiting() > 3);
     }
 
     #[test]

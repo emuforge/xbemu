@@ -502,6 +502,18 @@ impl Kernel {
         self.sched.slice_due = Some(now + self.quantum_ns());
     }
 
+    /// Whether a yield of thread `cur` could give the CPU to thread `i`.
+    fn yields_to(&self, cur: usize, i: usize) -> bool {
+        let t = &self.threads[i];
+        i != cur && t.state == ThreadState::Ready && t.suspend == 0 && !self.is_kernel_thread(i)
+    }
+
+    /// Whether `NtYieldExecution` by the running thread would find no thread
+    /// to give way to, and return STATUS_NO_YIELD_PERFORMED.
+    pub(crate) fn yield_finds_none(&self) -> bool {
+        self.current.is_some_and(|cur| !(0..self.threads_hi).any(|i| self.yields_to(cur, i)))
+    }
+
     /// The running thread gives way to another ready thread; `false`: no
     /// other thread ready, no yield.
     pub(crate) fn ps_yield(&mut self) -> bool {
@@ -511,11 +523,8 @@ impl Kernel {
         };
         // With no other thread ready, NT's NtYieldExecution switches to none
         // and returns STATUS_NO_YIELD_PERFORMED, the thread's quantum and
-        // boost as they were.
-        let candidate = |k: &Kernel, i: usize| {
-            let t = &k.threads[i];
-            i != cur && t.state == ThreadState::Ready && t.suspend == 0 && !k.is_kernel_thread(i)
-        };
+        // boost as they were. The wait prover (`spin.rs`) counts on that.
+        let candidate = |k: &Kernel, i: usize| k.yields_to(cur, i);
         if !(0..self.threads_hi).any(|i| candidate(self, i)) {
             self.resched = true; // the timers, I/O and interrupts looked at all the same
             return false;
