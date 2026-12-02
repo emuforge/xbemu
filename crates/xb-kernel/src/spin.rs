@@ -30,7 +30,11 @@
 //! * anywhere else, only the bytes already there.
 //!
 //! Device registers are not RAM, so a loop that polls one is never proven,
-//! and neither is one that reads the time stamp counter or calls the kernel.
+//! and neither is one that reads the time stamp counter or calls the kernel,
+//! but for `NtYieldExecution` while no other thread is ready: it returns
+//! STATUS_NO_YIELD_PERFORMED then and changes nothing the guest sees
+//! (Spikeout, Steel Battalion and Championship Bowling yield in a loop
+//! about 450,000 times a second).
 //!
 //! The kernel does not stake a session on the proof: a thread it holds is
 //! run for real every `SPIN_RUN_EVERY` all the same, so a proof that is
@@ -62,6 +66,12 @@ const STACK_ROOM: u32 = 1024;
 /// How far over the stack pointer the walk may store what it undoes.
 const STACK_ABOVE: u32 = 4096;
 
+/// `NtYieldExecution`'s ordinal.
+const NT_YIELD_EXECUTION: u32 = 238;
+
+/// What `NtYieldExecution` returns with no other thread ready.
+pub(crate) const STATUS_NO_YIELD_PERFORMED: u32 = 0x4000_0024;
+
 /// What the prover needs of the machine.
 pub(crate) struct Env<'a> {
     /// Copies guest RAM at an address into the buffer; `false` where no RAM
@@ -70,6 +80,9 @@ pub(crate) struct Env<'a> {
     /// The kernel's entry addresses, `[start, end)`: code there is not guest
     /// code.
     pub trap: (u32, u32),
+    /// No other thread is ready, of any priority: a yield finds none to give
+    /// way to.
+    pub alone: bool,
 }
 
 /// Why a walk is no proof: the first thing it met that it cannot take for
@@ -192,12 +205,15 @@ pub(crate) struct Proof {
     /// Each byte that was read, in address order. One whose value made no
     /// difference has none: it only has to be RAM.
     read: Vec<(u32, Option<u8>)>,
+    /// It yields: no other thread may be ready.
+    yields: bool,
 }
 
 impl Proof {
     /// Whether the walk from `regs` would be the same now.
     pub fn holds(&self, regs: &Regs, env: &Env) -> bool {
         self.regs == *regs
+            && (env.alone || !self.yields)
             && self.read.iter().all(|&(at, was)| {
                 let mut b = [0u8];
                 (env.read)(at, &mut b) && was.is_none_or(|was| was == b[0])
@@ -252,7 +268,8 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
         if w.eip == regs.eip {
             if w.is_as_at_the_start(regs) {
                 let miss = Miss { why: Why::Changing, at: regs.eip };
-                return Ok(Proof { regs: *regs, read: w.take_read().ok_or(miss)? });
+                let read = w.take_read().ok_or(miss)?;
+                return Ok(Proof { regs: *regs, read, yields: w.yields });
             }
             came_back = true;
         }
@@ -303,6 +320,8 @@ struct Walk<'a> {
     undef: u32,
     /// An undefined flag was used.
     used_undef: Cell<bool>,
+    /// It went through `NtYieldExecution`.
+    yields: bool,
     /// The base of FS, and what the instruction's prefix adds to its
     /// memory operand's address (that, or zero).
     fs_base: u32,
@@ -334,6 +353,7 @@ impl<'a> Walk<'a> {
             used_undef: Cell::new(false),
             fs_base: regs.fs_base,
             seg: 0,
+            yields: false,
             used: Cell::new(0),
             replaced: 0,
             env,
@@ -792,6 +812,16 @@ impl<'a> Walk<'a> {
     /// defined.
     fn step(&mut self) -> Result<(), Why> {
         self.seg = 0;
+        let ordinal = self.eip.wrapping_sub(self.env.trap.0);
+        if ordinal == NT_YIELD_EXECUTION && self.env.alone {
+            // As the kernel returns from it (a stdcall without arguments):
+            // EDX:EAX the result, the return address popped.
+            self.eip = self.pop()?;
+            self.wr(reg::EAX, STATUS_NO_YIELD_PERFORMED);
+            self.wr(reg::EDX, 0);
+            self.yields = true;
+            return Ok(());
+        }
         self.instruction()?;
         if self.used_undef.get() { Err(Why::Undefined) } else { Ok(()) }
     }
@@ -1113,6 +1143,14 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// One step of the walk from `regs`: the registers after it.
+#[cfg(test)]
+pub(crate) fn step_once(regs: &Regs, env: &Env) -> Result<Regs, Why> {
+    let mut w = Walk::new(regs, env);
+    w.step()?;
+    Ok(Regs { gpr: w.r, eip: w.eip, eflags: w.fl, fs_base: regs.fs_base })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,7 +1188,7 @@ mod tests {
                 buf.copy_from_slice(&m[a..a + n]);
                 true
             };
-            f(&Env { read: &read, trap: (0x3_0000, 0x3_1000) })
+            f(&Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true })
         }
 
         fn proves(&self, regs: &Regs) -> bool {
@@ -1318,7 +1356,7 @@ mod tests {
             buf.copy_from_slice(&m[a as usize..a as usize + buf.len()]);
             true
         };
-        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000) };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true };
         let start = regs_at(CODE);
         let mut w = Walk::new(&start, &env);
         for _ in 0..n {
@@ -1393,7 +1431,7 @@ mod tests {
             assert!(used > 40, "{n}: only {used} bytes");
             // Where its memory was is no RAM any more.
             let nothing = |_: u32, _: &mut [u8]| false;
-            assert!(!proof.holds(&r, &Env { read: &nothing, trap: (0, 0) }));
+            assert!(!proof.holds(&r, &Env { read: &nothing, trap: (0, 0), alone: true }));
         }
     }
 
@@ -1416,9 +1454,60 @@ mod tests {
             }
             true
         };
-        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000) };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true };
         let walk = prove_wait_loop(&regs_at(CODE), &env);
         assert_eq!(walk, Err(Miss { why: Why::Changing, at: CODE }));
+    }
+
+    /// Spikeout's wait (000194b0 and its callers): a function that yields and
+    /// says whether it did, called until a flag at DATA is set. The kernel's
+    /// entry for NtYieldExecution is at DATA+8.
+    fn yield_loop() -> Vec<u8> {
+        let mut c = vec![0x83, 0x3D]; // top: cmp dword [DATA], 0
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x00, 0x75, 0x07, 0xE8, 0x12, 0, 0, 0, 0xEB, 0xF0, 0xF4]); // jne out; call f; jmp top; out: hlt
+        c.resize(0x20, 0x90);
+        c.extend([0xFF, 0x15]); // f: call [DATA+8]
+        c.extend((DATA + 8).to_le_bytes());
+        c.extend([0x31, 0xC9, 0x3D, 0x24, 0, 0, 0x40, 0x0F, 0x95, 0xC1, 0x89, 0xC8, 0xC3]); // xor ecx, ecx; cmp eax, 0x40000024; setne cl; mov eax, ecx; ret
+        c
+    }
+
+    #[test]
+    fn a_loop_that_yields_is_proven_while_no_other_thread_is_ready() {
+        let m = Mem::new(&yield_loop());
+        m.w32(DATA + 8, 0x3_0000 + NT_YIELD_EXECUTION);
+        let r = run_to(&m, 30);
+        let with = |alone: bool| {
+            let read = |a: u32, buf: &mut [u8]| {
+                buf.copy_from_slice(&m.0.borrow()[a as usize..a as usize + buf.len()]);
+                true
+            };
+            let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone };
+            (prove_wait_loop(&r, &env), env.alone)
+        };
+        let (proof, _) = with(true);
+        let proof = proof.expect("a wait");
+        assert!(proof.yields);
+        let (walk, _) = with(false);
+        let at_call = CODE + 0x20;
+        let ready = Miss { why: Why::Kernel(NT_YIELD_EXECUTION), at: at_call };
+        assert_eq!(walk.map(|_| ()), Err(ready), "a thread is ready: it gives way");
+        let holds = |alone: bool| {
+            let read = |a: u32, buf: &mut [u8]| {
+                buf.copy_from_slice(&m.0.borrow()[a as usize..a as usize + buf.len()]);
+                true
+            };
+            proof.holds(&r, &Env { read: &read, trap: (0x3_0000, 0x3_1000), alone })
+        };
+        assert!(holds(true));
+        assert!(!holds(false), "the proof needs no thread ready");
+        m.w32(DATA, 1);
+        assert!(!m.proves(&r), "the flag is set: it leaves");
+        // Another kernel export at the same place is no proof.
+        m.w32(DATA, 0);
+        m.w32(DATA + 8, 0x3_0000 + 126);
+        assert!(!m.proves(&regs_at(CODE)));
     }
 
     #[test]
@@ -1746,7 +1835,8 @@ mod tests {
 
                 let start = ctx.regs;
                 let read = |a: u32, buf: &mut [u8]| ram.read(a, buf);
-                let env = Env { read: &read, trap: (t::TRAP_VA, t::TRAP_VA + t::TRAP_LEN) };
+                let trap = (t::TRAP_VA, t::TRAP_VA + t::TRAP_LEN);
+                let env = Env { read: &read, trap, alone: false };
                 let mut w = Walk::new(&start, &env);
                 if w.step().is_err() {
                     continue; // not known, or an exception
@@ -1782,7 +1872,7 @@ mod tests {
     fn the_flags_are_those_of_the_processor() {
         // (kind, a, b, bits) -> flags, from the instruction set reference
         let read = |_: u32, _: &mut [u8]| false;
-        let env = Env { read: &read, trap: (0, 0) };
+        let env = Env { read: &read, trap: (0, 0), alone: true };
         let mut w = Walk::new(&Regs::default(), &env);
         let mut flags = |kind, a, b, bits| {
             w.fl = 0;

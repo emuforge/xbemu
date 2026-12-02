@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use xb_cpu::{Exit, eflags, reg};
+use xb_cpu::{Exit, Regs, eflags, reg};
 use xb_types::irq::Irq;
 
 use crate::kernel::{
@@ -1385,6 +1385,87 @@ fn a_wait_loop_is_left_to_run_where_nothing_could_end_it_or_when_turned_off() {
     wait_loop_at(&mut t, 3);
     t.tail();
     assert!(!t.k.in_wait_loop(), "turned off");
+}
+
+/// Spikeout's wait at `code`: a function that yields and says whether it did,
+/// called until the word at `flag` is set (`spin.rs` has the same loop).
+fn yield_loop_at(t: &mut TestKernel) -> (u32, u32) {
+    let code = t.alloc(0x100);
+    let flag = t.alloc(16);
+    t.k.gm.w32(flag + 8, TRAP_VA + 238).expect("guest memory");
+    let mut c = vec![0x83, 0x3D];
+    c.extend(flag.to_le_bytes());
+    c.extend([0x00, 0x75, 0x07, 0xE8, 0x12, 0, 0, 0, 0xEB, 0xF0, 0xF4]);
+    c.resize(0x20, 0x90);
+    c.extend([0xFF, 0x15]);
+    c.extend((flag + 8).to_le_bytes());
+    c.extend([0x31, 0xC9, 0x3D, 0x24, 0, 0, 0x40, 0x0F, 0x95, 0xC1, 0x89, 0xC8, 0xC3]);
+    t.k.gm.write(code, &c).expect("guest memory");
+    t.k.frame.regs.eip = code;
+    t.k.frame.regs.eflags = eflags::IF | eflags::FIXED;
+    (code, flag)
+}
+
+#[test]
+fn the_wait_prover_takes_a_yield_as_the_kernel_returns_from_it() {
+    // From the yield's entry with a return address on the stack, the real
+    // dispatcher and scheduler, and the walk's step, from random registers.
+    let mut x = 0x1234_5679u32;
+    for _ in 0..200 {
+        let mut t = testing::kernel();
+        for i in (0..8).filter(|&i| i != reg::ESP) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            t.k.frame.regs.gpr[i] = x;
+        }
+        t.k.frame.regs.eflags = eflags::IF | eflags::FIXED | (x & 0x8D5);
+        let esp = t.k.esp() - 4;
+        t.k.gm.w32(esp, 0x0001_2345).unwrap();
+        t.k.set_esp(esp);
+        t.k.set_eip(TRAP_VA + 238);
+        assert!(t.k.yield_finds_none());
+        let before = t.k.frame.regs;
+        let gm = &t.k.gm;
+        let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+        let env = crate::spin::Env {
+            read: &read,
+            trap: (TRAP_VA, TRAP_VA + crate::kernel::TRAP_LEN),
+            alone: true,
+        };
+        let walked = crate::spin::step_once(&before, &env).expect("a step");
+        t.entry(Exit::Trap);
+        let mut real = t.k.frame.regs;
+        assert_eq!(real.gpr[reg::EAX], crate::spin::STATUS_NO_YIELD_PERFORMED);
+        real.eflags &= 0x8D5;
+        assert_eq!(Regs { eflags: walked.eflags & 0x8D5, ..walked }, real);
+    }
+}
+
+#[test]
+fn a_thread_that_yields_in_a_loop_is_held_while_no_other_thread_is_ready() {
+    let mut t = testing::kernel();
+    let (code, flag) = yield_loop_at(&mut t);
+    t.tail();
+    assert_eq!(t.k.eip(), code);
+    assert!(t.k.in_wait_loop(), "alone: the yield does nothing");
+    assert!(t.k.spin.proof.is_some());
+    assert!(t.k.in_wait_loop(), "again, from the proof");
+    // A thread becomes ready, below the spinner's priority too: a yield
+    // would give it the CPU.
+    let main = t.k.current.unwrap();
+    let (peer, _) = t.spawn(0x2000);
+    t.k.threads[peer].priority = t.k.threads[main].priority - 4;
+    assert_eq!(t.k.threads[peer].state, ThreadState::Ready);
+    t.k.set_eip(code);
+    assert!(!t.k.yield_finds_none());
+    assert!(!t.k.in_wait_loop(), "the loop has to run and give way");
+    assert!(t.k.spin.proof.is_none());
+    // the peer waits again
+    t.k.threads[peer].state = ThreadState::Waiting;
+    assert!(t.k.in_wait_loop());
+    t.w32(flag, 1);
+    assert!(!t.k.in_wait_loop(), "the flag is set: it leaves");
 }
 
 #[test]

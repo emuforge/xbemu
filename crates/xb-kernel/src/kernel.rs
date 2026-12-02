@@ -1443,7 +1443,8 @@ impl Kernel {
         }
         let gm = &self.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
-        let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN) };
+        let alone = self.yield_finds_none();
+        let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN), alone };
         if last.is_some_and(|last| last.holds(&regs, &env)) {
             return Ok(None);
         }
