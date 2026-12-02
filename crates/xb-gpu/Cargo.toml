@@ -14,6 +14,12 @@ links = "xbased_hle"
 [lints]
 workspace = true
 
+[features]
+# Exposes `Gpu::show_test_picture` and `Gpu::test_gamma_seq` for the tests of
+# the pictures a front end takes (`tests/shared.rs`): a frame of the test's own
+# in the display without a title. Adds functions only.
+testing = []
+
 [dependencies]
 xb-types = { path = "../xb-types" }
 log = "0.4.29"
@@ -27,6 +33,8 @@ cc = { version = "1.2.62", features = ["parallel"] }
 cmake = "0.1.58"
 
 [dev-dependencies]
+# Itself, with the tests' functions (`testing`).
+xb-gpu = { path = ".", features = ["testing"] }
 ash-window = "0.13.0"
 winit = "0.30.13"
 raw-window-handle = "0.6.2"

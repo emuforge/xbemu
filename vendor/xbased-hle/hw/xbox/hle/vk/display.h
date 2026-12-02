@@ -70,4 +70,12 @@ bool hle_disp_front(uint32_t *gen, uint32_t *swap_id);
 uint32_t hle_disp_fronts(void);
 bool hle_disp_wait_front(uint32_t seen, int ms);
 
+#if defined(XBEMU_HOST)
+/* xbemu: the host's (crates/xb-gpu/src/ffi.rs), called with no lock held
+ * when a frame becomes the front one, when the front one's work completes
+ * on the GPU, and when the gamma ramp changes: what a consumer that is
+ * woken rather than polling waits for. Any thread. */
+void hle_host_frame_front(void);
+#endif
+
 #endif

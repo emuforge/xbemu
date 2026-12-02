@@ -5,8 +5,8 @@
 fn every_entry_point_resolves_to_code() {
     let symbols = xb_gpu::ffi::exported_symbols();
     // host.h declares 35 functions outside its diagnostic build; this tree
-    // adds three hooks.
-    assert!(symbols.len() >= 38, "{} symbols", symbols.len());
+    // adds four hooks.
+    assert!(symbols.len() >= 39, "{} symbols", symbols.len());
     for (name, addr) in &symbols {
         assert_ne!(*addr, 0, "{name} is not linked");
     }

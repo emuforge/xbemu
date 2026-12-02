@@ -101,6 +101,28 @@ int64_t hle_vk_queue_wait_ns(void)
     return __atomic_exchange_n(&g_lock_wait_ns, 0, __ATOMIC_RELAXED);
 }
 
+#if defined(XBEMU_HOST)
+bool hle_vk_ids(uint8_t device[16], uint8_t driver[16])
+{
+    memcpy(device, g_hvk.caps.device_uuid, 16);
+    memcpy(driver, g_hvk.caps.driver_uuid, 16);
+    return g_hvk.caps.fd_share;
+}
+
+bool hle_vk_handles(void **inst, void **phys, void **dev, void **queue, uint32_t *family)
+{
+    if (!hle_vk_ready()) {
+        return false;
+    }
+    *inst = (void *)g_hvk.inst;
+    *phys = (void *)g_hvk.phys;
+    *dev = (void *)g_hvk.dev;
+    *queue = (void *)g_hvk.queue;
+    *family = g_hvk.qfam;
+    return true;
+}
+#endif
+
 bool hle_vk_ready(void)
 {
     return hle_atomic_load_acquire(&g_ready);
@@ -639,6 +661,19 @@ int hle_vk_init(void)
     c->host_ptr = !e_ahb && has_ext(ext, ne, "VK_EXT_external_memory_host") &&
                   v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
                   !getenv("XBEMU_GPU_RAM_COPY");
+    /* xbemu: pictures in buffers that another API imports (the host's
+     * OpenGL), and the UUIDs that say whether it is this device */
+#ifndef _WIN32
+    c->fd_share = has_ext(ext, ne, "VK_KHR_external_memory_fd") &&
+                  has_ext(ext, ne, "VK_KHR_external_semaphore_fd");
+#endif
+    {
+        VkPhysicalDeviceIDProperties idp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceProperties2 ip2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &idp };
+        vkGetPhysicalDeviceProperties2(v->phys, &ip2);
+        memcpy(c->device_uuid, idp.deviceUUID, 16);
+        memcpy(c->driver_uuid, idp.driverUUID, 16);
+    }
 #endif
     c->max_lod_bias = v->props.limits.maxSamplerLodBias;
     c->max_aniso = v->props.limits.maxSamplerAnisotropy;
@@ -873,6 +908,12 @@ int hle_vk_init(void)
         exts[nx++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
     }
 #endif
+#if defined(XBEMU_HOST)
+    if (c->fd_share) {                  /* xbemu: last, so a retry can leave them out */
+        exts[nx++] = "VK_KHR_external_memory_fd";
+        exts[nx++] = "VK_KHR_external_semaphore_fd";
+    }
+#endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -882,6 +923,17 @@ int hle_vk_init(void)
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
         .enabledExtensionCount = nx, .ppEnabledExtensionNames = exts };
     VkResult r = vkCreateDevice(v->phys, &dci, NULL, &v->dev);
+#if defined(XBEMU_HOST)
+    if (r != VK_SUCCESS && c->fd_share) {
+        /* xbemu: a device that offers them and fails with them still runs
+         * the title; its pictures go through the host's memory */
+        hle_log("xbased-hle-back", "vk: vkCreateDevice failed (%d) with the external fd extensions: "
+                "again without them (pictures are not shared)", r);
+        c->fd_share = false;
+        dci.enabledExtensionCount = nx - 2;
+        r = vkCreateDevice(v->phys, &dci, NULL, &v->dev);
+    }
+#endif
     if (r != VK_SUCCESS) {
         hle_log("xbased-hle-back", "vk: vkCreateDevice failed (%d)", r);
         vkDestroyInstance(v->inst, NULL);

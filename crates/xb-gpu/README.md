@@ -15,6 +15,14 @@ push-buffer renderer as vendored C (Vulkan).
 - Presentation: the picture letterboxed into the front end's window with the
   core's RGBA overlay composited over it (`Presenter`, `src/present.rs`).
   The drawing is the vendored presenter's.
+- The picture for a front end that draws it itself (`src/share.rs`): one
+  compute pass over the newest front frame, with FXAA when it is on and the
+  display's gamma ramp, into buffers that the front end's OpenGL imports
+  (`Gpu::shared_picture`, exported as file descriptors) or into memory the
+  host reads (`Gpu::read_picture`, one call late, and
+  `Gpu::read_picture_now`), and the waker that says when there may be a new
+  one (`Gpu::set_frame_waker`). The pass is Rust (ash) on the renderer's
+  device and queue.
 
 `docs/hw/nv2a-front.md` describes the register front end and the host
 interface. `vendor/xbased-hle/README.md` and `PATCHES.md` describe the
@@ -36,6 +44,10 @@ vendored code.
   life of the process.
 - All foreign functions are declared in `src/ffi.rs`: what Rust calls in C,
   and every C symbol Rust exports. No other module declares `extern`.
+- The display's gamma ramp is applied by whatever takes the frames (the
+  presenter, or the pass of `src/share.rs`), never baked into them.
+- A front end uses either the presenter or the pictures of `src/share.rs`,
+  not both: each holds and gives back the display's slots on its own.
 - `mmio_read`, `mmio_write` and the `hle_host_*` functions do not allocate.
   The only lock on those paths is the one around evaluating the interrupt
   line (as in the C), and the DAC palette's on its byte writes.
@@ -84,6 +96,15 @@ cargo test -p xb-gpu
 - `tests/headless.rs`: starts the renderer on the host's Vulkan device
   through the public API with a mock machine and shuts it down. Prints
   `SKIPPED` and passes if there is no usable Vulkan device.
+- `tests/shared.rs`: pictures of its own in the display
+  (`Gpu::show_test_picture`, from the `testing` feature, which the tests
+  turn on and which only adds functions), taken by every path at render
+  scales 1 and 2, with and without FXAA and a gamma ramp: the pixels are
+  the frame through the ramp, FXAA changes only edges, and on a device that
+  can share, a second Vulkan device imports the buffers and semaphores as
+  OpenGL would and reads the same bytes. It runs on the device the renderer
+  picks (`XBASED_GPU=N` for another); on one that cannot share (llvmpipe) it
+  says so and checks the pixels alone.
 - `examples/window.rs` (not run automatically): a window with the presenter
   and a test overlay, no game.
   `cargo run -p xb-gpu --example window -- --seconds 5 --resize --shot /tmp/shot.bmp`

@@ -3,9 +3,9 @@
 //! functions Rust provides.
 //!
 //! What Rust provides is the renderer's host interface, `host.h` (about 38
-//! `hle_host_*` / `hle_va_*` functions), plus four small hooks this tree adds
-//! (`PATCHES.md`): the log sink, the window surface, and Android's property
-//! getter the renderer's debug switches read.
+//! `hle_host_*` / `hle_va_*` functions), plus five small hooks this tree adds
+//! (`PATCHES.md`): the log sink, the window surface, the new frame's wake,
+//! and Android's property getter the renderer's debug switches read.
 //!
 //! `host.h` has no context argument, so the functions find the one GPU of the
 //! process through `shared()`. Before a GPU exists they answer as the C does
@@ -100,6 +100,24 @@ pub(crate) struct HleRuntimeHead {
 /// `HLE_POSTURE_REPLACE`: the renderer draws the titles.
 pub(crate) const HLE_POSTURE_REPLACE: c_int = 2;
 
+/// `HleDispFrame` (`vk/back_int.h`): the front display image, as
+/// `hle_disp_acquire` gives it. The handles are Vulkan's non-dispatchable
+/// ones, 64 bits on every platform.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HleDispFrame {
+    pub slot: c_int,
+    pub r#gen: u32,
+    pub swap_id: u32,
+    pub w: u32,
+    pub h: u32,
+    /// The render timeline's value when it is written.
+    pub value: u64,
+    pub img: u64,
+    pub view: u64,
+    pub due_ns: u64,
+}
+
 unsafe extern "C" {
     // hle.h, mem/guestmem.h
     pub(crate) static mut g_hle: HleRuntimeHead;
@@ -170,6 +188,46 @@ unsafe extern "C" {
     pub(crate) fn hle_disp_stats() -> HleDispStats;
     pub(crate) fn hle_disp_fronts() -> u32;
     pub(crate) fn hle_disp_wait_front(seen: u32, ms: c_int) -> bool;
+
+    // vk/display.h, vk/back_int.h: the display images, for share.rs
+    pub(crate) fn hle_disp_acquire(f: *mut HleDispFrame) -> bool;
+    pub(crate) fn hle_disp_release(slot: c_int);
+    pub(crate) fn hle_disp_use_begin();
+    pub(crate) fn hle_disp_use_end();
+    pub(crate) fn hle_disp_gamma(rgb: *mut [u8; 256], identity: *mut bool, r#gen: *mut u32)
+    -> bool;
+    #[cfg(feature = "testing")]
+    pub(crate) fn hle_disp_gamma_seq() -> u32;
+    #[cfg(feature = "testing")]
+    pub(crate) fn hle_disp_init(w: u32, h: u32) -> c_int;
+    #[cfg(feature = "testing")]
+    pub(crate) fn hle_disp_begin_write(swap_id: u32, value: u64) -> c_int;
+    #[cfg(feature = "testing")]
+    pub(crate) fn hle_disp_present(swap_id: u32) -> bool;
+    #[cfg(feature = "testing")]
+    pub(crate) fn hle_disp_image(slot: c_int) -> u64;
+
+    // vk/vkdev.h: the device, for share.rs
+    pub(crate) fn hle_vk_ready() -> bool;
+    pub(crate) fn hle_vk_lost() -> bool;
+    pub(crate) fn hle_vk_queue_lock();
+    pub(crate) fn hle_vk_queue_unlock();
+    pub(crate) fn hle_vk_ids(device: *mut [u8; 16], driver: *mut [u8; 16]) -> bool;
+    pub(crate) fn hle_vk_handles(
+        inst: *mut *mut c_void,
+        phys: *mut *mut c_void,
+        dev: *mut *mut c_void,
+        queue: *mut *mut c_void,
+        family: *mut u32,
+    ) -> bool;
+
+    // shader/glsl_compile.h, native/compat/glib/glib.h
+    pub(crate) fn hle_glsl_compile(
+        stage: c_int,
+        src: *const c_char,
+        nwords: *mut usize,
+    ) -> *mut u32;
+    pub(crate) fn g_free(p: *mut c_void);
 
     // vk/swapchain.h
     pub(crate) fn hle_present_unchanged(win: *mut NativeWindow, key: u64) -> bool;
@@ -328,6 +386,8 @@ pub(crate) struct Shared {
     cpu: HleCpu,
     pub present: PresentShared,
     pub window: NativeWindow,
+    /// Pictures for a front end that draws them itself (`share.rs`).
+    pub share: crate::share::State,
 }
 
 // SAFETY: `NativeWindow`'s raw pointers are never dereferenced (they stay
@@ -382,6 +442,7 @@ impl Shared {
                 width: AtomicI32::new(0),
                 height: AtomicI32::new(0),
             },
+            share: crate::share::State::default(),
         }
     }
 
@@ -721,6 +782,16 @@ pub unsafe extern "C" fn hle_host_disc_stats(ops: *mut u64, bytes: *mut u64, ns:
 
 // ---- the hooks this tree adds (vendor/xbased-hle/PATCHES.md) ----
 
+/// `hle_host_frame_front` (`vk/display.h`, `PATCHES.md`): a new front
+/// frame, its work done, or a new gamma ramp; wakes the front end
+/// ([`crate::Gpu::set_frame_waker`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn hle_host_frame_front() {
+    if let Some(s) = shared() {
+        s.share.wake();
+    }
+}
+
 /// The renderer's log lines (`hle_log` in `hle.c`), sent to the `log` crate
 /// under the target `gpu`.
 ///
@@ -877,6 +948,7 @@ pub fn exported_symbols() -> Vec<(&'static str, usize)> {
         ("hle_host_flip_vblank_ns", hle_host_flip_vblank_ns as *const () as usize),
         ("hle_host_frame_wait", hle_host_frame_wait as *const () as usize),
         ("hle_host_frame_flipped", hle_host_frame_flipped as *const () as usize),
+        ("hle_host_frame_front", hle_host_frame_front as *const () as usize),
         ("hle_host_frame_holds_timed_out", hle_host_frame_holds_timed_out as *const () as usize),
         ("hle_host_flip_min_ns", hle_host_flip_min_ns as *const () as usize),
         ("hle_host_flip_slot", hle_host_flip_slot as *const () as usize),
