@@ -78,6 +78,12 @@ typedef struct HleCaps {
 #if defined(XBEMU_HOST)
     bool host_ptr;              /* VK_EXT_external_memory_host on an integrated GPU: guest
                                    RAM imported by its host address (vk/guest_ram.c) */
+    /* xbemu: VK_KHR_external_memory_fd and VK_KHR_external_semaphore_fd
+     * enabled (not on Windows), for the host's pictures in buffers another
+     * API imports (crates/xb-gpu/src/share.rs); off when the device failed
+     * with them */
+    bool fd_share;
+    uint8_t device_uuid[16], driver_uuid[16];   /* VkPhysicalDeviceIDProperties */
 #endif
     /* Below Vulkan 1.3 (Mali Valhall on capped or older builds, PowerVR's BXM):
      * 1.3's parts from their extensions where the driver has them, else
@@ -162,5 +168,12 @@ void hle_vk_queue_unlock(void);
 int64_t hle_vk_queue_wait_ns(void);
 int hle_vk_memtype(uint32_t bits, VkMemoryPropertyFlags want,
                    VkMemoryPropertyFlags avoid);
+#if defined(XBEMU_HOST)
+/* xbemu: the device's and its driver's UUIDs; true when fd_share is on. */
+bool hle_vk_ids(uint8_t device[16], uint8_t driver[16]);
+/* xbemu: the handles the host records and submits with, on the queue under
+ * hle_vk_queue_lock (false before the device exists). */
+bool hle_vk_handles(void **inst, void **phys, void **dev, void **queue, uint32_t *family);
+#endif
 
 #endif

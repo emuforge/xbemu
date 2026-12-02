@@ -55,7 +55,7 @@ impl SurfaceProvider for HeadlessSurface {
 ///
 /// # Safety
 /// As [`ash::Entry::load`]: the library's initialization must be sound.
-unsafe fn load_entry() -> Result<ash::Entry, ash::LoadingError> {
+pub(crate) unsafe fn load_entry() -> Result<ash::Entry, ash::LoadingError> {
     #[cfg(target_os = "macos")]
     for path in crate::vulkan_libraries() {
         if path.is_absolute() && !path.exists() {

@@ -66,8 +66,10 @@ Zydis definitions and include paths, and `-flto=thin`.
 
 Copy the new `hw/xbox/hle` and `native/state` over these, re-apply
 `PATCHES.md` (which says which changes are guarded by `XBEMU_HOST`), update
-the commit above, and check `host.h`, `pb/pbmode.h` and `vk/swapchain.h` for
-new or changed functions against `crates/xb-gpu/src/ffi.rs`: the Rust
+the commit above, and check `host.h`, `pb/pbmode.h`, `vk/swapchain.h`,
+`vk/display.h`, `vk/vkdev.h`, `shader/glsl_compile.h` and `HleDispFrame` in
+`vk/back_int.h` for new or changed functions and fields against
+`crates/xb-gpu/src/ffi.rs`: the Rust
 declarations are written by hand, and a changed parameter list still links.
 `diff -ru <xbased>/hw/xbox/hle vendor/xbased-hle/hw/xbox/hle` must show only
 the patches (and, against 1.2.12, the one later fix named above).

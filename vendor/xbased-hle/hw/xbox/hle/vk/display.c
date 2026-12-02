@@ -36,6 +36,9 @@ static struct {
     uint32_t want;              /* ... the latest swap presented before it was written */
     uint64_t want_due;          /* ... and when it is due */
     uint32_t fronts;            /* frames made front so far (hle_disp_wait_front) */
+#if defined(XBEMU_HOST)
+    uint64_t completed;         /* xbemu: the last hle_disp_on_complete's */
+#endif
 } g_disp;
 
 static void slot_free_vk(HleDispSlot *s)
@@ -187,6 +190,9 @@ static void to_front(int i, uint32_t swap_id)
 int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
 {
     static unsigned s_none;
+#if defined(XBEMU_HOST)
+    bool fronted = false;
+#endif
     hle_mutex_lock(&g_disp.lock);
     int pick = -1;
     bool any = false;
@@ -247,6 +253,9 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
         s->value = value;
         s->due_ns = 0;
         g_disp.st.written++;
+#if defined(XBEMU_HOST)
+        fronted = g_disp.present_late && swap_id <= g_disp.want;
+#endif
         if (g_disp.present_late && swap_id <= g_disp.want) {
             s->due_ns = swap_id == g_disp.want ? g_disp.want_due : 0;
             to_front(pick, swap_id);      /* presented already */
@@ -256,6 +265,11 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
                 swap_id);
     }
     hle_mutex_unlock(&g_disp.lock);
+#if defined(XBEMU_HOST)
+    if (fronted) {
+        hle_host_frame_front();
+    }
+#endif
     return pick;
 }
 
@@ -265,6 +279,16 @@ void hle_disp_on_complete(uint64_t completed)
         return;
     }
     hle_mutex_lock(&g_disp.lock);
+#if defined(XBEMU_HOST)
+    bool front_done = false;
+    for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+        const HleDispSlot *s = &g_disp.s[i];
+        front_done |= s->state == SLOT_FRONT && s->value > g_disp.completed && s->value <= completed;
+    }
+    if (completed > g_disp.completed) {
+        g_disp.completed = completed;
+    }
+#endif
     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
         if (g_disp.s[i].state == SLOT_PENDING && g_disp.s[i].value <= completed) {
             g_disp.s[i].state = SLOT_READY;
@@ -272,6 +296,11 @@ void hle_disp_on_complete(uint64_t completed)
         }
     }
     hle_mutex_unlock(&g_disp.lock);
+#if defined(XBEMU_HOST)
+    if (front_done) {
+        hle_host_frame_front();
+    }
+#endif
 }
 
 void hle_disp_present_late(bool on)
@@ -309,6 +338,11 @@ bool hle_disp_present_at(uint32_t swap_id, uint64_t due_ns)
     }
     hle_cond_broadcast(&g_disp.cond);
     hle_mutex_unlock(&g_disp.lock);
+#if defined(XBEMU_HOST)
+    if (found) {
+        hle_host_frame_front();
+    }
+#endif
     return found;
 }
 
@@ -468,6 +502,9 @@ void hle_disp_set_gamma(const uint8_t rgb[3][256], bool identity)
     g_gamma.identity = identity;
     hle_smp_wmb();
     hle_atomic_set(&g_gamma.seq, g_gamma.seq + 1);
+#if defined(XBEMU_HOST)
+    hle_host_frame_front();
+#endif
 }
 
 uint32_t hle_disp_gamma_seq(void)

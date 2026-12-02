@@ -51,6 +51,9 @@ impl PresentSettings {
     pub(crate) fn set_show_fps(&self, on: bool) {
         self.show_fps.store(on, Ordering::Relaxed);
     }
+    pub(crate) fn fxaa(&self) -> bool {
+        self.fxaa.load(Ordering::Relaxed)
+    }
 }
 
 fn aspect_code(a: Aspect) -> u8 {
@@ -168,6 +171,29 @@ impl PresentShared {
 
     pub(crate) fn shown(&self) -> bool {
         self.shown.load(Ordering::Relaxed)
+    }
+
+    /// A picture of the title was handed to the front end.
+    pub(crate) fn set_shown(&self) {
+        self.shown.store(true, Ordering::Relaxed);
+    }
+
+    /// A look for a new frame at `now`, by the presenter or by the pictures
+    /// a front end takes (`share.rs`): the frame counter's figures.
+    pub(crate) fn count(&self, now: u64) {
+        self.count_in(&mut lock(&self.state), now);
+    }
+
+    /// [`PresentShared::count`] with the state locked.
+    fn count_in(&self, st: &mut PresentState, now: u64) {
+        // SAFETY: a plain getter, callable from any thread.
+        let presented = unsafe { ffi::hle_disp_stats().presented };
+        st.count_frames(now, presented);
+        self.fps.store(st.stats.fps.to_bits(), Ordering::Relaxed);
+        self.avg_ms.store(st.stats.avg_frame_ms.to_bits(), Ordering::Relaxed);
+        self.last_ms.store(st.stats.last_frame_ms.to_bits(), Ordering::Relaxed);
+        self.uneven.store(st.stats.uneven, Ordering::Relaxed);
+        self.worst_ms.store(st.stats.worst_frame_ms.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn set_overlay(&self, image: Option<OverlayImage<'_>>) -> bool {
@@ -368,17 +394,12 @@ pub(crate) fn present(s: &'static Shared, width: u32, height: u32) -> bool {
     }
 
     // Before the look: a frame coming meanwhile ends the wait below.
-    // SAFETY: plain getters, callable from any thread.
-    let (fronts, presented) = unsafe { (ffi::hle_disp_fronts(), ffi::hle_disp_stats().presented) };
+    // SAFETY: a plain getter, callable from any thread.
+    let fronts = unsafe { ffi::hle_disp_fronts() };
     let now = os::monotonic_ns();
-    st.count_frames(now, presented);
-    p.fps.store(st.stats.fps.to_bits(), Ordering::Relaxed);
-    p.avg_ms.store(st.stats.avg_frame_ms.to_bits(), Ordering::Relaxed);
-    p.last_ms.store(st.stats.last_frame_ms.to_bits(), Ordering::Relaxed);
-    p.uneven.store(st.stats.uneven, Ordering::Relaxed);
-    p.worst_ms.store(st.stats.worst_frame_ms.to_bits(), Ordering::Relaxed);
+    p.count_in(&mut st, now);
 
-    let fxaa = p.settings.fxaa.load(Ordering::Relaxed);
+    let fxaa = p.settings.fxaa();
     let shape = p.settings.aspect.load(Ordering::Relaxed);
     let aspect = match shape {
         1 => Aspect::Wide,
@@ -432,7 +453,7 @@ pub(crate) fn present(s: &'static Shared, width: u32, height: u32) -> bool {
     let target = place(aspect, fw, fh, ww, wh);
     let (sx, sy) = st.tween(shape, os::monotonic_ns(), target);
     if have {
-        p.shown.store(true, Ordering::Relaxed);
+        p.set_shown();
     }
     if st.tex != 0 {
         let quad = overlay_quad(ww, wh, sx, sy);

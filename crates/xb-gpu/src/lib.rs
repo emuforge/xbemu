@@ -13,6 +13,8 @@
 //!   [`GpuHost`] the machine provides.
 //! * [`present`] puts the picture and the core's overlay in the front end's
 //!   window.
+//! * [`share`] gives the picture to a front end that draws it itself: in
+//!   buffers its OpenGL imports, or as pixels.
 //!
 //! # Use
 //!
@@ -20,7 +22,9 @@
 //! and forwards guest accesses to [`Gpu::mmio_read`] / [`Gpu::mmio_write`],
 //! wires its write tracker to [`MemEvents`], and calls [`Gpu::title_start`]
 //! once the XBE is mapped. The front end takes a [`Presenter`] and calls
-//! [`Presenter::present`] in a loop on one thread.
+//! [`Presenter::present`] in a loop on one thread, or draws the picture
+//! itself: [`Gpu::shared_picture`] or [`Gpu::read_picture`], woken by
+//! [`Gpu::set_frame_waker`].
 //!
 //! # Threads
 //!
@@ -54,6 +58,7 @@ pub mod nv2a;
 mod os;
 pub mod present;
 pub mod regs;
+pub mod share;
 pub mod timing;
 
 use std::ffi::CString;
@@ -73,8 +78,9 @@ pub use host::{
 #[cfg(target_os = "macos")]
 pub use os::vulkan_libraries;
 pub use present::{FrameStats, OverlayImage};
+pub use share::{Shared, SharedBuffer, SharedPicture};
 
-use ffi::{CDecoder, HostClock, Shared};
+use ffi::{CDecoder, HostClock};
 use nv2a::{Nv2a, lock};
 use present::{PresentSettings, PresentShared};
 
@@ -246,7 +252,7 @@ pub struct DrawStats {
 
 /// The NV2A. One per process.
 pub struct Gpu {
-    shared: &'static Shared,
+    shared: &'static ffi::Shared,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -297,8 +303,7 @@ impl Gpu {
         let nv = Nv2a::new(irq, CDecoder, HostClock(host.clone()), ram_size);
         let present =
             PresentShared::new(PresentSettings::new(config.aspect, config.fxaa, config.show_fps));
-        let has_window = surface.is_some();
-        let shared = Box::new(Shared::new(
+        let shared = Box::new(ffi::Shared::new(
             nv,
             host,
             surface,
@@ -324,9 +329,9 @@ impl Gpu {
                 config.prebuild_shaders,
                 config.shaders == ShaderMode::Hybrid,
             );
-            // The presenter applies the display's gamma ramp where it draws;
-            // without a window the frames carry it themselves.
-            ffi::hle_disp_gamma_by_consumer(has_window);
+            // Whatever takes the frames applies the display's gamma ramp:
+            // the presenter where it draws, `share` in its pass.
+            ffi::hle_disp_gamma_by_consumer(true);
             ffi::hle_present_set_vsync(config.vsync);
         }
         shared.started.store(true, Ordering::Release);
@@ -338,7 +343,7 @@ impl Gpu {
             config.cache_dir.display(),
         );
 
-        let spawn = |name: &str, body: fn(&'static Shared)| {
+        let spawn = |name: &str, body: fn(&'static ffi::Shared)| {
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
@@ -772,6 +777,114 @@ impl Gpu {
         MemEvents { shared: self.shared }
     }
 
+    // ---- pictures for a front end that draws them itself (`share`) ----
+
+    /// The UUIDs of the renderer's Vulkan device and of its driver
+    /// (`VkPhysicalDeviceIDProperties`), when it can share pictures with
+    /// another API on the same GPU: its buffers and binary semaphores can be
+    /// exported as opaque file descriptors. `None` before
+    /// [`Gpu::title_start`] made the device, and on a device that cannot
+    /// (llvmpipe exports binary semaphores only as sync files). A front end
+    /// shares only with an OpenGL whose UUIDs are the same.
+    #[must_use]
+    pub fn uuids(&self) -> Option<([u8; 16], [u8; 16])> {
+        share::uuids(self.shared)
+    }
+
+    /// Turns sharing on ([`Gpu::shared_picture`]) or off. On: the first
+    /// shared picture comes with a set of buffers. Off: the buffers are
+    /// freed, so the front end must have stopped using them.
+    ///
+    /// # Errors
+    ///
+    /// On: the renderer does not run yet, or its device cannot share (the
+    /// text says why). The pixels ([`Gpu::read_picture`]) work regardless.
+    #[cfg(unix)]
+    pub fn share_pictures(&self, on: bool) -> Result<(), String> {
+        share::share_pictures(self.shared, on)
+    }
+
+    /// The newest frame the title flipped to, through FXAA when it is on
+    /// and the display's gamma ramp, written into one of the shared buffers
+    /// by one pass on the GPU. **Not late:** the picture is the frame that
+    /// is front now; the front end waits for it on the GPU (`ready`).
+    /// `picture: None` is "the same as before": no new frame, and the FXAA
+    /// setting and the ramp as they were (or no frame yet). [`Shared`] says
+    /// what the front end has to do. Never blocks on the GPU; takes the
+    /// renderer's queue lock for one submission. Counts the frame for
+    /// [`FrameStats`] as [`Presenter::present`] does. One thread at a time.
+    ///
+    /// # Errors
+    ///
+    /// Sharing is not on, or the pass failed (the device was lost, or no
+    /// memory for the buffers). The front end then turns sharing off and
+    /// reads pixels.
+    #[cfg(unix)]
+    pub fn shared_picture(&self) -> Result<Shared, String> {
+        share::shared_picture(self.shared)
+    }
+
+    /// The pixels of a picture, through the same pass into memory the host
+    /// reads, copied into `into` (`width * height * 4` bytes, RGBA with
+    /// alpha 255, the top row first, no gaps). **One call late:** each call
+    /// starts the pass over a new front frame and gives the picture the call
+    /// before started, so the pass is done when it is read and the caller
+    /// does not wait for the GPU. `None`: the call before started none ("the
+    /// same as before", or no frame yet), and `into` is unchanged. Counts the
+    /// frame for [`FrameStats`]. For front ends that cannot share: another
+    /// GPU, llvmpipe, macOS.
+    ///
+    /// # Errors
+    ///
+    /// The pass failed, or its memory could not be made.
+    pub fn read_picture(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
+        share::read_picture(self.shared, into)
+    }
+
+    /// The front frame as it is now, through the same pass, into `into` as
+    /// [`Gpu::read_picture`] writes it; waits for the GPU (a frame that is
+    /// front before its work is submitted is waited for too, up to a
+    /// second). `None` when no frame was shown yet. For a caller that wants
+    /// the current picture once, such as a lab's screenshot: it neither
+    /// counts frames nor changes what the other two calls consider new.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::read_picture`].
+    pub fn read_picture_now(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
+        share::read_picture_now(self.shared, into)
+    }
+
+    /// Sets what is called, from any thread and with no lock of the GPU's
+    /// held, when there may be a new picture: a frame became the front one,
+    /// the front one's work completed on the GPU, or the gamma ramp changed.
+    /// It must return at once and not call into the GPU. `None` removes it.
+    pub fn set_frame_waker(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shared.share.set_waker(wake);
+    }
+
+    /// For tests without a title: `rgba` (`width * height * 4` bytes, the top
+    /// row first) becomes the front frame, as the render thread puts a
+    /// title's frame there: the display is made at that size, the pixels are
+    /// written into a free slot, and the slot is presented.
+    ///
+    /// # Errors
+    ///
+    /// The renderer does not run, `rgba` has another size, or the display or
+    /// the upload failed.
+    #[cfg(feature = "testing")]
+    pub fn show_test_picture(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        share::testing::show(self.shared, width, height, rgba)
+    }
+
+    /// For tests: the display's gamma ramp's sequence number, which changes
+    /// when the renderer takes a new ramp (odd while it writes one).
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn test_gamma_seq(&self) -> u32 {
+        share::testing::gamma_seq()
+    }
+
     /// Stops the GPU: presentation, the vblank and alarm threads, and the
     /// title's decoding; then writes the pipeline cache and the record of
     /// the pipelines made. Call after the guest CPU has stopped for good.
@@ -786,6 +899,7 @@ impl Gpu {
         }
         // A present under way finishes first; later ones return at once.
         s.present.wait_idle();
+        share::shutdown(s);
         s.nv.stop();
         for t in lock(&self.threads).drain(..) {
             let _ = t.join();
@@ -826,7 +940,7 @@ impl Drop for Gpu {
 /// swapchain lives.
 #[derive(Clone, Copy)]
 pub struct Presenter {
-    shared: &'static Shared,
+    shared: &'static ffi::Shared,
 }
 
 impl Presenter {
@@ -928,7 +1042,7 @@ impl Presenter {
 /// bytes). They call [`GpuHost::guest_hold`] around the wait.
 #[derive(Clone, Copy)]
 pub struct MemEvents {
-    shared: &'static Shared,
+    shared: &'static ffi::Shared,
 }
 
 impl MemEvents {

@@ -2,7 +2,7 @@
 
 The base is xbased 1.2.12 with one later fix (`README.md`).
 `crates/xb-gpu/build.rs` defines `XBEMU_HOST=1`. Changes 1 to 13 and 17
-to 22 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
+to 24 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
 with it); without the define those compile as xbased's do. Changes 14 to 16 are not
 yet held to that: not all of their lines are inside the `#if`. Two C files
 were added, both xbemu's own, under `shim/` (change 7).
@@ -402,6 +402,42 @@ factor 1 for vertex fog and distance 0 for a table mode (`tail` in `vsh.c`,
 from Halo's movies). D3D's vertex fog reaches the renderer as the linear mode
 whose factor is the coordinate, so distance 0 was all fog. In FIFA Soccer
 2005's menus everything but the text was black.
+
+## 23. The device can export buffers and semaphores as file descriptors
+
+- `hw/xbox/hle/vk/vkdev.c`, `vkdev.h`, inside `#if defined(XBEMU_HOST)`:
+  - the capability `fd_share`: the device offers `VK_KHR_external_memory_fd`
+    and `VK_KHR_external_semaphore_fd` (never on Windows); both are enabled
+    with it, last in the device's list. A `vkCreateDevice` that fails with
+    them is tried again without them (logged), and `fd_share` is off: the
+    title runs, and its pictures go through the host's memory;
+  - the device's and its driver's UUIDs (`VkPhysicalDeviceIDProperties`),
+    kept in the capabilities;
+  - `hle_vk_ids`, which gives the UUIDs and says whether `fd_share` is on,
+    and `hle_vk_handles`, which gives the instance, the physical device, the
+    device, the queue and its family once the device is ready.
+
+Why: `crates/xb-gpu/src/share.rs` (Rust, with ash) writes each picture into
+buffers that the front end's OpenGL imports, and records and submits that
+pass on the renderer's queue under `hle_vk_queue_lock`. OpenGL imports only
+from a device of the same UUIDs.
+
+## 24. The host hears of a new front frame
+
+- `hw/xbox/hle/vk/display.h`: declares `void hle_host_frame_front(void)`,
+  which `crates/xb-gpu/src/ffi.rs` implements. It is declared here rather
+  than in `host.h` so `host.h` stays identical to upstream.
+- `hw/xbox/hle/vk/display.c`: calls it, with no lock held, when a slot
+  becomes the front one (`hle_disp_present_at`, and `hle_disp_begin_write`
+  when the frame was presented before it was written), when the front
+  slot's work completes (`hle_disp_on_complete`, which keeps the last value
+  it was given for that), and when the gamma ramp changes
+  (`hle_disp_set_gamma`).
+
+Why: a front end that draws the picture itself is woken when there may be a
+new one, rather than waiting on the display's condition or polling. The
+frame that is front before its work is submitted is taken after the work
+completes, so that wake is needed too.
 
 ## Not patches, but worth knowing
 
