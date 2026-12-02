@@ -80,6 +80,7 @@ use their own (`--data-dir target/test-data`).
 | `XBEMU_SCRIPT` | `xb-core` | a scripted session, below |
 | `XBEMU_AUDIO_PERIOD` | the app | the audio callback size asked of the device, in frames (default 2048); 0 leaves it to the device |
 | `XBEMU_WAIT_LOOPS` | `xb-core` | `off`: the title's wait loops run as guest code instead of being waited out on the host (to compare) |
+| `XBEMU_CENSUS` | `xb-cpu-kvm`, `xb-kernel` | `1`: INFO lines starting `census:`. Under `cpu`, each second: how often and why the guest left `KVM_RUN`, and for how long. Under `kernel`: about 1,000 samples a second at uneven times, each saying whether `spin.rs` proves a wait there and, if not, the first thing that stopped the proof and its address. A reason is only the first obstacle, and a sample with one may be real work. It changes nothing else; off by default |
 | `XBEMU_FRAME_HOLD` | `xb-core` | `on` or `off`: the frame-latency hold always or never taken, instead of judged (to compare) |
 | `XBEMU_GPU_RAM_COPY` | the renderer | guest RAM copied to the GPU as on a discrete one, not imported (to compare) |
 | `XBEMU_TITLES_DIR` | tests | the titles stash, instead of `titles/` (below) |
