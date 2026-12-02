@@ -92,7 +92,9 @@ use their own (`--data-dir target/test-data`).
 ### `XBEMU_SCRIPT`
 
 A list of `milliseconds:action` steps separated by commas; the time counts
-from the first frame call (about when the window opens).
+from the first frame call (about when the window opens). The script is the
+process's first boot's: a title booted after it in the same process (the
+menu's Reset) runs without one.
 
 | Action | Effect |
 |---|---|

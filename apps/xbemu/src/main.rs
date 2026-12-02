@@ -32,7 +32,9 @@
 //! stop flag and joins the emulation thread, which calls `Core::shutdown`
 //! as its last act. The window is still alive throughout: the surface
 //! provider holds it, and the core holds the provider. Only after the join
-//! is the audio stream closed and the process ended.
+//! is the audio stream closed and the process ended. The menu's Reset is
+//! the emulation thread's alone: it shuts the core down and boots the disc
+//! again, in the same window.
 //!
 //! # Exit status
 //!
@@ -190,16 +192,6 @@ fn run(options: Options) -> u8 {
         Ok(Outcome::Fatal(why)) => {
             eprintln!("xbemu: fatal: {why}");
             EXIT_FATAL
-        }
-        Ok(Outcome::Reset) => {
-            log::debug!(target: "app", "reset: starting again");
-            match platform::restart() {
-                Ok(status) => u8::try_from(status).unwrap_or(EXIT_BOOT),
-                Err(e) => {
-                    eprintln!("xbemu: cannot start again: {e}");
-                    EXIT_BOOT
-                }
-            }
         }
         Ok(Outcome::Finished) => match app.error {
             Some(why) => {

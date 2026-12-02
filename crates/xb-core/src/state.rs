@@ -195,9 +195,7 @@ impl Machine {
         }
         self.kernel.state(io);
         io.section(*b"DEVS", 2, |io, v| self.bus.devices_state(io, v));
-        if let Some(gpu) = self.hw.shared.gpu.get() {
-            gpu.state(io);
-        }
+        self.hw.shared.gpu.state(io);
         if let Some(apu) = self.hw.shared.apu() {
             apu.state(io);
         }
@@ -208,9 +206,8 @@ impl Machine {
         if self.kernel.tables_edited() {
             return Err(EDITED_TABLES.into());
         }
-        let shared = self.hw.shared.clone();
-        let gpu = shared.gpu.get();
-        if gpu.is_some_and(|g| !g.park()) {
+        let gpu = self.hw.shared.gpu;
+        if !gpu.park() {
             return Err("the renderer did not stop for the state".into());
         }
         let quiet = self.kernel.state_quiesce().and_then(|()| self.kernel.disk_state_save(store));
@@ -231,9 +228,7 @@ impl Machine {
             self.sections(&mut io);
             (io.into_bytes(), hashes)
         });
-        if let Some(gpu) = gpu {
-            gpu.unpark();
-        }
+        gpu.unpark();
         let (raw, disk) = result?;
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&lz4_flex::block::compress_prepend_size(&raw));
@@ -299,9 +294,8 @@ impl Machine {
         if info.layout != self.kernel.state_layout() {
             return Err(OTHER_LAYOUT.into());
         }
-        let shared = self.hw.shared.clone();
-        let gpu = shared.gpu.get();
-        if gpu.is_some_and(|g| !g.park()) {
+        let gpu = self.hw.shared.gpu;
+        if !gpu.park() {
             return Err("the renderer did not stop for the state".into());
         }
         let mut io = StateIo::load(raw);
@@ -316,9 +310,7 @@ impl Machine {
         let saves = match put_back {
             Ok(saves) => saves,
             Err(why) => {
-                if let Some(gpu) = gpu {
-                    gpu.unpark();
-                }
+                gpu.unpark();
                 return Err(why);
             }
         };
@@ -327,9 +319,7 @@ impl Machine {
         self.kernel.sync_cpu(&mut self.hw.cpu);
         self.hw.cpu.invalidate_code(0, self.hw.shared.ram.size());
         self.hw.shared.tracker.set_dirty(0, self.hw.shared.ram.size());
-        if let Some(gpu) = gpu {
-            gpu.unpark();
-        }
+        gpu.unpark();
         if let Some(why) = io.failed() {
             // Part of the machine is the state's and part is not.
             return Err(format!("the state did not load and the title cannot go on: {why}"));

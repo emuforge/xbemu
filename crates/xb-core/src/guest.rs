@@ -17,20 +17,18 @@ use xb_apu::{Apu, ApuOptions, AudioSink, GuestRam};
 use xb_cpu::Cpu;
 use xb_devices::{Aci, Nic, Ohci, PadPorts, Ports};
 use xb_formats::block::BlockSource;
-use xb_gpu::{Gpu, GpuConfig, MemEvents, SurfaceProvider};
+use xb_gpu::{MemEvents, SurfaceProvider};
 use xb_kernel::{
     BootInfo, BootOptions, ConsoleConfig, Handles, Kernel, KernelConfig, Persisted, RunOutcome,
     TitleExit,
 };
-use xb_mem::{Ram, WriteTracker};
-use xb_types::irq::IrqHub;
+use xb_mem::Ram;
 use xb_types::mem::PhysMem;
 use xb_types::settings::{CpuBackend, Settings};
 
 use crate::bus::{Devices, MISC_BASE, MachineBus, MachinePlatform};
 use crate::machine::{
-    CpuShared, MachineCpu, Phase, Relocate, Shared, ToRenderer, lock, mark_guest_thread,
-    unmark_guest_thread,
+    MachineCpu, Phase, Relocate, Shared, lock, mark_guest_thread, unmark_guest_thread,
 };
 
 /// The end of the device windows the machine maps: the KVM backend keeps the
@@ -40,6 +38,7 @@ const DEVICE_END: u32 = 0xFFFE_0000;
 /// What the guest-CPU thread needs to build the machine.
 pub(crate) struct Build {
     pub(crate) disc: Arc<dyn BlockSource>,
+    /// The RAM [`crate::process::claim`] gave.
     pub(crate) ram: Ram,
     pub(crate) settings: Settings,
     pub(crate) hdd_root: PathBuf,
@@ -102,8 +101,8 @@ fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
 }
 
 /// What stays when the console restarts into another XBE: the CPU backend,
-/// the renderer (a process can create it once) and what `Shared` holds, with
-/// what is needed to boot again.
+/// the renderer (a process makes it once, `process.rs`) and what `Shared`
+/// holds, with what is needed to boot again.
 pub(crate) struct Hardware {
     pub(crate) shared: Arc<Shared>,
     pub(crate) cpu: MachineCpu,
@@ -200,49 +199,29 @@ pub(crate) fn disc_speed_forced() -> bool {
     std::env::var(DISC_SPEED_ENV).is_ok_and(|text| xb_fs::TimingMode::from_name(&text).is_some())
 }
 
-/// Makes the hardware. Nothing is booted yet.
+/// Makes the hardware: a new CPU backend, kernel handles and `Shared`, on
+/// what the process keeps from one boot to the next (`process.rs`), which
+/// the first boot makes. Nothing is booted yet.
 fn hardware(b: Build) -> Result<Hardware, String> {
     let ram = b.ram;
-    let cpu_shared = Arc::new(CpuShared::new());
-    let mut cpu = MachineCpu::new(make_cpu(b.settings.cpu, &ram)?, cpu_shared.clone());
-    let tracker = Arc::new(WriteTracker::new(ram.size(), cpu.protector()));
-    let hub = Arc::new(IrqHub::new());
+    let backend = make_cpu(b.settings.cpu, &ram)?;
+    let process = crate::process::for_boot(&ram, &b.settings, &b.cache_dir, b.surface)?;
+    let mut cpu = MachineCpu::new(backend, process.cpu.clone());
+    process.set_protector(Some(cpu.protector()));
     let handles = Handles::default();
-    hub.set_kick(Box::new({
-        let wake = handles.wake.clone();
-        move || wake.wake()
-    }));
     let shared = Arc::new(Shared::new(
-        ram.clone(),
-        tracker.clone(),
-        cpu_shared,
-        hub.clone(),
+        ram,
+        process.tracker.clone(),
+        process.cpu.clone(),
+        process.hub.clone(),
         handles.clone(),
         b.settings.clone(),
+        &process.gpu,
     ));
-
-    // The renderer keeps the RAM mapping for the rest of the process; this
-    // handle is never dropped so the mapping never goes.
-    let forever: &'static Ram = Box::leak(Box::new(ram));
-    let mut gpu_cfg = GpuConfig::from_settings(&b.settings, &b.cache_dir);
-    // The frame rate is drawn by the core's own overlay (`xb-menu`).
-    gpu_cfg.show_fps = false;
-    // SAFETY: `forever` is a leaked handle of the shared RAM mapping, so the
-    // pointer stays valid for reads and writes of `size` bytes from any
-    // thread until the process ends; the mapping is shared memory, which
-    // tolerates the renderer's accesses racing with the guest's.
-    let gpu = unsafe {
-        Gpu::new(shared.clone(), forever.as_ptr(), forever.size(), hub, gpu_cfg, Some(b.surface))
-    }
-    .map_err(|e| format!("the GPU: {e}"))?;
-    let events = gpu.mem_events();
+    process.link.attach(Some(shared.clone()));
+    let gpu = shared.gpu;
     let renderer_events = Arc::new(OnceLock::new());
-    let _ = renderer_events.set(events);
-    tracker.set_events(Some(Arc::new(ToRenderer(events))));
-    if shared.gpu.set(gpu).is_err() {
-        return Err("the GPU exists twice".into());
-    }
-    let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
+    let _ = renderer_events.set(gpu.mem_events());
 
     // Registers whose reads are plain memory are read by the guest without
     // leaving it, where the backend can do that.
@@ -287,7 +266,7 @@ impl Hardware {
     ) -> Result<(Machine, BootInfo), String> {
         let shared = self.shared.clone();
         let (ram, hub) = (shared.ram.clone(), shared.hub.clone());
-        let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
+        let gpu = shared.gpu;
 
         let mut cfg = KernelConfig::new(ram.clone(), hub.clone());
         // XBEMU_WAIT_LOOPS=off (to compare): the title's wait loops run as guest code.
@@ -348,7 +327,7 @@ impl Hardware {
 
     /// The pictures shown so far, by every XBE.
     fn flips(&self) -> u64 {
-        self.shared.gpu.get().map_or(0, |g| g.stats().flips)
+        self.shared.gpu.stats().flips
     }
 
     /// The APU and the register-level devices, as at power-on.
@@ -420,7 +399,7 @@ impl Machine {
         let t0 = Instant::now();
         let Self { mut hw, kernel, bus, platform, restarts, .. } = self;
         let shared = hw.shared.clone();
-        let gpu = shared.gpu.get().ok_or("the GPU is gone")?;
+        let gpu = shared.gpu;
         hw.drop_devices(bus, platform)?;
         let (xbe, page, persisted) = match next {
             Next::Launch(page) => {

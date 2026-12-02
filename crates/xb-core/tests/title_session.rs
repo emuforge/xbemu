@@ -4,7 +4,7 @@
 //! and resumed through the menu, the menu opened by a combo only when one
 //! is set, and shut down.
 //!
-//! One test only: a process can create the renderer once.
+//! One test only: a process runs one title at a time.
 
 use std::ffi::CStr;
 use std::sync::Arc;
