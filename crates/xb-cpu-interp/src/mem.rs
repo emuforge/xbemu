@@ -38,6 +38,8 @@ pub(crate) const MMIO: u32 = 8;
 
 const PAGE: u32 = 0x1000;
 const PAGES: usize = 1 << 20;
+/// Bytes per line of a page's code map ([`Mem::mark_code`]): 64 lines a page.
+const LINE: u32 = PAGE / 64;
 
 /// Write-tracking restriction values per physical page.
 const OPEN: u8 = 0;
@@ -111,6 +113,15 @@ pub(crate) enum Target {
     Mmio(u32),
 }
 
+/// The bits of a page's code map for bytes `from..to` of the page
+/// (`from < to <= PAGE`).
+#[inline]
+fn lines(from: u32, to: u32) -> u64 {
+    let first = from / LINE;
+    let last = (to - 1) / LINE;
+    (u64::MAX >> (63 - last)) & (u64::MAX << first)
+}
+
 /// The guest address space and RAM.
 pub(crate) struct Mem {
     pub(crate) ram: Ram,
@@ -123,6 +134,11 @@ pub(crate) struct Mem {
     pub(crate) seen: u64,
     /// Per physical RAM page: whether decoded blocks hold its bytes.
     code: Box<[bool]>,
+    /// Per physical RAM page: which of its [`LINE`]-byte lines decoded
+    /// blocks hold, a bit each. A store to a code page that misses them
+    /// changes no decoded byte: data beside code is written without
+    /// dropping the page's blocks.
+    code_lines: Box<[u64]>,
     /// Physical pages with code that guest stores changed since the run
     /// loop last looked.
     pub(crate) smc: Vec<u32>,
@@ -143,6 +159,7 @@ impl Mem {
             }),
             seen: 0,
             code: vec![false; pages].into_boxed_slice(),
+            code_lines: vec![0; pages].into_boxed_slice(),
             smc: Vec::new(),
         }
     }
@@ -265,10 +282,12 @@ impl Mem {
 
     // ---- code pages ----
 
-    /// Blocks now hold bytes of physical page `page`.
-    pub(crate) fn mark_code(&mut self, page: u32) {
+    /// Blocks now hold bytes `from..to` (offsets in the page, `to` at most
+    /// [`PAGE`]) of physical page `page`.
+    pub(crate) fn mark_code(&mut self, page: u32, from: u32, to: u32) {
         if let Some(c) = self.code.get_mut(page as usize) {
             *c = true;
+            self.code_lines[page as usize] |= lines(from, to);
         }
     }
 
@@ -276,18 +295,27 @@ impl Mem {
     pub(crate) fn clear_code(&mut self, page: u32) {
         if let Some(c) = self.code.get_mut(page as usize) {
             *c = false;
+            self.code_lines[page as usize] = 0;
         }
     }
 
+    /// A store of `len` bytes at `pa` to RAM: the pages whose decoded bytes
+    /// it may have changed are listed in `smc` and are no longer code.
     #[inline]
     fn stored(&mut self, pa: u32, len: u32) {
-        let first = pa / PAGE;
-        let last = (pa + len - 1) / PAGE;
-        for page in first..=last {
-            if self.code.get(page as usize).copied().unwrap_or(false) {
+        let end = pa + len;
+        let mut at = pa;
+        while at < end {
+            let page = at / PAGE;
+            let to = end.min((page + 1) * PAGE);
+            if self.code.get(page as usize).copied().unwrap_or(false)
+                && self.code_lines[page as usize] & lines(at % PAGE, to - page * PAGE) != 0
+            {
                 self.code[page as usize] = false;
+                self.code_lines[page as usize] = 0;
                 self.smc.push(page);
             }
+            at = to;
         }
     }
 
@@ -469,5 +497,43 @@ impl Mem {
             Ok(Target::Ram(pa)) if pa < self.ram_size => Some(pa / PAGE),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_map_covers_exactly_the_lines_of_its_bytes() {
+        assert_eq!(lines(0, 1), 1);
+        assert_eq!(lines(0, LINE), 1);
+        assert_eq!(lines(LINE - 1, LINE + 1), 0b11);
+        assert_eq!(lines(0, PAGE), u64::MAX);
+        assert_eq!(lines(PAGE - 1, PAGE), 1 << 63);
+        assert_eq!(lines(3 * LINE + 5, 5 * LINE), 0b11 << 3);
+    }
+
+    /// Data beside code on one page is written without the page's blocks
+    /// being dropped; a store that reaches a decoded byte drops them, also
+    /// one that starts on the page before.
+    #[test]
+    fn only_a_store_to_decoded_bytes_counts_as_changing_code() {
+        let mut mem = Mem::new(Ram::new(1 << 20).unwrap());
+        let page = 5;
+        mem.mark_code(page, 0x100, 0x123);
+        mem.stored(page * PAGE + 0x140, 4);
+        mem.stored(page * PAGE + 0xFC, 4);
+        assert!(mem.smc.is_empty(), "{:?}", mem.smc);
+        assert!(mem.code[page as usize]);
+        mem.stored(page * PAGE + 0x122, 1);
+        assert_eq!(mem.smc, [page]);
+        assert!(!mem.code[page as usize]);
+        assert_eq!(mem.code_lines[page as usize], 0);
+
+        mem.smc.clear();
+        mem.mark_code(page, 0, 2);
+        mem.stored(page * PAGE - 2, 4);
+        assert_eq!(mem.smc, [page]);
     }
 }

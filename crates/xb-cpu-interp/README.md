@@ -34,9 +34,11 @@ hardware virtualization and makes no assumption about the host's page size.
   each block and between the elements of a string instruction, and never
   while it is inside a `Bus` call. A block is at most 64 instructions.
 - **A block is valid while its page-table entries are unchanged and its
-  physical pages unwritten.** A guest store to a page holding decoded bytes
-  drops that page's blocks before the next block runs; the host's own writes
-  to code arrive through `Cpu::invalidate_code`.
+  bytes unwritten.** Decoded bytes are recorded per 64-byte line of each
+  physical page; a guest store to such a line drops that page's blocks
+  before the next block runs, and a store to the page's other lines (data
+  beside code) drops nothing. The host's own writes to code arrive through
+  `Cpu::invalidate_code`.
 - **A NaN result is picked by the x87's rule** (Intel SDM vol. 1, table
   4-7), never by the host's operand order, so it is the same whichever path
   or build computes it.

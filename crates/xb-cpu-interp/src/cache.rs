@@ -7,10 +7,11 @@
 //!
 //! A block is valid while the page-table entries it was decoded under are
 //! unchanged (checked on every lookup, so `map` and `unmap` need do
-//! nothing) and its physical pages have not been written. A guest store to
-//! a page holding decoded bytes is seen by [`crate::mem::Mem`]; the run loop
-//! then drops that page's blocks. The host's own writes to code arrive
-//! through `Cpu::invalidate_code`.
+//! nothing) and its bytes have not been written. [`crate::mem::Mem`] knows
+//! which 64-byte lines of each physical page blocks were decoded from and
+//! sees a guest store to one; the run loop then drops that page's blocks. A
+//! store to the page's other lines, data beside code, drops nothing. The
+//! host's own writes to code arrive through `Cpu::invalidate_code`.
 //!
 //! Compiled blocks are also listed in [`Link`]s, a direct-mapped table that
 //! generated code reads to go from one block straight to the next
@@ -285,10 +286,15 @@ impl Cache {
             runs: 0,
             entry: None,
         });
-        for p in [first_page, page1] {
+        // The bytes the block was decoded from: to the end of its last
+        // instruction, which may run into the next page.
+        let from = eip & 0xFFF;
+        let to = from + dec.position() as u32;
+        for (p, a, b) in [(first_page, from, to.min(0x1000)), (page1, 0, to.saturating_sub(0x1000))]
+        {
             if p != u32::MAX {
                 self.by_page.entry(p).or_default().push(idx);
-                mem.mark_code(p);
+                mem.mark_code(p, a, b);
             }
         }
         if let Some(old) = self.by_start.insert(eip, idx) {
