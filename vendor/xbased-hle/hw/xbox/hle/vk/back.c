@@ -2839,6 +2839,12 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
     uint64_t f, t0, t;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
+#if defined(XBEMU_HOST)
+    /* xbemu: the wait is g_t4_brief_ns here too, in counter ticks */
+    const uint64_t brief = f * (uint64_t)g_t4_brief_ns / 1000000000u;
+#else
+    const uint64_t brief = f / 5000;
+#endif
     for (;;) {
         uint32_t h;
         __asm__ volatile("ldaxr %w0, [%1]" : "=r"(h) : "r"(&r->head) : "memory");
@@ -2850,7 +2856,7 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
         }
         __asm__ volatile("wfe" ::: "memory");
         __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
-        if (t - t0 > f / 5000) {
+        if (t - t0 > brief) {
             return false;
         }
     }

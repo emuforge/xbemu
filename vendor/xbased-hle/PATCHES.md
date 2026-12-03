@@ -282,7 +282,8 @@ still compiling) the run is dropped with it. Not covered by a test beyond
 ## 15. The render thread sleeps for draws and is woken for the rest
 
 - `hw/xbox/hle/vk/back.c`, `back.h`: the thread's short wait before it
-  sleeps is 20 us (200 upstream); after a pass that had work it sleeps with
+  sleeps is 20 us (200 upstream), on x86 and on AArch64 (where it waits
+  with `WFE`, which the scheduler counts as running); after a pass that had work it sleeps with
   a 1 ms timeout, and `hle_back_kick_lazy` wakes it from that sleep only
   once the ring holds 32 KiB.
 - `hw/xbox/hle/front/fe.c`: a commit of a draw or of a `DRAW_MORE` wakes
