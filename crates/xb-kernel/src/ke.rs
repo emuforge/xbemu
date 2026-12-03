@@ -28,14 +28,14 @@ use crate::platform::Platform;
 use crate::ps::{MAX_WAIT_OBJECTS, ThreadState, Wait};
 
 const OBJ_SYNCHRONIZATION_EVENT: u8 = 1;
-const OBJ_MUTANT: u8 = 2;
+pub(crate) const OBJ_MUTANT: u8 = 2;
 const OBJ_QUEUE: u8 = 4;
 const OBJ_SEMAPHORE: u8 = 5;
 const OBJ_SYNCHRONIZATION_TIMER: u8 = 9;
 
-const HDR_SIGNAL_STATE: u32 = 0x04;
+pub(crate) const HDR_SIGNAL_STATE: u32 = 0x04;
 const HDR_WAIT_LIST: u32 = 0x08;
-const MUTANT_OWNER: u32 = 0x18;
+pub(crate) const MUTANT_OWNER: u32 = 0x18;
 const SEMAPHORE_LIMIT: u32 = 0x10;
 const CS_LOCK_COUNT: u32 = 0x10;
 const CS_RECURSION: u32 = 0x14;

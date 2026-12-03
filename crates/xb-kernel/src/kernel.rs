@@ -1444,11 +1444,25 @@ impl Kernel {
         let gm = &self.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
         let alone = self.yield_finds_none();
-        let env = crate::spin::Env { read: &read, trap: (TRAP_VA, TRAP_VA + TRAP_LEN), alone };
+        let env = crate::spin::Env {
+            read: &read,
+            trap: (TRAP_VA, TRAP_VA + TRAP_LEN),
+            alone,
+            kernel: &SpinView(self),
+        };
         if last.is_some_and(|last| last.holds(&regs, &env)) {
             return Ok(None);
         }
         crate::spin::prove_wait_loop(&regs, &env).map(Some)
+    }
+
+    /// Whether a ready thread has a higher priority than the running one.
+    fn outranked(&self) -> bool {
+        let Some(cur) = self.current else { return false };
+        let cp = self.threads[cur].prio();
+        self.threads[..self.threads_hi]
+            .iter()
+            .any(|t| t.state == ps::ThreadState::Ready && t.suspend == 0 && t.prio() > cp)
     }
 
     /// Counts where the thread is if the census asked for this kick, before
@@ -1580,5 +1594,30 @@ impl xb_types::state::Stateful for ObType {
         if io.loading() {
             *self = Self::ALL.get(usize::from(v)).copied().unwrap_or_default();
         }
+    }
+}
+
+/// The kernel as the wait-loop walk asks about it (`spin.rs`).
+pub(crate) struct SpinView<'k>(pub(crate) &'k Kernel);
+
+impl crate::spin::KernelView for SpinView<'_> {
+    fn object(&self, handle: u32) -> u32 {
+        self.0.handle_object(handle)
+    }
+
+    fn ethread(&self) -> u32 {
+        self.0.current.map_or(0, |t| self.0.threads[t].ethread)
+    }
+
+    fn waited(&self, object: u32) -> bool {
+        self.0.object_waited(object)
+    }
+
+    fn outranked(&self) -> bool {
+        self.0.outranked()
+    }
+
+    fn apc_pending(&self) -> bool {
+        self.0.current.is_some_and(|t| self.0.apc_pending(t))
     }
 }

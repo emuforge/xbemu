@@ -1428,10 +1428,12 @@ fn the_wait_prover_takes_a_yield_as_the_kernel_returns_from_it() {
         let before = t.k.frame.regs;
         let gm = &t.k.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+        let view = crate::kernel::SpinView(&t.k);
         let env = crate::spin::Env {
             read: &read,
             trap: (TRAP_VA, TRAP_VA + crate::kernel::TRAP_LEN),
             alone: true,
+            kernel: &view,
         };
         let walked = crate::spin::step_once(&before, &env).expect("a step");
         t.entry(Exit::Trap);
@@ -1440,6 +1442,111 @@ fn the_wait_prover_takes_a_yield_as_the_kernel_returns_from_it() {
         real.eflags &= 0x8D5;
         assert_eq!(Regs { eflags: walked.eflags & 0x8D5, ..walked }, real);
     }
+}
+
+/// A step of the walk: its registers and the bytes it stored, or why not.
+type WalkStep = Result<(Regs, Vec<(u32, u8)>), crate::spin::Why>;
+
+/// The walk's step at an export's entry, and the real call from the same
+/// state: the walk's registers and stores, or why it does not take it.
+fn walk_and_call(t: &mut testing::TestKernel, name: &str, args: &[u32]) -> (WalkStep, Regs) {
+    let e = crate::exports::by_name(name).unwrap();
+    let mut stack = vec![0x0001_2345u32];
+    stack.extend_from_slice(args);
+    let esp = t.k.esp() - 4 * stack.len() as u32;
+    for (i, v) in stack.iter().enumerate() {
+        t.k.gm.w32(esp + 4 * i as u32, *v).unwrap();
+    }
+    t.k.set_esp(esp);
+    t.k.set_eip(TRAP_VA + u32::from(e.ordinal));
+    let before = t.k.frame.regs;
+    let walked = {
+        let gm = &t.k.gm;
+        let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+        let view = crate::kernel::SpinView(&t.k);
+        let env = crate::spin::Env {
+            read: &read,
+            trap: (TRAP_VA, TRAP_VA + crate::kernel::TRAP_LEN),
+            alone: true,
+            kernel: &view,
+        };
+        crate::spin::step_once_stored(&before, &env)
+    };
+    t.k.kcall(&mut t.p, u32::from(e.ordinal));
+    (walked, t.k.frame.regs)
+}
+
+#[test]
+fn the_wait_prover_takes_a_mutant_as_the_kernel_does() {
+    use crate::ke::{HDR_SIGNAL_STATE, MUTANT_OWNER};
+    let mut t = testing::kernel();
+    let out = t.k.esp() - 0x400;
+    // Free, then this thread's once and twice: waits that return at once.
+    assert_eq!(t.call("NtCreateMutant", &[out, 0, 0]) as u32, 0);
+    let h = t.k.gm.r32(out).unwrap();
+    let m = t.k.handle_object(h);
+    let field = |t: &testing::TestKernel, off: u32| t.k.gm.r32(m + off).unwrap();
+    let as_stored = |stored: &[(u32, u8)], off: u32, was: u32| {
+        (0..4).fold(was, |v, i| match stored.iter().find(|s| s.0 == m + off + i) {
+            Some(&(_, b)) => v & !(0xFF << (8 * i)) | u32::from(b) << (8 * i),
+            None => v,
+        })
+    };
+    for round in 0..3 {
+        let (state, owner) = (field(&t, HDR_SIGNAL_STATE), field(&t, MUTANT_OWNER));
+        let args: &[u32] = if round == 2 { &[h, 0, 0] } else { &[h, 1, 0, 0] };
+        let name = if round == 2 { "NtWaitForSingleObject" } else { "NtWaitForSingleObjectEx" };
+        let (walked, real) = walk_and_call(&mut t, name, args);
+        let (regs, stored) = walked.expect("a wait that returns at once");
+        assert_eq!((regs.gpr, regs.eip), (real.gpr, real.eip), "{name} round {round}");
+        assert_eq!(as_stored(&stored, HDR_SIGNAL_STATE, state), field(&t, HDR_SIGNAL_STATE));
+        assert_eq!(as_stored(&stored, MUTANT_OWNER, owner), field(&t, MUTANT_OWNER));
+    }
+    // Given back three times: the last frees it.
+    for round in 0..3 {
+        let (state, owner) = (field(&t, HDR_SIGNAL_STATE), field(&t, MUTANT_OWNER));
+        let previous = t.k.esp() - 0x500;
+        let was = t.k.gm.r32(previous).unwrap();
+        let (walked, real) = walk_and_call(&mut t, "NtReleaseMutant", &[h, previous]);
+        let (regs, stored) = walked.expect("a release");
+        assert_eq!((regs.gpr, regs.eip), (real.gpr, real.eip), "release {round}");
+        assert_eq!(as_stored(&stored, HDR_SIGNAL_STATE, state), field(&t, HDR_SIGNAL_STATE));
+        assert_eq!(as_stored(&stored, MUTANT_OWNER, owner), field(&t, MUTANT_OWNER));
+        let prev = stored.iter().filter(|s| s.0 >= previous && s.0 < previous + 4);
+        let prev = prev.fold(was, |v, &(at, b)| {
+            let shift = 8 * (at - previous);
+            v & !(0xFF << shift) | u32::from(b) << shift
+        });
+        assert_eq!(prev, t.k.gm.r32(previous).unwrap(), "the previous count");
+    }
+    assert_eq!(field(&t, MUTANT_OWNER), 0);
+    // Another thread's: this thread would wait, which is no step the walk
+    // takes.
+    t.k.gm.w32(m + HDR_SIGNAL_STATE, 0).unwrap();
+    t.k.gm.w32(m + MUTANT_OWNER, 0x1234_5678).unwrap();
+    let (walked, _) = walk_and_call(&mut t, "NtWaitForSingleObjectEx", &[h, 1, 0, 0]);
+    assert!(walked.is_err(), "the thread would wait");
+}
+
+#[test]
+fn a_release_that_wakes_a_waiter_is_no_proof() {
+    use crate::ke::{HDR_SIGNAL_STATE, MUTANT_OWNER};
+    let mut t = testing::kernel();
+    let out = t.k.esp() - 0x400;
+    assert_eq!(t.call("NtCreateMutant", &[out, 0, 1]) as u32, 0); // owned
+    let h = t.k.gm.r32(out).unwrap();
+    let m = t.k.handle_object(h);
+    assert_eq!(t.k.gm.r32(m + MUTANT_OWNER).unwrap(), t.k.threads[t.k.current.unwrap()].ethread);
+    assert_eq!(t.k.gm.r32(m + HDR_SIGNAL_STATE).unwrap(), 0);
+    // A peer waits on it.
+    let main = t.k.current.unwrap();
+    let (peer, _) = t.spawn(0x2000);
+    t.k.threads[peer].state = ThreadState::Waiting;
+    t.k.threads[peer].wait.objects = vec![m];
+    assert!(t.k.object_waited(m));
+    t.k.current = Some(main);
+    let (walked, _) = walk_and_call(&mut t, "NtReleaseMutant", &[h, 0]);
+    assert!(walked.is_err(), "the release would wake the waiter");
 }
 
 #[test]

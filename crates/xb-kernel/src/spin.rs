@@ -27,14 +27,32 @@
 //!   time the code is back: every byte has to be as it was at the start, as
 //!   the registers have to (Direct3D's wait for a vertical blank counts a
 //!   variable on the stack down from 400 between two looks);
-//! * anywhere else, only the bytes already there.
+//! * anywhere else in RAM, what is undone by the first time the code is back
+//!   (a critical section taken and left in the loop changes its fields and
+//!   puts them back). The thread is held at the start, so whatever runs
+//!   meanwhile sees them as they are there, as it could at any time. A
+//!   variable the loop leaves changed for a pass and changes back on the
+//!   next is work others may see, and no proof.
+//!
+//! The console has one processor, so a `lock` prefix changes nothing.
 //!
 //! Device registers are not RAM, so a loop that polls one is never proven,
-//! and neither is one that reads the time stamp counter or calls the kernel,
-//! but for `NtYieldExecution` while no other thread is ready: it returns
-//! STATUS_NO_YIELD_PERFORMED then and changes nothing the guest sees
-//! (Spikeout, Steel Battalion and Championship Bowling yield in a loop
-//! about 450,000 times a second).
+//! and neither is one that reads the time stamp counter. Of the kernel's
+//! exports, the walk takes those whose effect it can say exactly:
+//!
+//! * `NtYieldExecution` while no other thread is ready: it returns
+//!   STATUS_NO_YIELD_PERFORMED then and changes nothing the guest sees
+//!   (Spikeout, Steel Battalion and Championship Bowling yield in a loop
+//!   about 450,000 times a second);
+//! * `NtWaitForSingleObjectEx` and `NtWaitForSingleObject` on a mutant the
+//!   thread may take at once (it is free or the thread's): the wait returns
+//!   at once and takes it, as `ke.rs` does, in the mutant's fields in RAM;
+//! * `NtReleaseMutant`, which gives it back. A release that would wake a
+//!   waiter, or let a thread of higher priority run, is no proof.
+//!
+//! So a mutant taken and given back in the loop leaves its fields as they
+//! were, as any other memory has to be (Bink's scheduler in Halo's movies
+//! takes one 57,000 times a second around its look at the clock).
 //!
 //! The kernel does not stake a session on the proof: a thread it holds is
 //! run for real every `SPIN_RUN_EVERY` all the same, so a proof that is
@@ -44,6 +62,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use xb_cpu::{Regs, reg};
+
+use crate::ke::{HDR_SIGNAL_STATE, MUTANT_OWNER, OBJ_MUTANT};
 
 /// The arithmetic flags the interpreter computes and compares: CF, PF, ZF,
 /// SF and OF. AF is left out: no instruction it knows reads it.
@@ -83,7 +103,53 @@ pub(crate) struct Env<'a> {
     /// No other thread is ready, of any priority: a yield finds none to give
     /// way to.
     pub alone: bool,
+    /// The kernel's side of the exports the walk takes ([`KernelView`]).
+    pub kernel: &'a dyn KernelView,
 }
+
+/// What the walk asks the kernel about its objects. Each answer is looked at
+/// again when the proof is ([`Proof::holds`]).
+pub(crate) trait KernelView {
+    /// The dispatcher object a handle is waited on through, or 0.
+    fn object(&self, handle: u32) -> u32;
+    /// The running thread's ETHREAD.
+    fn ethread(&self) -> u32;
+    /// A thread waits on `object`.
+    fn waited(&self, object: u32) -> bool;
+    /// A ready thread has a higher priority than the running one: a signal
+    /// would let it run.
+    fn outranked(&self) -> bool;
+    /// The running thread has an APC an alertable wait would run.
+    fn apc_pending(&self) -> bool;
+}
+
+/// A kernel with no objects, for walks that call none (the tests).
+#[cfg(test)]
+pub(crate) struct NoObjects;
+
+#[cfg(test)]
+impl KernelView for NoObjects {
+    fn object(&self, _handle: u32) -> u32 {
+        0
+    }
+    fn ethread(&self) -> u32 {
+        0
+    }
+    fn waited(&self, _object: u32) -> bool {
+        false
+    }
+    fn outranked(&self) -> bool {
+        false
+    }
+    fn apc_pending(&self) -> bool {
+        false
+    }
+}
+
+/// The exports the walk takes, by ordinal.
+const NT_RELEASE_MUTANT: u32 = 221;
+const NT_WAIT_FOR_SINGLE_OBJECT: u32 = 233;
+const NT_WAIT_FOR_SINGLE_OBJECT_EX: u32 = 234;
 
 /// Why a walk is no proof: the first thing it met that it cannot take for
 /// nothing. What else stands in the way behind that is not known.
@@ -207,6 +273,12 @@ pub(crate) struct Proof {
     read: Vec<(u32, Option<u8>)>,
     /// It yields: no other thread may be ready.
     yields: bool,
+    /// The handles it waited on or released, and their objects then.
+    handles: Vec<(u32, u32)>,
+    /// It releases a mutant: no thread may wait on it, nor outrank this one.
+    releases: Vec<u32>,
+    /// It waits alertably: no APC may be pending.
+    alertable: bool,
 }
 
 impl Proof {
@@ -214,6 +286,10 @@ impl Proof {
     pub fn holds(&self, regs: &Regs, env: &Env) -> bool {
         self.regs == *regs
             && (env.alone || !self.yields)
+            && self.handles.iter().all(|&(h, o)| env.kernel.object(h) == o)
+            && (self.releases.is_empty() || !env.kernel.outranked())
+            && self.releases.iter().all(|&o| !env.kernel.waited(o))
+            && !(self.alertable && env.kernel.apc_pending())
             && self.read.iter().all(|&(at, was)| {
                 let mut b = [0u8];
                 (env.read)(at, &mut b) && was.is_none_or(|was| was == b[0])
@@ -260,21 +336,36 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
     let mut before = regs.eip;
     for _ in 0..MAX_STEPS {
         let at = w.eip;
-        w.step().map_err(|why| {
+        w.insn = at;
+        if let Err(why) = w.step() {
+            // What stopped the walk, also with a store not undone yet: the
+            // rest of the pass might undo it.
             let at = if matches!(why, Why::Kernel(_)) { before } else { at };
-            Miss { why, at }
-        })?;
+            return Err(Miss { why, at });
+        }
         before = at;
         if w.eip == regs.eip {
+            if let Some(at) = w.changed_outside() {
+                // Not undone by the first time back.
+                return Err(Miss { why: Why::Store, at });
+            }
             if w.is_as_at_the_start(regs) {
                 let miss = Miss { why: Why::Changing, at: regs.eip };
                 let read = w.take_read().ok_or(miss)?;
-                return Ok(Proof { regs: *regs, read, yields: w.yields });
+                return Ok(Proof {
+                    regs: *regs,
+                    read,
+                    yields: w.yields,
+                    handles: w.handles,
+                    releases: w.releases,
+                    alertable: w.alertable,
+                });
             }
             came_back = true;
         }
     }
-    Err(Miss { why: if came_back { Why::Moved } else { Why::Long }, at: regs.eip })
+    let miss = Miss { why: if came_back { Why::Moved } else { Why::Long }, at: regs.eip };
+    Err(w.store_first(miss))
 }
 
 /// An operand a ModRM byte names.
@@ -322,6 +413,14 @@ struct Walk<'a> {
     used_undef: Cell<bool>,
     /// It went through `NtYieldExecution`.
     yields: bool,
+    /// See [`Proof`].
+    handles: Vec<(u32, u32)>,
+    releases: Vec<u32>,
+    alertable: bool,
+    /// The instruction being walked, and the bytes outside the stack's
+    /// window it changed, with the instruction that changed each first.
+    insn: u32,
+    outside: Vec<(u32, u32)>,
     /// The base of FS, and what the instruction's prefix adds to its
     /// memory operand's address (that, or zero).
     fs_base: u32,
@@ -338,8 +437,9 @@ struct Walk<'a> {
     /// The bytes stored below `top`, one entry an address, in address order
     /// (so two walks' stacks compare equal when they hold the same).
     below: Vec<(u32, u8)>,
-    /// The bytes changed from `top` up, one entry an address, in address
-    /// order: what is there at the start and what the walk stored last.
+    /// The bytes changed from `top` up and anywhere else, one entry an
+    /// address, in address order: what is there at the start and what the
+    /// walk stored last.
     above: Vec<(u32, u8, u8)>,
 }
 
@@ -354,6 +454,11 @@ impl<'a> Walk<'a> {
             fs_base: regs.fs_base,
             seg: 0,
             yields: false,
+            handles: Vec::new(),
+            releases: Vec::new(),
+            alertable: false,
+            insn: regs.eip,
+            outside: Vec::new(),
             used: Cell::new(0),
             replaced: 0,
             env,
@@ -362,6 +467,22 @@ impl<'a> Walk<'a> {
             below: Vec::new(),
             above: Vec::new(),
         }
+    }
+
+    /// The instruction that first changed a byte outside the stack's window
+    /// that is not as it was at the start.
+    fn changed_outside(&self) -> Option<u32> {
+        self.outside.iter().find_map(|&(at, insn)| {
+            let i = self.above.binary_search_by_key(&at, |e| e.0).ok()?;
+            (self.above[i].1 != self.above[i].2).then_some(insn)
+        })
+    }
+
+    /// A walk that did not come back (`miss`) with a store outside the
+    /// stack's window not undone: that store is why, the first thing that
+    /// was not for nothing.
+    fn store_first(&self, miss: Miss) -> Miss {
+        self.changed_outside().map_or(miss, |at| Miss { why: Why::Store, at })
     }
 
     /// Whether everything the code used of the state at the start is as it
@@ -509,14 +630,17 @@ impl<'a> Walk<'a> {
                     Ok(i) => self.below[i].1 = b,
                     Err(i) => self.below.insert(i, (at, b)),
                 }
-            } else if self.is_above(at) {
+            } else {
                 match self.above.binary_search_by_key(&at, |e| e.0) {
                     Ok(i) => self.above[i].2 = b,
                     Err(_) if now[0] == b => {}
-                    Err(i) => self.above.insert(i, (at, now[0], b)),
+                    Err(i) => {
+                        self.above.insert(i, (at, now[0], b));
+                        if !self.is_above(at) {
+                            self.outside.push((at, self.insn));
+                        }
+                    }
                 }
-            } else if now[0] != b {
-                return Err(Why::Store);
             }
         }
         Ok(())
@@ -822,12 +946,111 @@ impl<'a> Walk<'a> {
             self.yields = true;
             return Ok(());
         }
+        let in_trap =
+            self.eip.wrapping_sub(self.env.trap.0) < self.env.trap.1.wrapping_sub(self.env.trap.0);
+        if in_trap && let Some(status) = self.export(ordinal)? {
+            // A stdcall: EDX:EAX the status, the return address and the
+            // arguments popped.
+            let ret = self.pop()?;
+            let args = match ordinal {
+                NT_RELEASE_MUTANT => 8,
+                NT_WAIT_FOR_SINGLE_OBJECT => 12,
+                _ => 16,
+            };
+            self.r[reg::ESP] = self.r[reg::ESP].wrapping_add(args);
+            self.eip = ret;
+            self.wr(reg::EAX, status);
+            self.wr(reg::EDX, 0);
+            return Ok(());
+        }
         self.instruction()?;
         if self.used_undef.get() { Err(Why::Undefined) } else { Ok(()) }
     }
 
+    /// An export at the top of the stack's call, as the kernel would do it,
+    /// if the walk can say exactly what that is: its status. `None` for one
+    /// it does not take, and an error for one it takes that would not be
+    /// for nothing here.
+    fn export(&mut self, ordinal: u32) -> Result<Option<u32>, Why> {
+        let esp = self.r[reg::ESP];
+        let arg = |w: &Self, i: u32| w.load(esp.wrapping_add(4 + 4 * i), 4);
+        let no = Why::Kernel(ordinal);
+        match ordinal {
+            NT_WAIT_FOR_SINGLE_OBJECT | NT_WAIT_FOR_SINGLE_OBJECT_EX => {
+                let handle = arg(self, 0)?;
+                // NtWaitForSingleObject(Handle, Alertable, Timeout);
+                // ...Ex(Handle, WaitMode, Alertable, Timeout).
+                let alertable =
+                    arg(self, if ordinal == NT_WAIT_FOR_SINGLE_OBJECT { 1 } else { 2 })?;
+                let obj = self.object(handle).ok_or(no)?;
+                if alertable & 0xFF != 0 {
+                    if self.env.kernel.apc_pending() {
+                        return Err(no);
+                    }
+                    self.alertable = true;
+                }
+                if self.load(obj, 1)? != u32::from(OBJ_MUTANT) {
+                    return Err(no);
+                }
+                let state = self.load(obj + HDR_SIGNAL_STATE, 4)? as i32;
+                let owner = self.load(obj + MUTANT_OWNER, 4)?;
+                let me = self.env.kernel.ethread();
+                if state <= 0 && owner != me {
+                    return Err(no); // the thread would wait
+                }
+                // Taken, as `ke.rs`'s `acquire` does.
+                self.store(obj + HDR_SIGNAL_STATE, 4, state.wrapping_sub(1) as u32)?;
+                self.store(obj + MUTANT_OWNER, 4, me)?;
+                Ok(Some(0))
+            }
+            NT_RELEASE_MUTANT => {
+                let (handle, previous) = (arg(self, 0)?, arg(self, 1)?);
+                let obj = self.object(handle).ok_or(no)?;
+                if self.load(obj, 1)? != u32::from(OBJ_MUTANT) {
+                    return Err(no);
+                }
+                let old = self.load(obj + HDR_SIGNAL_STATE, 4)? as i32;
+                // As `ke.rs`'s `release_mutant`: a free mutant would be
+                // signalled, which may wake a waiter or let a thread of higher
+                // priority run.
+                let new = old.wrapping_add(1);
+                self.store(obj + HDR_SIGNAL_STATE, 4, new as u32)?;
+                if new > 0 {
+                    if self.env.kernel.waited(obj) || self.env.kernel.outranked() {
+                        return Err(no);
+                    }
+                    self.store(obj + MUTANT_OWNER, 4, 0)?;
+                    if !self.releases.contains(&obj) {
+                        self.releases.push(obj);
+                    }
+                }
+                if previous != 0 {
+                    self.store(previous, 4, old as u32)?;
+                }
+                Ok(Some(0))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The object behind a handle, noted for the proof.
+    fn object(&mut self, handle: u32) -> Option<u32> {
+        let obj = self.env.kernel.object(handle);
+        if obj == 0 {
+            return None;
+        }
+        if !self.handles.contains(&(handle, obj)) {
+            self.handles.push((handle, obj));
+        }
+        Some(obj)
+    }
+
     fn instruction(&mut self) -> Result<(), Why> {
         let mut op = self.fetch8()?;
+        if op == 0xF0 {
+            // LOCK: one processor, nothing to lock against.
+            op = self.fetch8()?;
+        }
         // The prefixes: FS, and 16-bit operands for the instructions in
         // `has_16_bit_form`. Each at most once, in either order.
         let mut word = 32;
@@ -1104,6 +1327,30 @@ impl<'a> Walk<'a> {
                         let v = self.imul(self.rd(regf), self.get(rm, 32)?);
                         self.wr(regf, v);
                     }
+                    0xC1 => {
+                        // XADD r/m32, r32: the sum to r/m, its old value to r.
+                        let (regf, rm) = self.modrm()?;
+                        let (old, add) = (self.get(rm, 32)?, self.rd(regf));
+                        let sum = self.alu(0, old, add, 32);
+                        self.set(rm, 32, sum)?;
+                        self.wr(regf, old);
+                    }
+                    0xB1 => {
+                        // CMPXCHG r/m32, r32: compared with EAX; equal, r to
+                        // r/m; not, r/m to EAX (and r/m stored back, as the
+                        // processor does).
+                        let (regf, rm) = self.modrm()?;
+                        let v = self.get(rm, 32)?;
+                        let eax = self.rd(reg::EAX);
+                        self.alu(7, eax, v, 32);
+                        if eax == v {
+                            let new = self.rd(regf);
+                            self.set(rm, 32, new)?;
+                        } else {
+                            self.set(rm, 32, v)?;
+                            self.wr(reg::EAX, v);
+                        }
+                    }
                     0xC8..=0xCF => {
                         let i = usize::from(op2 & 7);
                         let v = self.rd(i).swap_bytes();
@@ -1146,9 +1393,17 @@ impl<'a> Walk<'a> {
 /// One step of the walk from `regs`: the registers after it.
 #[cfg(test)]
 pub(crate) fn step_once(regs: &Regs, env: &Env) -> Result<Regs, Why> {
+    step_once_stored(regs, env).map(|(r, _)| r)
+}
+
+/// [`step_once`], with the bytes the step stored outside the stack's top:
+/// address and value.
+#[cfg(test)]
+pub(crate) fn step_once_stored(regs: &Regs, env: &Env) -> Result<(Regs, Vec<(u32, u8)>), Why> {
     let mut w = Walk::new(regs, env);
     w.step()?;
-    Ok(Regs { gpr: w.r, eip: w.eip, eflags: w.fl, fs_base: regs.fs_base })
+    let stored = w.above.iter().map(|&(at, _, is)| (at, is)).collect();
+    Ok((Regs { gpr: w.r, eip: w.eip, eflags: w.fl, fs_base: regs.fs_base }, stored))
 }
 
 #[cfg(test)]
@@ -1188,7 +1443,7 @@ mod tests {
                 buf.copy_from_slice(&m[a..a + n]);
                 true
             };
-            f(&Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true })
+            f(&Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &NoObjects })
         }
 
         fn proves(&self, regs: &Regs) -> bool {
@@ -1356,7 +1611,7 @@ mod tests {
             buf.copy_from_slice(&m[a as usize..a as usize + buf.len()]);
             true
         };
-        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &NoObjects };
         let start = regs_at(CODE);
         let mut w = Walk::new(&start, &env);
         for _ in 0..n {
@@ -1431,7 +1686,12 @@ mod tests {
             assert!(used > 40, "{n}: only {used} bytes");
             // Where its memory was is no RAM any more.
             let nothing = |_: u32, _: &mut [u8]| false;
-            assert!(!proof.holds(&r, &Env { read: &nothing, trap: (0, 0), alone: true }));
+            assert!(
+                !proof.holds(
+                    &r,
+                    &Env { read: &nothing, trap: (0, 0), alone: true, kernel: &NoObjects }
+                )
+            );
         }
     }
 
@@ -1454,7 +1714,7 @@ mod tests {
             }
             true
         };
-        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &NoObjects };
         let walk = prove_wait_loop(&regs_at(CODE), &env);
         assert_eq!(walk, Err(Miss { why: Why::Changing, at: CODE }));
     }
@@ -1483,7 +1743,7 @@ mod tests {
                 buf.copy_from_slice(&m.0.borrow()[a as usize..a as usize + buf.len()]);
                 true
             };
-            let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone };
+            let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone, kernel: &NoObjects };
             (prove_wait_loop(&r, &env), env.alone)
         };
         let (proof, _) = with(true);
@@ -1498,7 +1758,10 @@ mod tests {
                 buf.copy_from_slice(&m.0.borrow()[a as usize..a as usize + buf.len()]);
                 true
             };
-            proof.holds(&r, &Env { read: &read, trap: (0x3_0000, 0x3_1000), alone })
+            proof.holds(
+                &r,
+                &Env { read: &read, trap: (0x3_0000, 0x3_1000), alone, kernel: &NoObjects },
+            )
         };
         assert!(holds(true));
         assert!(!holds(false), "the proof needs no thread ready");
@@ -1542,6 +1805,65 @@ mod tests {
         assert!(flip(0x8000) && flip(0x8000 + STACK_ABOVE - 4));
         assert!(!flip(0x8000 + STACK_ABOVE), "past the stack's window");
         assert!(!flip(DATA), "a variable that others may look at");
+    }
+
+    #[test]
+    fn a_lock_taken_and_given_back_in_one_pass_is_allowed_anywhere() {
+        // top: test eax, eax; lock inc dword [DATA]; lock dec dword [DATA];
+        // jmp top: a critical section's count, as the kernel's guest-code
+        // enter and leave move it (TEST sets the flags INC keeps CF of).
+        let mut c = vec![0x85, 0xC0, 0xF0, 0xFF, 0x05];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0xF0, 0xFF, 0x0D]);
+        c.extend(DATA.to_le_bytes());
+        c.extend([0xEB, 0xEE]);
+        let m = Mem::new(&c);
+        m.w32(DATA, 0xFFFF_FFFF); // free, as RTL_CRITICAL_SECTION has it
+        assert_eq!(m.walk(&regs_at(CODE)), Ok(()));
+        // Taken and left taken: work others see.
+        let mut c = vec![0x85, 0xC0, 0xF0, 0xFF, 0x05];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0xEB, 0xF5]);
+        let m = Mem::new(&c);
+        assert_eq!(m.walk(&regs_at(CODE)).unwrap_err(), Miss { why: Why::Store, at: CODE + 2 });
+    }
+
+    #[test]
+    fn xadd_and_cmpxchg_do_what_the_processor_does() {
+        // xadd [DATA], ecx; mov edx, [DATA]; hlt
+        let mut c = vec![0x0F, 0xC1, 0x0D];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x8B, 0x15]);
+        c.extend(DATA.to_le_bytes());
+        let m = Mem::new(&c);
+        m.w32(DATA, 7);
+        let mut r = regs_at(CODE);
+        r.gpr[reg::ECX] = 5;
+        let after = m.with_env(|env| {
+            let mut r = r;
+            for _ in 0..2 {
+                r = step_once_stored(&r, env).unwrap().0;
+            }
+            r
+        });
+        // The step's store is the walk's own: the next load of the same walk
+        // would see it, a new walk does not. ECX has the old value.
+        assert_eq!(after.gpr[reg::ECX], 7);
+        // cmpxchg [DATA], ecx: equal to EAX, ECX is stored and ZF set; not
+        // equal, EAX gets the value and ZF is clear.
+        let mut c = vec![0x0F, 0xB1, 0x0D];
+        c.extend(DATA.to_le_bytes());
+        let m = Mem::new(&c);
+        m.w32(DATA, 3);
+        for (eax, zf, eax_after, stored) in [(3, true, 3, Some(9)), (4, false, 3, None)] {
+            let mut r = regs_at(CODE);
+            r.gpr[reg::EAX] = eax;
+            r.gpr[reg::ECX] = 9;
+            let (after, bytes) = m.with_env(|env| step_once_stored(&r, env).unwrap());
+            assert_eq!((after.eflags & ZF != 0, after.gpr[reg::EAX]), (zf, eax_after));
+            let first = bytes.iter().find(|b| b.0 == DATA).map(|b| u32::from(b.1));
+            assert_eq!(first, stored);
+        }
     }
 
     #[test]
@@ -1613,8 +1935,9 @@ mod tests {
         // div leaves CF undefined, and inc does not define it
         let c = [0xB9, 1, 0, 0, 0, 0xF7, 0xF1, 0x40, 0x72, 0];
         assert_eq!(miss(&c), (Why::Undefined, 8));
-        // mov [DATA], eax
-        assert_eq!(miss(&[&[0xA3], &data[..]].concat()), (Why::Store, 0));
+        // top: mov [DATA], eax; jmp top: a store outside the stack is no
+        // proof when the code comes back without undoing it.
+        assert_eq!(miss(&[&[0xA3], &data[..], &[0xEB, 0xF9]].concat()), (Why::Store, 0));
         // add dword [esp+4], 1; jmp -7: it comes back, the stack does not
         assert_eq!(miss(&[0x83, 0x44, 0x24, 0x04, 0x01, 0xEB, 0xF9]), (Why::Moved, 0));
         // mov eax, [esp-8]
@@ -1836,7 +2159,7 @@ mod tests {
                 let start = ctx.regs;
                 let read = |a: u32, buf: &mut [u8]| ram.read(a, buf);
                 let trap = (t::TRAP_VA, t::TRAP_VA + t::TRAP_LEN);
-                let env = Env { read: &read, trap, alone: false };
+                let env = Env { read: &read, trap, alone: false, kernel: &NoObjects };
                 let mut w = Walk::new(&start, &env);
                 if w.step().is_err() {
                     continue; // not known, or an exception
@@ -1872,7 +2195,7 @@ mod tests {
     fn the_flags_are_those_of_the_processor() {
         // (kind, a, b, bits) -> flags, from the instruction set reference
         let read = |_: u32, _: &mut [u8]| false;
-        let env = Env { read: &read, trap: (0, 0), alone: true };
+        let env = Env { read: &read, trap: (0, 0), alone: true, kernel: &NoObjects };
         let mut w = Walk::new(&Regs::default(), &env);
         let mut flags = |kind, a, b, bits| {
             w.fl = 0;
