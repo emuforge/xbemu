@@ -3090,8 +3090,10 @@ name = "xbemu"
 version = "0.1.0"
 dependencies = [
  "forge-app",
+ "forge-disc",
  "log",
  "xb-core",
+ "xb-formats",
 ]
 
 [[package]]

@@ -130,6 +130,9 @@ impl Game {
     /// # Errors
     /// Why it cannot boot, in words for the player.
     pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
+        // A disc image is opened as forge-app opens a game: one that the player picked on
+        // Android through the picker's grant, read only.
+        xb_formats::block::set_opener(forge_disc::opened::open);
         let feed = Arc::new(Feed::default());
         let settings = core_settings(start.settings());
         let config = CoreConfig {

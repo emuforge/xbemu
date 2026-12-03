@@ -163,15 +163,31 @@ pub struct FileSource {
     len: u64,
 }
 
+/// How disc images are opened, when not by their paths: the app's front end may read a file only
+/// another way, as Android lets an app read a file that the player picked only through the
+/// picker.
+static OPENER: std::sync::OnceLock<fn(&Path) -> std::io::Result<File>> = std::sync::OnceLock::new();
+
+/// From now on, every [`FileSource`] is opened with `open`. It can be set once; it says so when
+/// it was already.
+pub fn set_opener(open: fn(&Path) -> std::io::Result<File>) -> bool {
+    OPENER.set(open).is_ok()
+}
+
 impl FileSource {
     /// Failed reads tolerated in a row before the read is given up.
     const RETRIES: u32 = 4;
     /// Wait between two tries of a failed read.
     const RETRY_WAIT: Duration = Duration::from_millis(20);
 
-    /// Opens `path` read-only.
+    /// Opens `path` read-only, as [`set_opener`] says, or by the path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(File::open(path)?)
+        let path = path.as_ref();
+        let file = match OPENER.get() {
+            Some(open) => open(path)?,
+            None => File::open(path)?,
+        };
+        Self::from_file(file)
     }
 
     /// Wraps an open file.

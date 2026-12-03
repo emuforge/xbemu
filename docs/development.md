@@ -232,7 +232,7 @@ adb install -r target/android/xbemu.apk
 
 Started from its icon, it asks for a game with the system's file picker, and reads only that file. `adb shell am start -n org.emuforge.xbemu/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'` starts it with a game in its own folder on the phone (`/sdcard/Android/data/org.emuforge.xbemu/files`, where `log.txt` is too). The icon is `packaging/android`, which `../forge/tools/android-icon.sh assets/logo/xbemu-icon.svg` makes from the logo.
 
-It needs the third-party sources first (`tools/fetch-deps.sh`). The file picker cannot open a disc image yet: xbemu opens its images itself, by their paths, and Android lets an app read a picked file only through the picker. A game given with `--esa args` opens.
+It needs the third-party sources first (`tools/fetch-deps.sh`). Android lets an app read a picked file only through the picker, so xbemu opens its disc images as forge-app opens games (`xb_formats::block::set_opener` with forge-disc's `opened::open`). A split CCI opens from the picker only as one part: the parts beside it are not the app's to read.
 
 ## The documentation
 

@@ -14,9 +14,12 @@ workspace = true
 
 [dependencies]
 xb-core = { path = "../../crates/xb-core" }
+xb-formats = { path = "../../crates/xb-formats" }
 log = "0.4.29"
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
 forge-app = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
+# MPL-2.0. How a file that the player picked on Android is opened (`opened`): the same as forge-app's.
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
 
 [features]
 default = ["activity"]
