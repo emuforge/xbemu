@@ -1248,6 +1248,8 @@ impl Gen<'_> {
             MovdOut(u8),
             MovqIn(u8, Option<u8>),
             MovqOut(u8),
+            /// `pextrw r32, mm, imm8`: source, word, destination.
+            Pextrw(u8, u32, u8),
             Emms,
         }
         let form = if let Some(words) = mmx_words(code) {
@@ -1296,6 +1298,14 @@ impl Gen<'_> {
                         }
                     }
                 }
+                C::Pextrw_r32_mm_imm8 => {
+                    let (Some(s), Some(g)) =
+                        (mm_reg(ins.op_register(1)), gpr32(ins.op_register(0)))
+                    else {
+                        return false;
+                    };
+                    Form::Pextrw(s, u32::from(ins.immediate8()) & 3, g)
+                }
                 C::Emms => Form::Emms,
                 _ => return false,
             }
@@ -1303,7 +1313,10 @@ impl Gen<'_> {
         let reads: Vec<u8> = match &form {
             Form::Binary(_, d, s) => std::iter::once(*d).chain(*s).collect(),
             Form::Shift(d, ..) => vec![*d],
-            Form::MovdOut(s) | Form::MovqOut(s) | Form::MovqIn(_, Some(s)) => vec![*s],
+            Form::MovdOut(s)
+            | Form::MovqOut(s)
+            | Form::MovqIn(_, Some(s))
+            | Form::Pextrw(s, ..) => vec![*s],
             Form::MovdIn(_) | Form::MovqIn(_, None) | Form::Emms => Vec::new(),
         };
         let mut inexact = Vec::new();
@@ -1396,6 +1409,11 @@ impl Gen<'_> {
                 self.exit_if_stopped();
                 self.mmx_enter();
                 self.exit_if_status();
+            }
+            Form::Pextrw(s, k, g) => {
+                self.a.ldrh(2, 19, self.mm_mant(s) + 2 * k);
+                self.mmx_enter();
+                self.a.str_w(2, 19, self.gpr(g));
             }
             Form::Emms => {
                 self.a.strb(31, 19, self.o.valid);
@@ -1622,6 +1640,18 @@ impl Gen<'_> {
                     }
                 }
                 self.fp_phys(7, 9, 10);
+                self.fp_write(10);
+                self.fp_mark(9, true);
+                self.a.str_w(9, 19, self.o.top);
+            }
+            C::Fld1 | C::Fldz => {
+                self.fp_phys(7, 9, 10);
+                slow.push(self.fp_full(9));
+                self.a.word(if code == C::Fld1 {
+                    0x1E6E_1000 // fmov d0, #1.0
+                } else {
+                    0x2F00_E400 // movi d0, #0
+                });
                 self.fp_write(10);
                 self.fp_mark(9, true);
                 self.a.str_w(9, 19, self.o.top);
