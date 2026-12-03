@@ -295,7 +295,39 @@ impl MachinePlatform {
     }
 }
 
+/// The APU's keys among the walk's device state (`Platform::walk_state`).
+const WALK_APU: u64 = 1 << 32;
+
+impl MachinePlatform {
+    /// The APU's offset of bus address `pa`, if it is in its window.
+    fn apu_offset(pa: u32) -> Option<u32> {
+        pa.checked_sub(xb_apu::MMIO_BASE).filter(|&off| off < xb_apu::MMIO_LEN)
+    }
+}
+
 impl Platform for MachinePlatform {
+    fn walk_read(&mut self, pa: u32, size: u8) -> Option<u32> {
+        self.apu.walk_read(Self::apu_offset(pa)?, size)
+    }
+
+    fn walk_write(
+        &mut self,
+        pa: u32,
+        size: u8,
+        value: u32,
+        state: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<Vec<(u64, u64)>> {
+        let apu = Arc::clone(&self.apu);
+        let apu_state =
+            |key: u32| state(WALK_APU | u64::from(key)).unwrap_or_else(|| apu.walk_state(key));
+        let sets = self.apu.walk_write(Self::apu_offset(pa)?, size, value, &apu_state)?;
+        Some(sets.into_iter().map(|(key, v)| (WALK_APU | u64::from(key), v)).collect())
+    }
+
+    fn walk_state(&mut self, key: u64) -> u64 {
+        if key & !0xFFFF_FFFF == WALK_APU { self.apu.walk_state(key as u32) } else { 0 }
+    }
+
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         let dev = &mut *self.dev.borrow_mut();
         dev.ohci.advance(now_ns);

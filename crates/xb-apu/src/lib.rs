@@ -54,6 +54,23 @@ pub const MMIO_BASE: u32 = 0xFE80_0000;
 /// processor at `0x30000` and the encode processor at `0x50000`.
 pub const MMIO_LEN: u32 = 0x8_0000;
 
+/// The voice processor's methods (`apu_regs.h`), from [`MMIO_BASE`].
+const VP: u32 = 0x2_0000;
+const VP_PIO_FREE: u32 = VP + 0x10;
+const VP_SET_CURRENT_VOICE: u32 = VP + 0x2F8;
+const VP_VOICE_LOCK: u32 = VP + 0x2FC;
+const MAX_VOICES: u32 = 256;
+/// `NV_PAPU_FECTL`'s method mode, and its value while the front end is
+/// trapped.
+const FECTL_METHOD_MODE: u64 = 0xE0;
+const FECTL_TRAPPED: u64 = 0xE0;
+/// The keys of [`Apu::walk_state`] (`shim/apu_shim.c`).
+const WALK_FECV: u32 = 0;
+const WALK_FEDECMETH: u32 = 1;
+const WALK_FEDECPARAM: u32 = 2;
+const WALK_FECTL: u32 = 3;
+const WALK_LOCK: u32 = 0x1_0000;
+
 /// What the APU needs from the machine besides RAM and the interrupt hub.
 /// `xb-core` implements it.
 pub trait ApuHost: Send + Sync {
@@ -236,6 +253,58 @@ impl Apu {
             ram,
             control: Mutex::new(Control { volume: options.volume, muted: options.muted }),
         })
+    }
+
+    /// **For the kernel's wait-loop walk** (`xb-kernel`'s `spin.rs`): the
+    /// value of the register at `offset`, if reading it changes nothing and
+    /// gives the same until the APU's state changes. The voice processor's
+    /// free count (`PIO_FREE`), which reads 0x80: the methods' queue is not
+    /// simulated. `None` for any other register.
+    #[must_use]
+    pub fn walk_read(&self, offset: u32, size: u8) -> Option<u32> {
+        (offset == VP_PIO_FREE && size == 4).then(|| self.mmio_read(offset, size))
+    }
+
+    /// **For the walk:** the state a write of `value` to the register at
+    /// `offset` sets, as (key, value) pairs for [`Apu::walk_state`], if that
+    /// is all it does, given the state the walk set before (`state`). The
+    /// voice methods DirectSound reads a voice's position with:
+    /// `SET_CURRENT_VOICE` (the current voice) and `VOICE_LOCK` (the current
+    /// voice's lock bit), each also the decoded method and argument unless
+    /// the front end is trapped (`fe_method`). `None` for any other write.
+    #[must_use]
+    pub fn walk_write(
+        &self,
+        offset: u32,
+        size: u8,
+        value: u32,
+        state: &dyn Fn(u32) -> u64,
+    ) -> Option<Vec<(u32, u64)>> {
+        if size != 4 {
+            return None;
+        }
+        let mut sets = match offset {
+            VP_SET_CURRENT_VOICE => vec![(WALK_FECV, u64::from(value))],
+            VP_VOICE_LOCK => {
+                let voice = (state(WALK_FECV) & 0xFFFF) as u32;
+                if voice >= MAX_VOICES {
+                    return None;
+                }
+                vec![(WALK_LOCK + voice, u64::from(value & 1))]
+            }
+            _ => return None,
+        };
+        if state(WALK_FECTL) & FECTL_METHOD_MODE != FECTL_TRAPPED {
+            sets.push((WALK_FEDECMETH, u64::from(offset - VP)));
+            sets.push((WALK_FEDECPARAM, u64::from(value)));
+        }
+        Some(sets)
+    }
+
+    /// **For the walk:** the APU's state at `key` now ([`Apu::walk_write`]).
+    #[must_use]
+    pub fn walk_state(&self, key: u32) -> u64 {
+        ffi::walk_state(key)
     }
 
     /// Reads `size` (1, 2 or 4) bytes of the register at `offset` from

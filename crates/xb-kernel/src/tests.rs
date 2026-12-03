@@ -1353,18 +1353,18 @@ fn wait_loop_at(t: &mut TestKernel, target: u32) -> (u32, u32) {
 fn a_thread_spinning_on_memory_is_waited_out_until_the_memory_changes() {
     let mut t = testing::kernel();
     let (code, count) = wait_loop_at(&mut t, 3);
-    assert!(!t.k.in_wait_loop(), "not looked at before a kick stopped it there");
+    assert!(!t.k.in_wait_loop(&mut t.p), "not looked at before a kick stopped it there");
     t.tail(); // a kick
     assert_eq!(t.k.eip(), code);
-    assert!(t.k.in_wait_loop(), "found at the kick");
+    assert!(t.k.in_wait_loop(&mut t.p), "found at the kick");
     let before = t.k.stats.spin_waits;
     t.k.spin_wait(&mut t.p);
     assert_eq!(t.k.stats.spin_waits, before + 1);
     assert_eq!(t.k.eip(), code, "the thread stays where it is");
-    assert!(t.k.in_wait_loop(), "and is proven again there without a kick");
+    assert!(t.k.in_wait_loop(&mut t.p), "and is proven again there without a kick");
     // what the vblank's handler does
     t.w32(count, 3);
-    assert!(!t.k.in_wait_loop(), "the count reached the target: the loop runs");
+    assert!(!t.k.in_wait_loop(&mut t.p), "the count reached the target: the loop runs");
 }
 
 #[test]
@@ -1372,19 +1372,19 @@ fn a_wait_loop_is_left_to_run_where_nothing_could_end_it_or_when_turned_off() {
     let mut t = testing::kernel();
     wait_loop_at(&mut t, 3);
     t.tail();
-    assert!(t.k.in_wait_loop());
+    assert!(t.k.in_wait_loop(&mut t.p));
     t.k.frame.regs.eflags &= !eflags::IF;
-    assert!(!t.k.in_wait_loop(), "interrupts off");
+    assert!(!t.k.in_wait_loop(&mut t.p), "interrupts off");
     t.k.frame.regs.eflags |= eflags::IF;
     t.k.set_irql(2);
-    assert!(!t.k.in_wait_loop(), "at DISPATCH_LEVEL no DPC or thread can run");
+    assert!(!t.k.in_wait_loop(&mut t.p), "at DISPATCH_LEVEL no DPC or thread can run");
     t.k.set_irql(0);
-    assert!(t.k.in_wait_loop());
+    assert!(t.k.in_wait_loop(&mut t.p));
 
     let mut t = testing::kernel_with(|cfg| cfg.wait_loops = false);
     wait_loop_at(&mut t, 3);
     t.tail();
-    assert!(!t.k.in_wait_loop(), "turned off");
+    assert!(!t.k.in_wait_loop(&mut t.p), "turned off");
 }
 
 /// Spikeout's wait at `code`: a function that yields and says whether it did,
@@ -1428,7 +1428,7 @@ fn the_wait_prover_takes_a_yield_as_the_kernel_returns_from_it() {
         let before = t.k.frame.regs;
         let gm = &t.k.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
-        let view = crate::kernel::SpinView(&t.k);
+        let view = crate::kernel::SpinView(&t.k, None);
         let env = crate::spin::Env {
             read: &read,
             trap: (TRAP_VA, TRAP_VA + crate::kernel::TRAP_LEN),
@@ -1463,7 +1463,7 @@ fn walk_and_call(t: &mut testing::TestKernel, name: &str, args: &[u32]) -> (Walk
     let walked = {
         let gm = &t.k.gm;
         let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
-        let view = crate::kernel::SpinView(&t.k);
+        let view = crate::kernel::SpinView(&t.k, None);
         let env = crate::spin::Env {
             read: &read,
             trap: (TRAP_VA, TRAP_VA + crate::kernel::TRAP_LEN),
@@ -1555,9 +1555,9 @@ fn a_thread_that_yields_in_a_loop_is_held_while_no_other_thread_is_ready() {
     let (code, flag) = yield_loop_at(&mut t);
     t.tail();
     assert_eq!(t.k.eip(), code);
-    assert!(t.k.in_wait_loop(), "alone: the yield does nothing");
+    assert!(t.k.in_wait_loop(&mut t.p), "alone: the yield does nothing");
     assert!(t.k.spin.proof.is_some());
-    assert!(t.k.in_wait_loop(), "again, from the proof");
+    assert!(t.k.in_wait_loop(&mut t.p), "again, from the proof");
     // A thread becomes ready, below the spinner's priority too: a yield
     // would give it the CPU.
     let main = t.k.current.unwrap();
@@ -1566,13 +1566,13 @@ fn a_thread_that_yields_in_a_loop_is_held_while_no_other_thread_is_ready() {
     assert_eq!(t.k.threads[peer].state, ThreadState::Ready);
     t.k.set_eip(code);
     assert!(!t.k.yield_finds_none());
-    assert!(!t.k.in_wait_loop(), "the loop has to run and give way");
+    assert!(!t.k.in_wait_loop(&mut t.p), "the loop has to run and give way");
     assert!(t.k.spin.proof.is_none());
     // the peer waits again
     t.k.threads[peer].state = ThreadState::Waiting;
-    assert!(t.k.in_wait_loop());
+    assert!(t.k.in_wait_loop(&mut t.p));
     t.w32(flag, 1);
-    assert!(!t.k.in_wait_loop(), "the flag is set: it leaves");
+    assert!(!t.k.in_wait_loop(&mut t.p), "the flag is set: it leaves");
 }
 
 #[test]
@@ -1583,7 +1583,7 @@ fn a_thread_in_a_wait_loop_keeps_its_quantum_with_a_peer_ready() {
     assert_eq!(t.k.threads[peer].state, ThreadState::Ready);
     wait_loop_at(&mut t, 3);
     t.tail();
-    assert!(t.k.in_wait_loop());
+    assert!(t.k.in_wait_loop(&mut t.p));
     t.k.spin_wait(&mut t.p);
     assert_eq!(t.k.current, Some(main), "the peer waits, as with the loop running");
     assert_eq!(t.k.stats.slices, 0, "and the quantum is not cut short");
@@ -1600,16 +1600,16 @@ fn a_thread_held_in_a_wait_loop_still_runs_now_and_then() {
     let mut t = testing::kernel();
     wait_loop_at(&mut t, 3);
     t.tail();
-    assert!(t.k.in_wait_loop());
-    assert!(t.k.in_wait_loop(), "held while the interval lasts");
+    assert!(t.k.in_wait_loop(&mut t.p));
+    assert!(t.k.in_wait_loop(&mut t.p), "held while the interval lasts");
     // the interval is over: whatever the proof says, the guest runs once
     t.k.spin.run_at = Some(std::time::Instant::now());
-    assert!(!t.k.in_wait_loop(), "its turn to run for real");
-    assert!(t.k.in_wait_loop(), "and held again after it, for another interval");
+    assert!(!t.k.in_wait_loop(&mut t.p), "its turn to run for real");
+    assert!(t.k.in_wait_loop(&mut t.p), "and held again after it, for another interval");
     let again = t.k.spin.run_at.expect("an interval is running");
     assert!(again > std::time::Instant::now());
     // a thread that left the loop starts a new interval when it is next held
     t.k.frame.regs.gpr[reg::EDI] = 0;
-    assert!(!t.k.in_wait_loop());
+    assert!(!t.k.in_wait_loop(&mut t.p));
     assert_eq!(t.k.spin.run_at, None);
 }

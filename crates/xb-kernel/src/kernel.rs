@@ -306,6 +306,64 @@ pub(crate) struct SpinState {
     pub proof: Option<crate::spin::Proof>,
     /// What the samples said, while the census runs. It decides nothing.
     pub census: crate::spin::SpinCensus,
+    /// A proof that holds until a reading of the clock, being checked
+    /// ([`ClockCheck`]); and what the checks found.
+    pub clock: Option<ClockCheck>,
+    pub clock_stats: ClockStats,
+    /// While a thread is held on a proof that holds until a time: that
+    /// time, in guest nanoseconds (its host wait ends there).
+    pub until_ns: Option<u64>,
+    /// When to look again after such a hold ended at its time: the thread
+    /// runs the pass that changes something, and is back in its loop soon
+    /// after, where nothing else would stop it until the next interrupt.
+    pub look_due: Option<u64>,
+    /// A loop was held on a proof until a time lately: until this guest
+    /// time, a look that finds no proof is tried again soon
+    /// ([`LOOK_AGAIN_NS`]). Such loops are passed through for a part of each
+    /// pass where no proof can be (DirectSound's look at the APU, at
+    /// DISPATCH_LEVEL), and nothing else stops the CPU there.
+    pub clock_episode: Option<u64>,
+}
+
+/// How long after a hold on a proof until a time looks that find none are
+/// tried again ([`SpinState::clock_episode`]), in guest nanoseconds.
+const CLOCK_EPISODE_NS: u64 = 10_000_000;
+
+/// How long after a hold that ended at its time the CPU is stopped to look
+/// again ([`SpinState::look_due`]), in guest nanoseconds.
+const LOOK_AGAIN_NS: u64 = 100_000;
+
+/// A wait loop's proof that holds until a reading of the clock, made by a
+/// look: until then the thread does not leave the loop, as its proof says.
+/// Each census sample before then that finds it at normal IRQL outside the
+/// instructions the walk went through says the proof was wrong.
+pub(crate) struct ClockCheck {
+    pub thread: usize,
+    pub path: Vec<u32>,
+    pub until: u64,
+}
+
+/// What [`ClockCheck`]s found since the census's last line.
+#[derive(Default)]
+pub(crate) struct ClockStats {
+    /// Proofs made, and the time they said the loop would not change for,
+    /// in guest nanoseconds.
+    pub made: u32,
+    pub held_ns: u64,
+    /// Proofs whose time came with the thread still in the loop each time
+    /// it was looked at.
+    pub kept: u32,
+    /// Proofs the thread was seen to break: it left the loop before their
+    /// time.
+    pub broken: u32,
+}
+
+/// Whether a proof that holds until a time lets the host wait
+/// (`XBEMU_WAIT_CLOCK=on`); off, such proofs are only checked (with the
+/// census).
+fn clock_waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XBEMU_WAIT_CLOCK").is_some_and(|v| v == "on"))
 }
 
 /// Whether the census runs (`XBEMU_CENSUS=1`).
@@ -440,7 +498,11 @@ impl Kernel {
         }
         let Handles { clock, wake, control, frame: flip_hold } = cfg.handles.restart();
         let ticker = Ticker::new(clock.clone(), wake.clone());
-        let sampler = census_on().then(|| Sampler::new(wake.clone()));
+        // The census's samples; and with waits on proofs until a time, kicks
+        // at about a thousand uneven times a second, each a look for a wait
+        // loop: such loops are left at their time and spin until something
+        // stops the CPU in them, and an interrupt stops it in its own code.
+        let sampler = (census_on() || clock_waits_on()).then(|| Sampler::new(wake.clone()));
         let mut k = Self {
             gm: GuestMem::new(cfg.ram, cfg.tracker, cfg.relocate_hooks),
             clock,
@@ -924,6 +986,8 @@ impl Kernel {
         }
         // an I/O completion held for the drive's time (io.rs)
         min(self.io_next_due());
+        // a look at a loop that a proof until a time held (spin.rs)
+        min(self.spin.look_due);
         self.ticker.arm(due);
     }
 
@@ -1256,7 +1320,7 @@ impl Kernel {
         self.stats.entries += 1;
         // The census's kick is no reason to look for a wait, nor for the
         // clock to leave its tick out: with it, the kernel does as without.
-        let sampled = matches!(exit, Exit::Kicked) && self.census_sample();
+        let sampled = matches!(exit, Exit::Kicked) && self.census_sample(p);
         if !sampled {
             self.ticker.refreshed();
         }
@@ -1270,6 +1334,9 @@ impl Kernel {
                 // request; EIP stays.
                 self.stats.kicked += 1;
                 self.spin.sample = !sampled;
+                if self.spin.look_due.is_some_and(|d| self.now() >= d) {
+                    self.spin.look_due = None;
+                }
                 self.update_time();
                 self.clock_tick(p);
                 self.io_take_timing();
@@ -1364,24 +1431,37 @@ impl Kernel {
     ///
     /// Only below DISPATCH_LEVEL with interrupts on, where every interrupt,
     /// DPC and thread that could end the loop can still run.
-    pub(crate) fn in_wait_loop(&mut self) -> bool {
+    pub(crate) fn in_wait_loop(&mut self, p: &mut dyn Platform) -> bool {
         let sampled = std::mem::take(&mut self.spin.sample);
         let regs = self.frame.regs;
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
         let began = census_on().then(std::time::Instant::now);
-        let walk = self.look_here();
+        let walk = self.look_here(p);
         if let Some(began) = began {
             self.spin.census.looks += 1;
             self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
         }
         if let Err(miss) = walk {
+            if self.spin.clock_episode.is_some_and(|e| self.now() < e) {
+                self.spin.look_due = Some(self.now() + LOOK_AGAIN_NS);
+                self.clock_arm();
+            }
             if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
                 return false;
             }
             self.spin.run_at = None;
             return false;
+        }
+        self.spin.until_ns = None;
+        if let Some(until) = self.spin.proof.as_ref().and_then(|p| p.until) {
+            self.clock_proof_made(until);
+            if !clock_waits_on() {
+                return false;
+            }
+            self.spin.until_ns = Some(self.perf_counter_time(until.saturating_add(1)));
+            self.spin.clock_episode = Some(self.now() + CLOCK_EPISODE_NS);
         }
         let now = std::time::Instant::now();
         match self.spin.run_at {
@@ -1404,8 +1484,8 @@ impl Kernel {
     /// [`Kernel::walk_here`], with the last proof in place of the walk while
     /// it holds: a wait is proven again up to a thousand times a second, and
     /// a walk can have 2,000 instructions.
-    fn look_here(&mut self) -> Result<(), crate::spin::Miss> {
-        let walk = self.walk_here(self.spin.proof.as_ref());
+    fn look_here(&mut self, p: &mut dyn Platform) -> Result<(), crate::spin::Miss> {
+        let walk = self.walk_here(self.spin.proof.as_ref(), p);
         match walk {
             Ok(None) => Ok(()),
             Ok(proof) => {
@@ -1425,6 +1505,7 @@ impl Kernel {
     fn walk_here(
         &self,
         last: Option<&crate::spin::Proof>,
+        p: &mut dyn Platform,
     ) -> Result<Option<crate::spin::Proof>, crate::spin::Miss> {
         let regs = self.frame.regs;
         let running =
@@ -1448,12 +1529,58 @@ impl Kernel {
             read: &read,
             trap: (TRAP_VA, TRAP_VA + TRAP_LEN),
             alone,
-            kernel: &SpinView(self),
+            kernel: &SpinView(self, Some(std::cell::RefCell::new(p))),
         };
         if last.is_some_and(|last| last.holds(&regs, &env)) {
             return Ok(None);
         }
         crate::spin::prove_wait_loop(&regs, &env).map(Some)
+    }
+
+    /// A look proved a loop that holds until clock reading `until`: it is
+    /// checked from now on, unless one for the same thread is already.
+    fn clock_proof_made(&mut self, until: u64) {
+        if !census_on() {
+            return;
+        }
+        let Some(thread) = self.current else { return };
+        if self.spin.clock.as_ref().is_some_and(|c| c.thread == thread) {
+            return;
+        }
+        let path = self.spin.proof.as_ref().map(|p| p.path.clone()).unwrap_or_default();
+        let now = self.perf_counter();
+        self.spin.clock_stats.made += 1;
+        let ns = self.perf_counter_time(until.saturating_add(1)).saturating_sub(self.now());
+        self.spin.clock_stats.held_ns += ns;
+        if now <= until {
+            self.spin.clock = Some(ClockCheck { thread, path, until });
+        }
+    }
+
+    /// A census sample against the proof being checked: its time came, or
+    /// the thread left the loop before it.
+    fn clock_check(&mut self) {
+        let Some(c) = &self.spin.clock else { return };
+        if self.perf_counter() > c.until {
+            self.spin.clock_stats.kept += 1;
+            self.spin.clock = None;
+            return;
+        }
+        let eip = self.frame.regs.eip;
+        let in_trap = eip.wrapping_sub(TRAP_VA) < TRAP_LEN;
+        if self.current == Some(c.thread)
+            && self.irql() == 0
+            && !in_trap
+            && c.path.binary_search(&eip).is_err()
+        {
+            let early =
+                self.perf_counter_time(c.until.saturating_add(1)).saturating_sub(self.now());
+            if self.spin.clock_stats.broken < 20 {
+                log::info!(target: "kernel", "census: clock proof broken: thread left the loop at {eip:08x}, {} us before its time", early / 1000);
+            }
+            self.spin.clock_stats.broken += 1;
+            self.spin.clock = None;
+        }
     }
 
     /// Whether a ready thread has a higher priority than the running one.
@@ -1467,11 +1594,15 @@ impl Kernel {
 
     /// Counts where the thread is if the census asked for this kick, before
     /// an interrupt's handler takes its place. Whether it did.
-    fn census_sample(&mut self) -> bool {
+    fn census_sample(&mut self, p: &mut dyn Platform) -> bool {
+        if !census_on() {
+            return false; // the sampler's kick is a look for a wait (`clock_waits_on`)
+        }
         if !self.sampler.as_ref().is_some_and(Sampler::take) {
             return false;
         }
-        let walk = self.walk_here(None);
+        self.clock_check();
+        let walk = self.walk_here(None, p);
         self.spin.census.add(walk);
         true
     }
@@ -1493,12 +1624,28 @@ impl Kernel {
         self.device_tick(p, now);
         if !self.intr_deliverable() && !self.control.pending() {
             let mut due = self.timer.due;
-            let others = [self.ke.wait_due, self.dev_due, self.io_next_due(), self.sched.slice_due];
+            let others = [
+                self.ke.wait_due,
+                self.dev_due,
+                self.io_next_due(),
+                self.sched.slice_due,
+                // A loop proven until a time leaves its wait at that time.
+                self.spin.until_ns,
+            ];
             for d in others.into_iter().flatten() {
                 due = Some(due.map_or(d, |x| x.min(d)));
             }
             let delay = due.map_or(SPIN_WAIT_MAX, |d| self.clock.host_delay(d).min(SPIN_WAIT_MAX));
             self.wake.wait(delay);
+        }
+        if let Some(until) = self.spin.until_ns
+            && self.now() >= until
+        {
+            // The hold ended at its time: a look soon after the pass that
+            // follows.
+            self.spin.until_ns = None;
+            self.spin.look_due = Some(self.now() + LOOK_AGAIN_NS);
+            self.clock_arm();
         }
         self.update_time();
         self.clock_tick(p);
@@ -1565,6 +1712,12 @@ impl Kernel {
             let waiting = self.sampler.as_ref().map_or(0, Sampler::take_waiting);
             let line = self.spin.census.take_line();
             log::info!(target: "kernel", "census: samples in {s:.1} s: host waits {waiting} {line}");
+            let c = std::mem::take(&mut self.spin.clock_stats);
+            if c.made > 0 {
+                log::info!(target: "kernel",
+                    "census: clock proofs {} (not changing for {:.1} ms in all): kept {} broken {}",
+                    c.made, c.held_ns as f64 / 1e6, c.kept, c.broken);
+            }
         }
         self.io_stats_log(s);
         let (contig, virt, blocks) = self.mm_usage();
@@ -1597,12 +1750,34 @@ impl xb_types::state::Stateful for ObType {
     }
 }
 
-/// The kernel as the wait-loop walk asks about it (`spin.rs`).
-pub(crate) struct SpinView<'k>(pub(crate) &'k Kernel);
+/// The kernel as the wait-loop walk asks about it (`spin.rs`), with the
+/// machine's devices when the caller has them.
+pub(crate) struct SpinView<'k, 'p>(
+    pub(crate) &'k Kernel,
+    pub(crate) Option<std::cell::RefCell<&'p mut dyn Platform>>,
+);
 
-impl crate::spin::KernelView for SpinView<'_> {
+impl crate::spin::KernelView for SpinView<'_, '_> {
     fn object(&self, handle: u32) -> u32 {
         self.0.handle_object(handle)
+    }
+
+    fn device_read(&self, pa: u32, size: u8) -> Option<u32> {
+        self.1.as_ref()?.borrow_mut().walk_read(pa, size)
+    }
+
+    fn device_write(
+        &self,
+        pa: u32,
+        size: u8,
+        value: u32,
+        state: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<Vec<(u64, u64)>> {
+        self.1.as_ref()?.borrow_mut().walk_write(pa, size, value, state)
+    }
+
+    fn device_state(&self, key: u64) -> u64 {
+        self.1.as_ref().map_or(0, |p| p.borrow_mut().walk_state(key))
     }
 
     fn ethread(&self) -> u32 {
@@ -1619,5 +1794,9 @@ impl crate::spin::KernelView for SpinView<'_> {
 
     fn apc_pending(&self) -> bool {
         self.0.current.is_some_and(|t| self.0.apc_pending(t))
+    }
+
+    fn perf_counter(&self) -> u64 {
+        self.0.perf_counter()
     }
 }

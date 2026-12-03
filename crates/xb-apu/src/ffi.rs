@@ -91,6 +91,9 @@ unsafe extern "C" {
     fn xb_apu_shim_state_save(len: *mut usize) -> *mut u8;
     fn xb_apu_shim_state_free(p: *mut u8);
     fn xb_apu_shim_state_load(p: *const u8, len: usize) -> bool;
+    /// shim/apu_shim.c: a part of the state the voice methods the wait-loop
+    /// walk takes set.
+    fn xb_apu_shim_walk_state(key: u32) -> u64;
 
     /// apu.c: the one device.
     static mut g_state: *mut c_void;
@@ -755,4 +758,11 @@ mod no_recompiler {
     pub extern "C" fn dsp_rec_selftest(_programs: c_int, _seed: u32) -> c_int {
         -1
     }
+}
+
+/// The APU's state at `key`, as the shim gives it (`xb_apu_shim_walk_state`).
+pub(crate) fn walk_state(key: u32) -> u64 {
+    // SAFETY: the shim reads the one device's registers with atomic loads,
+    // or gives 0 without one.
+    unsafe { xb_apu_shim_walk_state(key) }
 }

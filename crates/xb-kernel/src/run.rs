@@ -285,7 +285,7 @@ impl Kernel {
             if self.gm.dirty_maps() {
                 self.gm.flush(cpu);
             }
-            if self.in_wait_loop() {
+            if self.in_wait_loop(platform) {
                 self.spin_wait(platform);
                 continue;
             }

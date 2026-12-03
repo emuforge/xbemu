@@ -151,3 +151,32 @@ bool xb_apu_shim_state_load(const uint8_t *p, size_t len)
     NcRd r = { p, len, 0, false };
     return g_state && nc_apu_state_load(&r, 1) && !r.fail;
 }
+
+/* The wait-loop walk (xb-kernel's spin.rs, through xb-apu's walk_*): the
+ * part of the APU's state that the voice methods it takes set. Key 0 the
+ * current voice (FECV), 1 and 2 the decoded method and its argument
+ * (FEDECMETH, FEDECPARAM), 3 FECTL; 0x10000 + v voice v's lock bit. Guest-CPU
+ * thread, as the methods' writes are. */
+uint64_t xb_apu_shim_walk_state(uint32_t key)
+{
+    MCPXAPUState *d = g_state;
+    if (!d) {
+        return 0;
+    }
+    switch (key) {
+    case 0:
+        return apu_ld(&d->regs[NV_PAPU_FECV]);
+    case 1:
+        return apu_ld(&d->regs[NV_PAPU_FEDECMETH]);
+    case 2:
+        return apu_ld(&d->regs[NV_PAPU_FEDECPARAM]);
+    case 3:
+        return apu_ld(&d->regs[NV_PAPU_FECTL]);
+    default:
+        if (key >= 0x10000 && key - 0x10000 < MCPX_HW_MAX_VOICES) {
+            uint32_t v = key - 0x10000;
+            return (apu_ld(&d->vp.voice_locked[v / 64]) >> (v % 64)) & 1;
+        }
+        return 0;
+    }
+}

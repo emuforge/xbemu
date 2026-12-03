@@ -101,6 +101,20 @@ impl Kernel {
         self.clock.now_ns()
     }
 
+    /// The performance counter now (KeQueryPerformanceCounter): ticks of
+    /// [`PERF_FREQUENCY`] since boot.
+    pub(crate) fn perf_counter(&self) -> u64 {
+        let ns = self.now().saturating_sub(self.ke.boot_ns);
+        (u128::from(ns) * u128::from(PERF_FREQUENCY) / 1_000_000_000) as u64
+    }
+
+    /// The guest time at which the counter first reads `ticks` (no later:
+    /// a wait until then ends early, never late).
+    pub(crate) fn perf_counter_time(&self, ticks: u64) -> u64 {
+        let ns = u128::from(ticks) * 1_000_000_000 / u128::from(PERF_FREQUENCY);
+        self.ke.boot_ns.saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
+    }
+
     fn since_boot_100ns(&self) -> u64 {
         self.now().saturating_sub(self.ke.boot_ns) / 100
     }
@@ -1196,8 +1210,7 @@ fn ke_query_interrupt_time(k: &mut Kernel, _p: &mut dyn Platform, _a: &Args) -> 
 
 /// KeQueryPerformanceCounter()
 fn ke_query_performance_counter(k: &mut Kernel, _p: &mut dyn Platform, _a: &Args) -> KResult<u64> {
-    let ns = k.now().saturating_sub(k.ke.boot_ns);
-    Ok((u128::from(ns) * u128::from(PERF_FREQUENCY) / 1_000_000_000) as u64)
+    Ok(k.perf_counter())
 }
 
 /// KeQueryPerformanceFrequency()

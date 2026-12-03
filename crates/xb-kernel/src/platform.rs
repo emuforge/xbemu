@@ -53,6 +53,34 @@ pub trait Platform {
     /// frame buffer's shape (`Gpu::av_set_display_mode`).
     fn set_display_mode(&mut self, _mode: DisplayMode) {}
 
+    /// **For the wait-loop walk** (`spin.rs`): the value of the device
+    /// register at bus address `pa` (`size` bytes), if reading it changes
+    /// nothing and it reads the same until the device's state does. `None`
+    /// where that is not known, which is no proof.
+    fn walk_read(&mut self, _pa: u32, _size: u8) -> Option<u32> {
+        None
+    }
+
+    /// **For the walk:** the device state a write of `value` to the register
+    /// at `pa` sets, as (key, value) pairs for [`Platform::walk_state`], if
+    /// that is all it does; `state` is what the walk set before, by key
+    /// (`None`: the device's own). `None` for any other write, which is no
+    /// proof.
+    fn walk_write(
+        &mut self,
+        _pa: u32,
+        _size: u8,
+        _value: u32,
+        _state: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+
+    /// **For the walk:** a device's state at `key` now.
+    fn walk_state(&mut self, _key: u64) -> u64 {
+        0
+    }
+
     /// The picture shape the title asked Direct3D for, found in its
     /// presentation parameters when it set a mode: 16:9 or 4:3.
     fn set_title_widescreen(&mut self, _wide: bool) {}
