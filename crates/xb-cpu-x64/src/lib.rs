@@ -43,7 +43,7 @@ mod translate;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use cpu::{Stats, X64Cpu};
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]

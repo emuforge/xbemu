@@ -3,9 +3,13 @@
 //! form, and the old slots are linked or copied into the new folder, which is made only once.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
 
-use forge_app::files::{default_data_dir, read_bmp};
+#[cfg(not(target_os = "android"))]
+use forge_app::files::default_data_dir;
+use forge_app::files::read_bmp;
 use forge_app::slots::Slots;
 
 use crate::NAME;
@@ -14,10 +18,14 @@ use crate::NAME;
 const SLOTS: usize = 10;
 
 /// Where the old settings are kept, as they were.
+// The old app ran on the desktop only.
+#[cfg(not(target_os = "android"))]
 const OLD_SETTINGS: &str = "settings.before-forge-app.txt";
 
 /// The data folder that forge-app will use: `--data-dir`, or the default, which is where the old
 /// app had it too.
+// The old app ran on the desktop only.
+#[cfg(not(target_os = "android"))]
 fn data_dir() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -37,6 +45,8 @@ fn data_dir() -> Option<PathBuf> {
 
 /// **The old settings file, read by its old names once:** when `settings.txt` is in the old
 /// form, it is copied aside and written again as forge-app reads it.
+// The old app ran on the desktop only.
+#[cfg(not(target_os = "android"))]
 pub fn settings_once() {
     let Some(dir) = data_dir() else { return };
     let path = dir.join("settings.txt");
@@ -53,6 +63,8 @@ pub fn settings_once() {
 
 /// The old settings in forge-app's form, or `None` when they are not in the old form. Only the
 /// old app wrote `menu_combo`.
+// The old app ran on the desktop only.
+#[cfg(not(target_os = "android"))]
 fn convert(text: &str) -> Option<String> {
     let values: Vec<(&str, &str)> = text
         .lines()
@@ -153,7 +165,7 @@ fn slot_once(slots: &Slots, old: &Path, slot: usize, state: &[u8]) -> Result<(),
     slots.save_with(slot, state, size, &rgba, &needs).map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

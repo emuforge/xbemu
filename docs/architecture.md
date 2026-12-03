@@ -82,8 +82,8 @@ Guest physical `0xE000_0000` to `0xE040_5000` is reserved by the KVM backend
   nothing from the host OS and is the fallback on x86-64 hosts.
 - **`xb-cpu-interp`** interprets guest code in portable Rust, with the
   guest's page table in software, so it runs on any host, whatever its
-  architecture or page size. On AArch64 macOS it compiles hot blocks to host
-  code. It is the backend of every host the other two do not run on.
+  architecture or page size. On AArch64 (macOS, Linux and Android) it
+  compiles hot blocks to host code. It is the backend of every host the other two do not run on.
 
 `Settings::cpu` chooses: `auto` prefers KVM and falls back to the translator.
 On a host with neither, `auto` and `translator` both mean the interpreter.

@@ -5,21 +5,33 @@
 //! code is, and how it stays equal to the interpreter, is in `native`; this
 //! module chooses whether a host has it at all.
 //!
-//! Code generation exists for AArch64 on macOS. Every other host gets a
-//! [`State`] that compiles nothing, and the interpreter runs alone: another
-//! AArch64 host needs only its own executable-memory module beside `macos`.
+//! Code generation exists for AArch64 on macOS, Linux and Android, where
+//! forge's `forge-jit-memory` gives memory that code can be written to and
+//! run from. Every other host gets a [`State`] that compiles nothing, and the
+//! interpreter runs alone: another AArch64 host needs only that crate to
+//! know it.
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
 mod a64;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-mod macos;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
 mod native;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
 pub(crate) use native::{State, body, run};
 
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+)))]
 mod none {
     //! The stand-in for hosts without code generation.
 
@@ -80,7 +92,10 @@ mod none {
     }
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+)))]
 pub(crate) use none::{State, body, run};
 
 /// The status generated code returns in its high half when instruction

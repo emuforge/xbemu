@@ -2,7 +2,8 @@
 
 The guest CPU backend for hosts the other two cannot serve: `InterpCpu`
 implements `xb_cpu::Cpu` by interpreting the title's x86-32 code in portable
-Rust, and on AArch64 macOS by compiling hot blocks to host code. It needs no
+Rust, and on AArch64 (macOS, Linux and Android) by compiling hot blocks to
+host code. It needs no
 hardware virtualization and makes no assumption about the host's page size.
 
 ## Owns
@@ -69,11 +70,14 @@ guest RAM is reached through `xb_mem::Ram`'s bounds-checked copies.
 
 ## Hosts
 
-The interpreter runs everywhere. Code generation exists for AArch64 macOS;
-another AArch64 host needs an executable-memory module beside
-`src/jit/macos.rs`. A macOS release signed with the hardened runtime needs
-the `com.apple.security.cs.allow-jit` entitlement, without which the
-interpreter runs alone.
+The interpreter runs everywhere. Code generation exists for AArch64 on
+macOS, Linux and Android. Its executable memory is forge's
+`forge-jit-memory`: a memory object mapped twice (writable at one address,
+executable at another) on Linux and Android, `MAP_JIT` on macOS, and the
+caches synced over new code. Another AArch64 host needs only that crate to
+know it. A macOS release signed with the hardened runtime needs the
+`com.apple.security.cs.allow-jit` entitlement, without which the interpreter
+runs alone.
 
 ## Tests
 

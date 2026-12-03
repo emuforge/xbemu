@@ -125,10 +125,40 @@ jobs:
       arch: arm64
       label: ${{ needs.label.outputs.short }}
 
+  android-arm64:
+    name: Android
+    needs: label
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: xbemu
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Fetch the third-party sources
+        run: xbemu/tools/fetch-deps.sh
+      # forge's script, as for every emulator: emuforge's key only for a push to main
+      - name: Build the app
+        env:
+          LABEL: ${{ needs.label.outputs.short }}
+          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
+          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
+        run: forge/release/build-android.sh xbemu "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-android-arm64
+          path: xbemu/target/release-android/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
   pre-release:
     name: Publish the pre-release
     # Every platform's build joins `needs` and the check below
-    needs: [label, checks, licenses, linux-glibc-x86_64, macos-arm64]
+    needs: [label, checks, licenses, linux-glibc-x86_64, macos-arm64, android-arm64]
     if: github.repository == 'emuforge/xbemu' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -160,7 +190,7 @@ jobs:
           cd pre-release
           # Every kind of file, so a build that uploaded nothing fails here
           # rather than publishing a pre-release without it
-          for want in '*-x86_64-linux-glibc.tar.gz' '*-x86_64-linux-glibc.AppImage' '*-arm64-macos.dmg'; do
+          for want in '*-x86_64-linux-glibc.tar.gz' '*-x86_64-linux-glibc.AppImage' '*-arm64-macos.dmg' '*-arm64-android.apk'; do
             # shellcheck disable=SC2086  # want is the glob expanded here
             ls ${want} > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done

@@ -203,7 +203,7 @@ fn deps_dir(workspace: &Path) -> PathBuf {
 /// release flags (`-O3 -DNDEBUG -std=gnu11`, its Linux and x86 options).
 fn c_build(target_os: &str, target_arch: &str) -> cc::Build {
     let mut b = cc::Build::new();
-    let clang = env::var_os("CC").is_none() && target_os != "windows";
+    let clang = env::var_os("CC").is_none() && target_os != "windows" && native();
     if clang {
         // The renderer uses GNU C extensions clang and GCC share (statement
         // expressions, __atomic builtins); the reference builds it with clang
@@ -231,6 +231,11 @@ fn c_build(target_os: &str, target_arch: &str) -> cc::Build {
     if target_arch == "x86_64" {
         b.flag_if_supported("-msse4.1").flag_if_supported("-mpopcnt");
     }
+    if target_os == "android" {
+        // The renderer's Android surface (swapchain.c), as the reference's
+        // `hle.cmake` sets it for volk and every file that includes it.
+        b.define("VK_USE_PLATFORM_ANDROID_KHR", None);
+    }
     if target_os == "macos" || target_os == "ios" {
         // The portability subset (MoltenVK's) is a beta extension of the
         // headers. Every file that includes volk.h must agree on this: it
@@ -238,6 +243,14 @@ fn c_build(target_os: &str, target_arch: &str) -> cc::Build {
         b.define("VK_ENABLE_BETA_EXTENSIONS", None);
     }
     b
+}
+
+/// Whether this build is for the machine it runs on. Only then is plain
+/// `clang` the right compiler to name: a cross build (Android, through the
+/// NDK) leaves the choice to `cc` and CMake, which take the target's
+/// compiler from `CC_<target>` and the toolchain.
+fn native() -> bool {
+    env::var("TARGET").ok() == env::var("HOST").ok()
 }
 
 /// Whether the C here is compiled for link-time optimisation (`-flto=thin`):
@@ -277,7 +290,7 @@ fn build_glslang(src: &Path) {
         .define("BUILD_EXTERNAL", "OFF")
         .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
         .define("CMAKE_INSTALL_LIBDIR", "lib");
-    if env::var_os("CC").is_none() && env::var_os("CXX").is_none() && !cfg!(windows) {
+    if env::var_os("CC").is_none() && env::var_os("CXX").is_none() && !cfg!(windows) && native() {
         cfg.define("CMAKE_C_COMPILER", "clang").define("CMAKE_CXX_COMPILER", "clang++");
     }
     let dst = cfg.build();

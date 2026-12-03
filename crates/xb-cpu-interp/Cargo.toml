@@ -21,10 +21,11 @@ log = "0.4.29"
 # (the log line naming an instruction the interpreter does not implement).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 
-# MIT OR Apache-2.0. The code generator's executable memory (mmap with
-# MAP_JIT, the per-thread write protection).
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2.190"
+# MPL-2.0. The code generator's executable memory: a memory object mapped
+# twice on Linux and Android, MAP_JIT on macOS, and the caches synced over new
+# code. The same commit as forge-app's.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))'.dependencies]
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
 
 [dev-dependencies]
 # The backend-neutral conformance cases: the contract (`xb_cpu_kvm::testing`)

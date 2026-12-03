@@ -16,4 +16,11 @@ workspace = true
 xb-core = { path = "../../crates/xb-core" }
 log = "0.4.29"
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "5f5441d1d578487203d67fd16bce97b0f964429a" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
+
+[features]
+default = ["activity"]
+# Android's entry point (`android_main`). A front end that links several cores into one library
+# turns it off (`default-features = false`), as each of them would have one, and starts the core
+# from `CORE`.
+activity = []

@@ -76,8 +76,10 @@ fn c_lto(compiler_is_default_clang: bool) -> bool {
 fn base(vendor: &Path, cpp: bool, x86_64: bool) -> cc::Build {
     let mut b = cc::Build::new();
     let (var, default) = if cpp { ("CXX", "clang++") } else { ("CC", "clang") };
-    let clang = env::var_os(var).is_none()
-        && env::var_os(format!("{var}_{}", env::var("TARGET").unwrap())).is_none();
+    // Plain clang only for a build on the machine it runs on: a cross build
+    // (Android, through the NDK) takes the target's compiler from `cc`,
+    // which reads `CC_<target>` with dashes or underscores.
+    let clang = env::var_os(var).is_none() && env::var("TARGET").ok() == env::var("HOST").ok();
     if clang {
         b.compiler(default);
     }
@@ -145,11 +147,18 @@ fn main() {
         lib.objects(enc.compile_intermediates());
 
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-        let cxx = if os == "macos" || os == "ios" { "c++" } else { "stdc++" };
+        let cxx = match os.as_str() {
+            "macos" | "ios" => "c++",
+            "android" => "c++_shared",
+            _ => "stdc++",
+        };
         println!("cargo:rustc-link-lib={cxx}");
     }
 
     lib.compile("xbased_apu");
     println!("cargo:rustc-link-lib=m");
-    println!("cargo:rustc-link-lib=pthread");
+    // Android's C library has the threads itself, and no libpthread.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        println!("cargo:rustc-link-lib=pthread");
+    }
 }

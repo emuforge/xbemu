@@ -221,6 +221,19 @@ Git records one commit of a submodule. `branch = main` in `.gitmodules` is
 what `--remote` follows; the recorded commit changes only when a commit here
 changes it, which no result needs.
 
+## The Android app
+
+The app is a library (`apps/xbemu/src/lib.rs`), which forge's activity runs on Android, and which a front end with several cores links (`CORE`, without the `activity` feature). Every pre-release has the APK (`xbemu-<commit>-arm64-android.apk`), signed with emuforge's key for apps installed by hand. To build it, with the Android SDK, its NDK, the `aarch64-linux-android` target and `cargo-ndk`:
+
+```sh
+../forge/tools/android-apk.sh xbemu org.emuforge.xbemu xbemu target/android/xbemu.apk
+adb install -r target/android/xbemu.apk
+```
+
+Started from its icon, it asks for a game with the system's file picker, and reads only that file. `adb shell am start -n org.emuforge.xbemu/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'` starts it with a game in its own folder on the phone (`/sdcard/Android/data/org.emuforge.xbemu/files`, where `log.txt` is too). The icon is `packaging/android`, which `../forge/tools/android-icon.sh assets/logo/xbemu-icon.svg` makes from the logo.
+
+It needs the third-party sources first (`tools/fetch-deps.sh`). The file picker cannot open a disc image yet: xbemu opens its images itself, by their paths, and Android lets an app read a picked file only through the picker. A game given with `--esa args` opens.
+
 ## The documentation
 
 <https://emuforge.org/emulators/xbemu/docs/> is this `docs/` folder. Only

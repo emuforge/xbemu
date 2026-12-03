@@ -79,10 +79,10 @@ use iced_x86::{Code as C, Mnemonic, OpKind, Register};
 use xb_cpu::Bus;
 
 use super::a64::Asm;
-use super::macos::CodeBuf;
 use crate::cpu::{Flow, InterpCpu, Snap, Step, Stop};
 use crate::fast::{ADD, AND, CMP, Ea, NONE, OR, SUB, TEST, Uop, XOR, ea_of, is_jcc, small_alu};
 use crate::flags::{ARITH, Op};
+use forge_jit_memory::CodeMemory;
 
 /// Bytes of generated code kept before everything is dropped.
 const CODE_BYTES: usize = 64 << 20;
@@ -209,7 +209,7 @@ impl Off {
 
 /// The code generator's part of an [`InterpCpu`].
 pub(crate) struct State {
-    buf: Option<CodeBuf>,
+    buf: Option<CodeMemory>,
     off: Off,
     /// The bus of the [`run`] in progress.
     bus: Option<NonNull<dyn Bus>>,
@@ -254,7 +254,7 @@ impl State {
     pub(crate) fn new(tables: [usize; 4], pages: u32, chain: [usize; 3]) -> Self {
         let off = Off::get();
         let buf = if off.fits() {
-            match CodeBuf::new(CODE_BYTES) {
+            match CodeMemory::new(CODE_BYTES) {
                 Ok(buf) => Some(buf),
                 Err(e) => {
                     log::warn!(target: "cpu", "interp: no memory for generated code ({e}): interpreting only");
@@ -298,7 +298,8 @@ impl State {
     /// Puts the dispatcher at the start of the (empty) code buffer.
     fn place_dispatcher(&mut self) {
         let code = dispatcher(&self.off);
-        self.dispatch = self.buf.as_mut().and_then(|b| b.push(&code)).unwrap_or(0);
+        self.dispatch =
+            self.buf.as_mut().and_then(|b| b.push_words(&code)).map_or(0, |at| at as usize);
         if self.dispatch == 0 {
             self.buf = None;
         }
@@ -321,9 +322,9 @@ impl State {
         let Some(buf) = &mut self.buf else {
             return ControlFlow::Continue(None);
         };
-        let code = generate(ops, &self.off, self.pages, buf.next(), self.dispatch);
-        match buf.push(&code) {
-            Some(entry) => ControlFlow::Continue(Some(entry)),
+        let code = generate(ops, &self.off, self.pages, buf.next() as usize, self.dispatch);
+        match buf.push_words(&code) {
+            Some(entry) => ControlFlow::Continue(Some(entry as usize)),
             None => ControlFlow::Break(()),
         }
     }
