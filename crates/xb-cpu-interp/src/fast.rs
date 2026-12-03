@@ -1072,6 +1072,19 @@ pub(crate) mod tests {
         &[0x0F, 0xC5, 0xC1, 0x02],             // pextrw eax,mm1,2
         &[0x0F, 0xC5, 0xCF, 0x07],             // pextrw ecx,mm7,7
         &[0xD9, 0xE8, 0x0F, 0xC5, 0xC7, 0x01], // fld1; pextrw eax,mm7,1
+        &[0x1B, 0xC1],                         // sbb eax,ecx
+        &[0x1B, 0x03],                         // sbb eax,[ebx]
+        &[0x19, 0x0B],                         // sbb [ebx],ecx
+        &[0x83, 0xD8, 0x05],                   // sbb eax,5
+        &[0x83, 0x1B, 0xFF],                   // sbb dword [ebx],-1
+        &[0x1D, 0x78, 0x56, 0x34, 0x12],       // sbb eax,0x12345678
+        &[0x13, 0xC1],                         // adc eax,ecx
+        &[0x11, 0x0B],                         // adc [ebx],ecx
+        &[0x83, 0xD0, 0x07],                   // adc eax,7
+        &[0x3B, 0xC1, 0x1B, 0xC0],             // cmp eax,ecx; sbb eax,eax
+        &[0x03, 0xC1, 0x13, 0x13],             // add eax,ecx; adc edx,[ebx]
+        &[0x3B, 0xC1, 0xFF, 0x03],             // cmp eax,ecx; inc dword [ebx]
+        &[0x99],                               // cdq
         &[0xD9, 0xE8],                         // fld1
         &[0xD9, 0xEE],                         // fldz
         &[0xD9, 0xEE, 0xD9, 0xE8, 0xDE, 0xC1], // fldz; fld1; faddp
@@ -1187,6 +1200,11 @@ pub(crate) mod tests {
         &[0x40],                                     // inc eax
         &[0x49],                                     // dec ecx
         &[0xFF, 0x03],                               // inc dword [ebx]
+        &[0xFF, 0x0B],                               // dec dword [ebx]
+        &[0x01, 0x0B],                               // add [ebx],ecx
+        &[0x29, 0x0B],                               // sub [ebx],ecx
+        &[0x83, 0x03, 0x05],                         // add dword [ebx],5
+        &[0x81, 0x0B, 0x78, 0x56, 0x34, 0x12],       // or dword [ebx],0x12345678
         &[0xFF, 0x4B, 0x04],                         // dec dword [ebx+4]
         &[0xC1, 0xE0, 0x05],                         // shl eax,5
         &[0xC1, 0xE9, 0x1F],                         // shr ecx,31

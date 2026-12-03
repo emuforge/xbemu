@@ -9,7 +9,8 @@
 //!
 //! * **Host instructions** for the forms title code is made of: 8-, 16-
 //!   and 32-bit moves, `MOVZX`/`MOVSX`, `LEA`, `ADD`/`SUB`/`AND`/`OR`/
-//!   `XOR`/`CMP`/`TEST`, `INC`/`DEC`, shifts by a constant and `IMUL`, with
+//!   `XOR`/`CMP`/`TEST` (on memory too: load, store and flags in place),
+//!   `ADC`/`SBB`, `INC`/`DEC`, `CDQ`, shifts by a constant and `IMUL`, with
 //!   the arithmetic flags recorded lazily exactly as
 //!   [`Flags::lazy`](crate::flags::Flags::lazy) records them, pushes and
 //!   pops, and the block's final jump, call, return or conditional jump.
@@ -1515,6 +1516,235 @@ impl Gen<'_> {
         Some(cond)
     }
 
+    /// `x15` = the host address of the 32-bit operand at `ea` when it can
+    /// be read and written in place (`in_place`); pushes the branches for
+    /// anything else.
+    fn rmw_addr(&mut self, ea: &Ea, slow: &mut Vec<usize>) {
+        self.addr(ea, 1);
+        self.in_place(4, true, false, slow);
+        self.a.word(0x8B0C_02EF); // add x15, x23, x12
+    }
+
+    /// Runs the handler for instruction `i` from the branches in `slow`;
+    /// the code emitted before them goes past it.
+    fn or_handler(&mut self, i: u32, slow: Vec<usize>) {
+        let over = self.a.b();
+        let here = self.a.pos();
+        for at in slow {
+            self.a.patch(at, here);
+        }
+        self.handler(i);
+        let here = self.a.pos();
+        self.a.patch(over, here);
+    }
+
+    /// `rm OP= r` or `rm OP= imm` (`form` 1 or 2) with `rm` in memory, as
+    /// the handler does it: the load, the store and the flags all happen
+    /// in place, or the handler does the instruction.
+    fn alu_mem(&mut self, i: u32, u: &Uop, op: u8, form: u8) {
+        let mut slow = Vec::new();
+        self.rmw_addr(&u.ea, &mut slow);
+        self.a.word(0xB940_01EA); // ldr w10, [x15]
+        if form == 2 {
+            self.a.mov_w_imm(11, u.imm);
+        } else {
+            self.a.ldr_w(11, 19, self.gpr(u.r));
+        }
+        let kind = self.alu(op);
+        self.a.word(0xB900_01EC); // str w12, [x15]
+        self.lazy(kind, 32);
+        self.or_handler(i, slow);
+    }
+
+    /// `INC`/`DEC` of a doubleword in memory, as [`Gen::incdec`] does it
+    /// for a register.
+    fn incdec_mem(&mut self, i: u32, u: &Uop, inc: bool) {
+        self.a.mov_x(0, 19);
+        self.call(H_CF);
+        self.a.word(0x2A00_03E3); // mov w3, w0
+        let mut slow = Vec::new();
+        self.rmw_addr(&u.ea, &mut slow);
+        self.a.word(0xB940_01EA); // ldr w10, [x15]
+        if inc {
+            self.a.add_w_imm(12, 10, 1);
+        } else {
+            self.a.sub_w_imm(12, 10, 1);
+        }
+        self.a.word(0xB900_01EC); // str w12, [x15]
+        self.a.ldr_w(14, 19, self.o.bits);
+        self.a.mov_w_imm(15, !ARITH);
+        self.a.and_w(14, 14, 15);
+        self.a.orr_w(14, 14, 3);
+        self.a.str_w(14, 19, self.o.bits);
+        self.a.mov_w_imm(13, if inc { Op::Inc } else { Op::Dec } as u32);
+        self.a.strb(13, 19, self.o.op);
+        self.a.mov_w_imm(13, 32);
+        self.a.str_w(13, 19, self.o.size);
+        self.a.mov_w_imm(11, 1);
+        self.a.str_w(10, 19, self.o.a);
+        self.a.str_w(11, 19, self.o.b);
+        self.a.str_w(12, 19, self.o.res);
+        self.or_handler(i, slow);
+    }
+
+    /// 32-bit `ADC` and `SBB` as `exec`'s `alu` does them: the carry the
+    /// flags hold, then every arithmetic flag computed and stored. The
+    /// destination is a register or memory written in place (else the
+    /// handler); the source a register, an immediate or memory read in
+    /// place. False (nothing emitted) for other forms.
+    fn carry_alu(&mut self, i: u32, u: &Uop) -> bool {
+        let ins = &u.ins;
+        let sub = match ins.mnemonic() {
+            Mnemonic::Adc => false,
+            Mnemonic::Sbb => true,
+            _ => return false,
+        };
+        if !matches!(
+            ins.code(),
+            C::Adc_rm32_r32
+                | C::Adc_r32_rm32
+                | C::Adc_rm32_imm8
+                | C::Adc_rm32_imm32
+                | C::Adc_EAX_imm32
+                | C::Sbb_rm32_r32
+                | C::Sbb_r32_rm32
+                | C::Sbb_rm32_imm8
+                | C::Sbb_rm32_imm32
+                | C::Sbb_EAX_imm32
+        ) {
+            return false;
+        }
+        let ea = (0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory);
+        let ea = if ea {
+            match ea_of(ins) {
+                Some(e) => Some(e),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        let dst_mem = ins.op_kind(0) == OpKind::Memory;
+        let dst = if dst_mem { None } else { gpr32(ins.op_register(0)) };
+        if !dst_mem && dst.is_none() {
+            return false;
+        }
+        // The source: a register, an immediate, or memory.
+        enum Src {
+            Reg(u8),
+            Imm(u32),
+            Mem,
+        }
+        let src = match ins.op_kind(1) {
+            OpKind::Register => match gpr32(ins.op_register(1)) {
+                Some(r) => Src::Reg(r),
+                None => return false,
+            },
+            OpKind::Memory => Src::Mem,
+            _ => Src::Imm(ins.immediate(1) as u32),
+        };
+        self.a.mov_x(0, 19);
+        self.call(H_CF);
+        self.a.word(0x2A00_03E3); // mov w3, w0
+        let mut slow = Vec::new();
+        if let (Src::Mem, Some(e)) = (&src, &ea) {
+            self.addr(e, 1);
+            slow.extend(self.load_in_place(32));
+            self.a.mov_w(11, 0);
+        }
+        match dst {
+            Some(r) => self.a.ldr_w(10, 19, self.gpr(r)),
+            None => {
+                let Some(e) = &ea else { return false };
+                self.rmw_addr(e, &mut slow);
+                self.a.word(0xB940_01EA); // ldr w10, [x15]
+            }
+        }
+        match src {
+            Src::Reg(r) => self.a.ldr_w(11, 19, self.gpr(r)),
+            Src::Imm(v) => self.a.mov_w_imm(11, v),
+            Src::Mem => {}
+        }
+        let words: &[u32] = if sub {
+            &[
+                0x4B0B_014C, // sub w12, w10, w11
+                0x4B03_018C, // sub w12, w12, w3
+                0x8B03_016D, // add x13, x11, x3
+                0xEB0D_015F, // cmp x10, x13
+                0x1A9F_27EE, // cset w14, lo: CF
+            ]
+        } else {
+            &[
+                0x0B0B_014C, // add w12, w10, w11
+                0x0B03_018C, // add w12, w12, w3
+                0x8B0B_014D, // add x13, x10, x11
+                0x8B03_01AD, // add x13, x13, x3
+                0xD360_FDAE, // lsr x14, x13, #32: CF
+            ]
+        };
+        for &w in words {
+            self.a.word(w);
+        }
+        // The result first: the flags below take x15.
+        match dst {
+            Some(r) => self.a.str_w(12, 19, self.gpr(r)),
+            None => self.a.word(0xB900_01EC), // str w12, [x15]
+        }
+        for w in [
+            0x7100_019F, // cmp w12, #0
+            0x1A9F_17ED, // cset w13, eq
+            0x2A0D_19CE, // orr w14, w14, w13, lsl #6: ZF
+            0x531F_7D8D, // lsr w13, w12, #31
+            0x2A0D_1DCE, // orr w14, w14, w13, lsl #7: SF
+            0x4A0B_014D, // eor w13, w10, w11
+            0x4A0C_01AD, // eor w13, w13, w12
+            0x121C_01AD, // and w13, w13, #0x10
+            0x2A0D_01CE, // orr w14, w14, w13: AF
+            0x1200_1D8D, // and w13, w12, #0xff
+            0x4A4D_11AD, // eor w13, w13, w13, lsr #4
+            0x4A4D_09AD, // eor w13, w13, w13, lsr #2
+            0x4A4D_05AD, // eor w13, w13, w13, lsr #1
+            0x1200_01AD, // and w13, w13, #1
+            0x5200_01AD, // eor w13, w13, #1
+            0x2A0D_09CE, // orr w14, w14, w13, lsl #2: PF
+        ] {
+            self.a.word(w);
+        }
+        let of: [u32; 2] = if sub {
+            [0x4A0B_014D, 0x4A0C_014F] // eor w13, w10, w11; eor w15, w10, w12
+        } else {
+            [0x4A0C_014D, 0x4A0C_016F] // eor w13, w10, w12; eor w15, w11, w12
+        };
+        for w in of.into_iter().chain([
+            0x0A0F_01AD, // and w13, w13, w15
+            0x531F_7DAD, // lsr w13, w13, #31
+            0x2A0D_2DCE, // orr w14, w14, w13, lsl #11: OF
+        ]) {
+            self.a.word(w);
+        }
+        // As `Flags::set_arith` stores them.
+        self.a.ldr_w(13, 19, self.o.bits);
+        self.a.mov_w_imm(15, !ARITH);
+        self.a.and_w(13, 13, 15);
+        self.a.orr_w(13, 13, 14);
+        self.a.str_w(13, 19, self.o.bits);
+        self.a.strb(31, 19, self.o.op);
+        if !slow.is_empty() {
+            self.or_handler(i, slow);
+        }
+        true
+    }
+
+    /// `CDQ`: EDX = EAX's sign.
+    fn cdq(&mut self, u: &Uop) -> bool {
+        if u.ins.code() != C::Cdq {
+            return false;
+        }
+        self.a.ldr_w(9, 19, self.gpr(0));
+        self.a.word(0x131F_7D29); // asr w9, w9, #31
+        self.a.str_w(9, 19, self.gpr(2));
+        true
+    }
+
     /// `INC`/`DEC` of a register: the carry is kept (the helper reads it
     /// from the flags as they are, before anything changes them), the rest
     /// recorded as `Flags::lazy` records them.
@@ -2286,7 +2516,7 @@ impl Gen<'_> {
             return true;
         }
         if !u.fast {
-            if !self.mmx(i, u) && !self.sse(i, u) {
+            if !self.mmx(i, u) && !self.sse(i, u) && !self.carry_alu(i, u) && !self.cdq(u) {
                 self.handler(i);
             }
             return true;
@@ -2317,8 +2547,8 @@ impl Gen<'_> {
             if mem {
                 if writes {
                     // Load, store and flags that must all take effect or
-                    // none: the handler's.
-                    self.handler(i);
+                    // none: in place, or else the handler's.
+                    self.alu_mem(i, u, op, form);
                     return true;
                 }
                 self.addr(&u.ea, 1);
@@ -2520,6 +2750,7 @@ impl Gen<'_> {
             C::Inc_r32 | C::Inc_rm32 | C::Dec_r32 | C::Dec_rm32 if !mem => {
                 self.incdec(u.rm, matches!(code, C::Inc_r32 | C::Inc_rm32));
             }
+            C::Inc_rm32 | C::Dec_rm32 => self.incdec_mem(i, u, code == C::Inc_rm32),
             C::Shl_rm32_imm8
             | C::Shl_rm32_1
             | C::Shr_rm32_imm8
