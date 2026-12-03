@@ -319,6 +319,9 @@ pub(crate) struct SpinState {
     pub tsc: Option<(u64, u64, u64)>,
     /// No look before this guest time ([`MISS_AGAIN_NS`]).
     pub look_after: Option<u64>,
+    /// The kick that stopped the guest was the sampler's, for a look
+    /// ([`clock_waits_on`]): it holds only a loop proven until a time.
+    pub by_sampler: bool,
     /// When to look again after such a hold ended at its time: the thread
     /// runs the pass that changes something, and is back in its loop soon
     /// after, where nothing else would stop it until the next interrupt.
@@ -516,7 +519,9 @@ impl Kernel {
         // at about a thousand uneven times a second, each a look for a wait
         // loop: such loops are left at their time and spin until something
         // stops the CPU in them, and an interrupt stops it in its own code.
-        let sampler = (census_on() || clock_waits_on()).then(|| Sampler::new(wake.clone()));
+        // The kernel's own tests drive every kick themselves.
+        let looks = clock_waits_on() && !cfg!(test);
+        let sampler = (census_on() || looks).then(|| Sampler::new(wake.clone()));
         let mut k = Self {
             gm: GuestMem::new(cfg.ram, cfg.tracker, cfg.relocate_hooks),
             clock,
@@ -1454,6 +1459,7 @@ impl Kernel {
         tsc: &mut dyn FnMut() -> Option<(u64, u64)>,
     ) -> bool {
         let sampled = std::mem::take(&mut self.spin.sample);
+        let by_sampler = std::mem::take(&mut self.spin.by_sampler);
         let regs = self.frame.regs;
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
@@ -1481,6 +1487,14 @@ impl Kernel {
             return false;
         }
         self.spin.until_ns = None;
+        // A loop the sampler's kick found, there to find loops that wait for
+        // the clock, is held only if it does: any other is held where the
+        // other kicks find it, as it was before the sampler kicked (ESPN NFL
+        // Football 2K4 stopped after its first movie otherwise).
+        let until_a_time = self.spin.proof.as_ref().is_some_and(|p| p.until.is_some());
+        if by_sampler && regs.eip != self.spin.eip && !until_a_time {
+            return false;
+        }
         if let Some((clock, until)) =
             self.spin.proof.as_ref().and_then(|p| Some((p.clock, p.until?)))
         {
@@ -1666,7 +1680,9 @@ impl Kernel {
     /// an interrupt's handler takes its place. Whether it did.
     fn census_sample(&mut self, p: &mut dyn Platform) -> bool {
         if !census_on() {
-            return false; // the sampler's kick is a look for a wait (`clock_waits_on`)
+            // The sampler's kick is a look for a wait (`clock_waits_on`).
+            self.spin.by_sampler = self.sampler.as_ref().is_some_and(Sampler::take);
+            return false;
         }
         if !self.sampler.as_ref().is_some_and(Sampler::take) {
             return false;
