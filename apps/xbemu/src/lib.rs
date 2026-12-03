@@ -128,9 +128,18 @@ pub static EMULATOR: Emulator = Emulator {
 /// The desktop's [`main`] and [`android_main`] start the same.
 pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(game::Game::open) };
 
+/// What the desktop knows the app by: its id, its icon and its desktop entry (forge-app's
+/// `desktop`). A front end can show the icon too.
+pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
+    id: "xbemu",
+    icon: Some(include_bytes!("../../../packaging/linux/xbemu.png")),
+    entry: Some(include_str!("../../../packaging/linux/xbemu.desktop")),
+};
+
 /// Does all that the desktop app does.
 #[cfg(not(target_os = "android"))]
 pub fn main() -> std::process::ExitCode {
+    forge_app::desktop::set(DESKTOP);
     migrate::settings_once();
     forge_app::standalone::main_with_paths(&EMULATOR, game::Game::open)
 }
