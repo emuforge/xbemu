@@ -20,7 +20,7 @@ hardware virtualization and makes no assumption about the host's page size.
   (`src/flags.rs`).
 - The code generator (`src/jit/`): AArch64 code for blocks that have run a
   few times, NEON for the MMX forms, double-precision instructions for the
-  common x87 forms, and a dispatcher through which one
+  common x87 forms, a loop for string moves and stores, and a dispatcher through which one
   compiled block goes straight on to the next.
 
 ## Invariants

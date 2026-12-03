@@ -19,6 +19,9 @@
 //!   ([`Gen::x87`]): loads, stores, arithmetic, compares and the stack, on
 //!   the registers' doubles. What is rare (an empty or full register, a
 //!   divisor of zero, a NaN out of numbers) is the interpreter's.
+//! * **A loop for `MOVS` and `STOS`**, with or without `REP`
+//!   ([`Gen::string`]): the elements whose accesses are made in place, up
+//!   to [`STRING_RUN`] at a time; the handler takes the rest.
 //! * **A memory access** for those forms' memory operands. The common case
 //!   is made in place with the checks `Mem` makes: the access lies in one
 //!   page, the page-table entry allows it and is not a device's, the
@@ -711,6 +714,10 @@ fn mm_reg(r: Register) -> Option<u8> {
         .then(|| (n - Register::MM0 as u32) as u8)
 }
 
+/// Elements of a `REP MOVS` or `REP STOS` that generated code runs before
+/// the handler takes the rest (and looks for a kick as it goes).
+const STRING_RUN: u32 = 64;
+
 /// The dispatcher (module docs): entered by a branch from a block's end,
 /// with the frame and the registers of [`generate`]'s prologue and `w9` =
 /// the `eip` the block stored.
@@ -938,11 +945,11 @@ impl Gen<'_> {
         slow
     }
 
-    /// `w0` = the `bits` (8, 16 or 32) at the address in `w1`, zero
-    /// extended; returns from the block if the load stopped. RAM that write
-    /// tracking has not closed is read in place, as `Mem::read` would;
-    /// anything else is the helper's.
-    fn load(&mut self, i: u32, bits: u32) {
+    /// `w0` = the `bits` (8, 16 or 32) at the address in `w1`, read in
+    /// place: RAM that write tracking has not closed, as `Mem::read` reads
+    /// it. Returns the branches taken for any other access, which reads
+    /// nothing.
+    fn load_in_place(&mut self, bits: u32) -> Vec<usize> {
         let mut slow = self.translate(PTE_READ, bits / 8);
         // Closed (2) stops a load; read-only (1) does not.
         slow.push(self.a.tbnz_w(13, 1));
@@ -952,6 +959,114 @@ impl Gen<'_> {
             16 => self.a.ldrh_idx(0, RAM, 12),
             _ => self.a.ldr_w_idx(0, RAM, 12),
         }
+        slow
+    }
+
+    /// Stores the low `bits` (8, 16 or 32) of `w2` at the address in `w1`
+    /// in place: RAM with no restriction and no decoded code on its page,
+    /// as `Mem::write_n` writes it. Returns the branches taken for any
+    /// other access, which writes nothing.
+    fn store_in_place(&mut self, bits: u32) -> Vec<usize> {
+        let mut slow = self.translate(PTE_WRITE, bits / 8);
+        slow.push(self.a.cbnz_w(13));
+        self.a.ldrb_idx(13, CODE, 12);
+        slow.push(self.a.cbnz_w(13));
+        self.a.add_x_lsl12(12, 9, 12);
+        match bits {
+            8 => self.a.strb_idx(2, RAM, 12),
+            16 => self.a.strh_idx(2, RAM, 12),
+            _ => self.a.str_w_idx(2, RAM, 12),
+        }
+        slow
+    }
+
+    /// `MOVS` and `STOS`, with or without `REP`, as `exec`'s `string`
+    /// does them: element by element, each one's load, store and register
+    /// updates done before the next begins. Elements whose accesses are
+    /// in place run here, at most [`STRING_RUN`] of them; at the first that
+    /// is not, at a set direction flag, or with elements left after that,
+    /// the handler goes on from the registers as they are, which is where
+    /// the interpreter would be after the same elements. False (nothing
+    /// emitted) for forms left to the handler: 16-bit addressing and a
+    /// source through FS.
+    fn string(&mut self, i: u32, u: &Uop) -> bool {
+        let ins = &u.ins;
+        let (bits, moves) = match ins.code() {
+            C::Movsb_m8_m8 => (8, true),
+            C::Movsw_m16_m16 => (16, true),
+            C::Movsd_m32_m32 => (32, true),
+            C::Stosb_m8_AL => (8, false),
+            C::Stosw_m16_AX => (16, false),
+            C::Stosd_m32_EAX => (32, false),
+            _ => return false,
+        };
+        let a16 = (0..ins.op_count()).any(|k| {
+            matches!(ins.op_kind(k), OpKind::MemorySegSI | OpKind::MemorySegDI | OpKind::MemoryESDI)
+        });
+        if a16 || ins.memory_segment() == Register::FS || ins.has_repne_prefix() {
+            return false;
+        }
+        let rep = ins.has_rep_prefix();
+        let n = bits / 8;
+        let mut slow = Vec::new();
+        self.a.ldr_w(9, 19, self.o.bits);
+        slow.push(self.a.tbnz_w(9, crate::flags::DF.trailing_zeros()));
+        let mut done = Vec::new();
+        if rep {
+            self.a.mov_w_imm(14, STRING_RUN);
+        }
+        let top = self.a.pos();
+        if rep {
+            self.a.ldr_w(15, 19, self.gpr(1));
+            done.push(self.a.cbz_w(15));
+        }
+        if moves {
+            self.a.ldr_w(1, 19, self.gpr(6));
+            slow.extend(self.load_in_place(bits));
+            self.a.mov_w(2, 0);
+        } else {
+            self.a.ldr_w(2, 19, self.gpr(0));
+        }
+        self.a.ldr_w(1, 19, self.gpr(7));
+        slow.extend(self.store_in_place(bits));
+        if moves {
+            self.a.ldr_w(9, 19, self.gpr(6));
+            self.a.add_w_imm(9, 9, n);
+            self.a.str_w(9, 19, self.gpr(6));
+        }
+        self.a.ldr_w(9, 19, self.gpr(7));
+        self.a.add_w_imm(9, 9, n);
+        self.a.str_w(9, 19, self.gpr(7));
+        if rep {
+            self.a.sub_w_imm(15, 15, 1);
+            self.a.str_w(15, 19, self.gpr(1));
+            self.a.sub_w_imm(14, 14, 1);
+            let again = self.a.cbnz_w(14);
+            self.a.patch(again, top);
+            // Elements left after a run: the handler's.
+            self.a.ldr_w(15, 19, self.gpr(1));
+            slow.push(self.a.cbnz_w(15));
+        }
+        let over = self.a.b();
+        let here = self.a.pos();
+        for at in slow {
+            self.a.patch(at, here);
+        }
+        self.handler(i);
+        let here = self.a.pos();
+        self.a.patch(over, here);
+        for at in done {
+            self.a.patch(at, here);
+        }
+        true
+    }
+
+    /// `w0` = the `bits` (8, 16 or 32) at the address in `w1`, zero
+    /// extended; returns from the block if the load stopped. RAM that write
+    /// tracking has not closed is read in place, as `Mem::read` would;
+    /// anything else is the helper's.
+    fn load(&mut self, i: u32, bits: u32) {
+        let slow = self.load_in_place(bits);
         let done = self.a.b();
         let here = self.a.pos();
         for at in slow {
@@ -971,16 +1086,7 @@ impl Gen<'_> {
     /// with no restriction and no decoded code on its page is written in
     /// place, as `Mem::write_n` would; anything else is the helper's.
     fn store(&mut self, i: u32, bits: u32) {
-        let mut slow = self.translate(PTE_WRITE, bits / 8);
-        slow.push(self.a.cbnz_w(13));
-        self.a.ldrb_idx(13, CODE, 12);
-        slow.push(self.a.cbnz_w(13));
-        self.a.add_x_lsl12(12, 9, 12);
-        match bits {
-            8 => self.a.strb_idx(2, RAM, 12),
-            16 => self.a.strh_idx(2, RAM, 12),
-            _ => self.a.str_w_idx(2, RAM, 12),
-        }
+        let slow = self.store_in_place(bits);
         self.a.zero_x0();
         let done = self.a.b();
         let here = self.a.pos();
@@ -1864,7 +1970,7 @@ impl Gen<'_> {
 
     /// Emits instruction `i`; returns whether control goes on to the next.
     fn uop(&mut self, i: u32, u: &Uop) -> bool {
-        if self.x87(i, u) {
+        if self.x87(i, u) || self.string(i, u) {
             return true;
         }
         if !u.fast {

@@ -261,6 +261,69 @@ mod compiled {
         );
     }
 
+    /// `MOVS` and `STOS` of each size, with and without `REP`, from
+    /// pointers into RAM: copies that overlap either way, counts beyond
+    /// what generated code runs at once, the direction flag set, and runs
+    /// that reach the end of a mapped page and fault part way through.
+    #[test]
+    fn string_moves_and_stores_leave_what_the_interpreter_leaves() {
+        let mut rng = Rng(0x5751);
+        let forms: [&[u8]; 9] = [
+            &[0xA4],             // movsb
+            &[0xA5],             // movsd
+            &[0x66, 0xA5],       // movsw
+            &[0xF3, 0xA5],       // rep movsd
+            &[0xF3, 0xA4],       // rep movsb
+            &[0x66, 0xF3, 0xA5], // rep movsw
+            &[0xAB],             // stosd
+            &[0xF3, 0xAB],       // rep stosd
+            &[0xF3, 0xAA],       // rep stosb
+        ];
+        for bytes in forms {
+            for round in 0..200 {
+                let mut gpr: [u32; 8] = std::array::from_fn(|_| rng.next());
+                gpr[1] = match round % 5 {
+                    0 => 0,
+                    1 => 1 + (rng.next() & 3),
+                    2 => 60 + (rng.next() & 15),
+                    _ => rng.next() & 0x1FF,
+                };
+                gpr[4] = STACK + 0x1000;
+                let src = DATA + (rng.next() & 0xFFC);
+                gpr[6] = src;
+                gpr[7] = match round % 4 {
+                    // Overlapping the source, ahead of it or behind.
+                    0 => src.wrapping_add(4 + (rng.next() & 0x1C)),
+                    1 => src.wrapping_sub(4 + (rng.next() & 0x1C)),
+                    2 => STACK + (rng.next() & 0x1FFC),
+                    _ => READ_ONLY + (rng.next() & 0xFFC),
+                };
+                // The direction flag in some rounds.
+                let df = if round % 7 == 3 { 0x400 } else { 0 };
+                let st = State {
+                    gpr,
+                    eflags: 0x2 | df | (rng.next() & 0x8D5),
+                    data: (0..0x1000).map(|_| rng.next() as u8).collect(),
+                    stack: (0..0x2000).map(|_| rng.next() as u8).collect(),
+                    fx: xb_cpu::FxState::new().0,
+                };
+                let (want, _) = run(bytes, &st, 0);
+                let (got, _) = run(bytes, &st, 1);
+                assert!(
+                    want == got,
+                    "{bytes:02x?} from {gpr:08x?} flags {:#x}:\n interpreted {:?} {:08x?} eip {:#x}\n compiled    {:?} {:08x?} eip {:#x}",
+                    st.eflags,
+                    want.0,
+                    want.1,
+                    want.2,
+                    got.0,
+                    got.1,
+                    got.2
+                );
+            }
+        }
+    }
+
     #[test]
     fn host_code_leaves_what_the_interpreter_leaves() {
         let mut rng = Rng(0xC0DE);
