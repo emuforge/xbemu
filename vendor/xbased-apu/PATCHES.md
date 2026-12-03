@@ -53,7 +53,7 @@ renderer's defines (`CONFIG_VULKAN`, `VK_NO_PROTOTYPES`, `XBASED_HLE_GPU`,
 
 ## C written for xbemu (`shim/apu_shim.c`)
 
-Three things Rust cannot do:
+Four things Rust cannot do:
 
 1. **`nc_log` is variadic**, and `dsp_rec.cpp` declares it itself, so it has
    to exist as a real C-variadic function. Defining one in Rust is not
@@ -68,6 +68,12 @@ Three things Rust cannot do:
 3. **The savestate's buffer and record functions** that `state.c` calls, and
    the three functions that hand the state to Rust as bytes (the table
    above).
+4. **The front end's state for the wait-loop walk.** `xb_apu_shim_walk_state`
+   reads the current voice, the decoded method and its argument, FECTL and a
+   voice's lock bit from `MCPXAPUState`, so that `xb-kernel`'s `spin.rs` can
+   prove that DirectSound's look at a voice's position (select the voice,
+   lock it, read, unlock) changes nothing (`xb-apu`'s `walk_read`,
+   `walk_write` and `walk_state`). It only reads.
 
 ## Zydis (`third_party/zydis`)
 

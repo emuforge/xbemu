@@ -166,6 +166,9 @@ pub enum FaultAction {
     Raise,
 }
 
+/// The rate of [`Bus::tsc`]: the console's processor, 733 MHz.
+pub const TSC_HZ: u64 = 733_000_000;
+
 /// The machine as the CPU sees it while it runs: devices and fault policy.
 ///
 /// Called on the guest-CPU thread, inside [`Cpu::run`]. Handlers must not
@@ -324,6 +327,15 @@ pub trait Cpu: Mapper + Send {
     /// [`Bus::tsc`] has nothing to do; one whose guest reads the
     /// processor's own counter moves it.
     fn set_tsc(&mut self, _tsc: u64) {}
+
+    /// The guest's time-stamp counter now, as `RDTSC` would read it, and
+    /// its rate in ticks a second: for the kernel, which proves that a wait
+    /// loop reading it changes nothing until a reading (`xb-kernel`'s
+    /// `spin.rs`). `None` where the rate is not known. A backend that takes
+    /// every `RDTSC` from [`Bus::tsc`] has this default.
+    fn guest_tsc(&mut self, bus: &mut dyn Bus) -> Option<(u64, u64)> {
+        Some((bus.tsc(), TSC_HZ))
+    }
 
     /// Lets the guest read the device registers at bus address
     /// `[pa, pa + len)` (page aligned, mapped with `map_mmio`) straight from

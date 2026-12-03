@@ -6,8 +6,9 @@
 //! creator's class. A thread whose lateness the player sees (the guest CPU,
 //! the guest's clocks, the vertical blank, the audio drain, the presenting
 //! thread) therefore says so when it starts, with [`pacing`]. What that does
-//! is the host's: `xb-core` installs it with [`set_pacing_hook`]; with no
-//! hook (Linux) it does nothing.
+//! is the host's: `xb-core` installs it with [`set_pacing_hook`] (on macOS a
+//! class of service, on Linux and Android timers without slack); with no hook
+//! it does nothing.
 //!
 //! The hook lives here because crates that spawn such threads may not call
 //! the host's thread API themselves (they forbid `unsafe`).

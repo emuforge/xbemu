@@ -123,6 +123,11 @@ pub(crate) trait KernelView {
     fn apc_pending(&self) -> bool;
     /// The performance counter now (`KeQueryPerformanceCounter`).
     fn perf_counter(&self) -> u64;
+    /// The guest's time-stamp counter now, as `RDTSC` reads it; `None`
+    /// where the kernel does not know it ([`Clock::Tsc`]).
+    fn tsc(&self) -> Option<u64> {
+        None
+    }
     /// A device register's value, if reading it changes nothing
     /// (`Platform::walk_read`). None by default: no devices.
     fn device_read(&self, _pa: u32, _size: u8) -> Option<u32> {
@@ -171,6 +176,24 @@ impl KernelView for NoObjects {
     }
 }
 
+/// The clock a walk reads: one of them, which the time in its proof counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Clock {
+    /// `KeQueryPerformanceCounter`.
+    #[default]
+    Perf,
+    /// `RDTSC`, the processor's time-stamp counter.
+    Tsc,
+}
+
+/// The clock's reading now, if the kernel knows it.
+fn reading(kernel: &dyn KernelView, clock: Clock) -> Option<u64> {
+    match clock {
+        Clock::Perf => Some(kernel.perf_counter()),
+        Clock::Tsc => kernel.tsc(),
+    }
+}
+
 /// The exports the walk takes, by ordinal.
 const KE_QUERY_PERFORMANCE_COUNTER: u32 = 126;
 const NT_RELEASE_MUTANT: u32 = 221;
@@ -187,7 +210,7 @@ pub(crate) enum Why {
     Device(u32),
     /// It uses an address with neither RAM nor a device.
     Unmapped(u32),
-    /// It reads the time stamp counter.
+    /// It reads a clock the kernel cannot say, or a second clock.
     Clock,
     /// It uses a value the clock gave in an instruction the walk does not
     /// follow time through: the opcode (`0x0Fxx` for a two-byte one).
@@ -233,7 +256,7 @@ impl std::fmt::Display for Why {
             }
             Self::Device(a) => write!(f, "device {a:08x}"),
             Self::Unmapped(a) => write!(f, "unmapped {a:08x}"),
-            Self::Clock => f.write_str("rdtsc"),
+            Self::Clock => f.write_str("clock"),
             Self::Time(op) => write!(f, "time {op:02x}"),
             Self::Unknown(op, group) => write!(f, "opcode {op:02x}/{group}"),
             Self::Store => f.write_str("store"),
@@ -265,6 +288,10 @@ pub(crate) struct SpinCensus {
     pub looks: u32,
     /// See `looks`.
     pub look_ns: u64,
+    /// Of the looks: the last proof held, a new one was made, or why none.
+    pub look_held: u32,
+    pub look_proven: u32,
+    pub look_misses: HashMap<(Why, u32), u32>,
 }
 
 impl SpinCensus {
@@ -284,6 +311,13 @@ impl SpinCensus {
         misses.sort_unstable_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
         let mut line = format!("samples {} proven {}", c.samples, c.proven);
         line.push_str(&format!(" looks {} in {} us", c.looks, c.look_ns / 1000));
+        let mut look_misses: Vec<_> = c.look_misses.into_iter().collect();
+        look_misses.sort_unstable_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
+        line.push_str(&format!(" (held {} proven {}", c.look_held, c.look_proven));
+        for ((why, at), n) in look_misses.into_iter().take(6) {
+            line.push_str(&format!(", {n} {why} @{at:08x}"));
+        }
+        line.push(')');
         for ((why, at), n) in misses {
             line.push_str(&format!(" | {n} {why} @{at:08x}"));
         }
@@ -309,9 +343,10 @@ pub(crate) struct Proof {
     releases: Vec<u32>,
     /// It waits alertably: no APC may be pending.
     alertable: bool,
-    /// It read the clock: the last reading of `KeQueryPerformanceCounter`
-    /// for which it is the same walk.
+    /// It read the clock: the last reading of it for which it is the same
+    /// walk, and which clock that is.
     pub until: Option<u64>,
+    pub clock: Clock,
     /// The instructions it went through, in address order (to check a
     /// proof that holds until a time: the thread stays in them).
     pub path: Vec<u32>,
@@ -319,6 +354,8 @@ pub(crate) struct Proof {
     /// state its writes set (by key) as it was at the start.
     device_reads: Vec<(u32, u8, u32)>,
     device_state: Vec<(u64, u64)>,
+    /// The lines of code it ran, whole.
+    code: Vec<(u32, [u8; LINE as usize])>,
 }
 
 impl Proof {
@@ -360,9 +397,15 @@ impl Proof {
             && (self.releases.is_empty() || !env.kernel.outranked())
             && self.releases.iter().all(|&o| !env.kernel.waited(o))
             && !(self.alertable && env.kernel.apc_pending())
-            && self.until.is_none_or(|until| env.kernel.perf_counter() <= until)
+            && self
+                .until
+                .is_none_or(|until| reading(env.kernel, self.clock).is_some_and(|t| t <= until))
             && self.device_reads.iter().all(|&(pa, n, v)| env.kernel.device_read(pa, n) == Some(v))
             && self.device_state.iter().all(|&(k, was)| env.kernel.device_state(k) == was)
+            && self.code.iter().all(|(line, bytes)| {
+                let mut now = [0u8; LINE as usize];
+                (env.read)(*line, &mut now) && now == *bytes
+            })
             && self.read_holds(env)
     }
 }
@@ -398,10 +441,17 @@ fn not_ram(a: u32) -> Why {
 /// What the walk stored below the stack pointer need not be compared. It is
 /// empty at the start, and a load from there finds only what the walk stored
 /// before it: from the same state the same stores come first again. From the
-/// pointer up, every byte has to be as it was: Tiger Woods calls one small
-/// function twice in a row, where the registers are the same and only the
-/// return address differs. The thread is held at the start, where nothing is
-/// changed, so whatever runs meanwhile sees the stack as it can be there.
+/// pointer up, every byte the pass reads before it writes it has to be as it
+/// was: Tiger Woods calls one small function twice in a row, where the
+/// registers are the same and only the return address, which `ret` reads,
+/// differs. The thread is held at the start, where nothing is changed, so
+/// whatever runs meanwhile sees the stack as it can be there.
+///
+/// A byte of the stack's window the pass writes before it reads it may be
+/// left otherwise ([`Walk::dead`]): no pass reads what was there, and the
+/// thread, held, leaves it as the last pass wrote it, as when it is stopped
+/// for a while after that pass. Halo 2 keeps the time-stamp counter's last
+/// reading so, in its caller's frame.
 ///
 /// What is in the way otherwise is the error. It decides nothing: it is
 /// counted (`SpinCensus`).
@@ -437,7 +487,13 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
                     w.read_flags(FLAGS);
                 }
                 let miss = Miss { why: Why::Changing, at: regs.eip };
-                let read = w.take_read().ok_or(miss)?;
+                let mut read = w.take_read().ok_or(miss)?;
+                // What was in a byte the pass writes first makes no difference.
+                for e in &mut read {
+                    if w.dead(e.0) {
+                        e.1 = None;
+                    }
+                }
                 let proof = Proof {
                     regs: *regs,
                     read,
@@ -446,6 +502,7 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
                     releases: w.releases,
                     alertable: w.alertable,
                     until: w.clock.map(|_| w.until.get()),
+                    clock: w.clock_kind,
                     path: {
                         let mut p = w.path;
                         p.sort_unstable();
@@ -454,6 +511,7 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
                     },
                     device_reads: w.device_reads.take(),
                     device_state: w.device.iter().map(|&(k, was, _, _)| (k, was)).collect(),
+                    code: std::mem::take(&mut w.code_lines),
                 };
                 // RAM is read a line at a time and once: what it read has to
                 // be there still (a device, or another thread of the host,
@@ -521,8 +579,11 @@ struct Walk<'a> {
     insn: u32,
     /// The instructions walked.
     path: Vec<u32>,
-    /// Lines of code the walk ran, as they were ([`Walk::code_byte`]).
+    /// Lines of code the walk ran, as they were ([`Walk::code_byte`]); and
+    /// whether it stored in one of them.
     code_lines: Vec<(u32, [u8; LINE as usize])>,
+    code_at: usize,
+    code_touched: bool,
     /// Lines of RAM read, by address, [`LINES`] of them ([`Walk::byte`]).
     lines: RefCell<Vec<(u32, [u8; LINE as usize])>>,
     /// Device registers read ([`KernelView::device_read`]), and the device
@@ -531,9 +592,10 @@ struct Walk<'a> {
     device_reads: RefCell<Vec<(u32, u8, u32)>>,
     device: Vec<(u64, u64, u64, u32)>,
     outside: Vec<(u32, u32)>,
-    /// The clock the walk read (`KeQueryPerformanceCounter`), once for the
-    /// whole walk: the pass is taken to happen at one time.
+    /// The clock the walk read, once for the whole walk: the pass is taken
+    /// to happen at one time. Which clock that is: one only.
     clock: Option<u64>,
+    clock_kind: Clock,
     /// The registers and the doublewords of memory (by address) that hold a
     /// value the clock gave ([`Lin`]).
     lin: [Option<Lin>; 8],
@@ -562,6 +624,9 @@ struct Walk<'a> {
     top: u32,
     /// What was read from RAM, each time it was (see [`Proof`]).
     read: RefCell<Vec<(u32, Option<u8>)>>,
+    /// Bytes of the stack's window from `top` up that a load read before
+    /// the walk wrote them ([`Walk::dead`]).
+    loaded: RefCell<Vec<u32>>,
     /// The bytes stored below `top`, one entry an address, in address order
     /// (so two walks' stacks compare equal when they hold the same).
     below: Vec<(u32, u8)>,
@@ -591,8 +656,11 @@ impl<'a> Walk<'a> {
             device: Vec::new(),
             lines: RefCell::default(),
             code_lines: Vec::new(),
+            code_at: 0,
+            code_touched: false,
             outside: Vec::new(),
             clock: None,
+            clock_kind: Clock::Perf,
             lin: [None; 8],
             mem_lin: Vec::new(),
             timed: Cell::new(false),
@@ -604,6 +672,7 @@ impl<'a> Walk<'a> {
             env,
             top: regs.gpr[reg::ESP],
             read: RefCell::default(),
+            loaded: RefCell::default(),
             below: Vec::new(),
             above: Vec::new(),
         }
@@ -632,7 +701,7 @@ impl<'a> Walk<'a> {
             }
         }
         for &(a, l) in &self.mem_lin {
-            if self.is_below(a) {
+            if self.is_below(a) || (0..4).all(|i| self.dead(a.wrapping_add(i))) {
                 continue;
             }
             if !l.is_known() {
@@ -690,8 +759,15 @@ impl<'a> Walk<'a> {
     /// was then.
     fn is_as_at_the_start(&self, regs: &Regs) -> bool {
         self.registers_and_stack_as_at_the_start(regs)
-            && self.above.iter().all(|&(_, was, is)| was == is)
+            && self.above.iter().all(|&(at, was, is)| was == is || self.dead(at))
             && self.device.iter().all(|d| d.1 == d.2)
+    }
+
+    /// A byte of the stack's window from the pointer up that the walk wrote
+    /// before anything read it: what was there at the start makes no
+    /// difference to the pass ([`prove_wait_loop`]).
+    fn dead(&self, at: u32) -> bool {
+        self.is_above(at) && !self.loaded.borrow().contains(&at)
     }
 
     /// [`Walk::is_as_at_the_start`] for the registers, the flags and the
@@ -700,7 +776,10 @@ impl<'a> Walk<'a> {
         let used = |bit: usize| self.used.get() & 1 << bit != 0;
         (0..8).all(|i| self.r[i] == regs.gpr[i] || (i != reg::ESP && !used(i)))
             && (!used(FLAGS_BIT) || ((self.fl ^ regs.eflags) | self.undef) & FLAGS == 0)
-            && self.above.iter().all(|&(at, was, is)| was == is || !self.is_above(at))
+            && self
+                .above
+                .iter()
+                .all(|&(at, was, is)| was == is || !self.is_above(at) || self.dead(at))
     }
 
     /// A register (or the flags) is used.
@@ -1030,9 +1109,6 @@ impl<'a> Walk<'a> {
     /// the host wrote it meanwhile, and the walk saw some of both.
     fn take_read(&self) -> Option<Vec<(u32, Option<u8>)>> {
         let mut read = self.read.take();
-        for (line, bytes) in &self.code_lines {
-            read.extend(bytes.iter().enumerate().map(|(i, &b)| (line + i as u32, Some(b))));
-        }
         // a value comes before none
         read.sort_unstable_by_key(|&(at, b)| (at, std::cmp::Reverse(b)));
         read.dedup();
@@ -1058,7 +1134,7 @@ impl<'a> Walk<'a> {
         }
         // Code is read from RAM, so it may not be what the walk stored.
         let changed = |at| self.above.binary_search_by_key(&at, |e| e.0).is_ok();
-        if self.is_below(self.eip) || changed(self.eip) {
+        if self.is_below(self.eip) || (self.code_touched && changed(self.eip)) {
             return Err(Why::Stale);
         }
         let b = self.code_byte(self.eip)?;
@@ -1067,21 +1143,29 @@ impl<'a> Walk<'a> {
     }
 
     /// A byte of code: from the lines of code the walk read, a line at once
-    /// (the proof keeps each whole line, [`Walk::take_read`]). Code in memory
+    /// (the proof keeps each whole line, [`Proof::holds`]). Code in memory
     /// that is not RAM a whole line at a time is read as data is.
     fn code_byte(&mut self, a: u32) -> Result<u8, Why> {
         let line = a & !(LINE - 1);
         let at = (a - line) as usize;
-        if let Some(l) = self.code_lines.last().filter(|l| l.0 == line) {
+        if let Some(l) = self.code_lines.get(self.code_at).filter(|l| l.0 == line) {
             return Ok(l.1[at]);
         }
-        if let Some(l) = self.code_lines.iter().rev().find(|l| l.0 == line) {
-            return Ok(l.1[at]);
+        if let Some(i) = self.code_lines.iter().position(|l| l.0 == line) {
+            self.code_at = i;
+            return Ok(self.code_lines[i].1[at]);
         }
         let mut bytes = [0u8; LINE as usize];
         if !(self.env.read)(line, &mut bytes) {
             return self.ram(a);
         }
+        // The walk stored in this line before it ran it: each byte of code
+        // fetched is looked up among the stores from now on.
+        let k = self.above.partition_point(|e| e.0 < line);
+        if self.above.get(k).is_some_and(|e| e.0.wrapping_sub(line) < LINE) {
+            self.code_touched = true;
+        }
+        self.code_at = self.code_lines.len();
         self.code_lines.push((line, bytes));
         Ok(bytes[at])
     }
@@ -1124,7 +1208,14 @@ impl<'a> Walk<'a> {
                 self.below[i].1
             } else {
                 let stored = self.above.binary_search_by_key(&at, |e| e.0);
-                if let Ok(i) = stored { self.above[i].2 } else { self.ram(at)? }
+                if let Ok(i) = stored {
+                    self.above[i].2
+                } else {
+                    if self.is_above(at) {
+                        self.loaded.borrow_mut().push(at);
+                    }
+                    self.ram(at)?
+                }
             };
             v |= u32::from(b) << (8 * i);
         }
@@ -1152,10 +1243,14 @@ impl<'a> Walk<'a> {
                     Err(i) => self.below.insert(i, (at, b)),
                 }
             } else {
+                // Kept also where it stores what is there: a byte of the
+                // stack's window the walk wrote is not read from RAM after.
                 match self.above.binary_search_by_key(&at, |e| e.0) {
                     Ok(i) => self.above[i].2 = b,
-                    Err(_) if now[0] == b => {}
                     Err(i) => {
+                        if self.code_lines.iter().any(|l| l.0 == at & !(LINE - 1)) {
+                            self.code_touched = true;
+                        }
                         self.above.insert(i, (at, now[0], b));
                         if !self.is_above(at) {
                             self.outside.push((at, self.insn));
@@ -1532,19 +1627,9 @@ impl<'a> Walk<'a> {
         let in_trap =
             self.eip.wrapping_sub(self.env.trap.0) < self.env.trap.1.wrapping_sub(self.env.trap.0);
         if in_trap && ordinal == KE_QUERY_PERFORMANCE_COUNTER {
-            // EDX:EAX the count, as a value of the clock (`Lin`): EAX its
-            // low half, EDX its high one, the same while the count stays
-            // under the next multiple of 2^32.
-            let t = *self.clock.get_or_insert_with(|| self.env.kernel.perf_counter());
+            let t = self.read_clock(Clock::Perf)?;
             self.eip = self.pop()?;
-            let high = t >> 32;
-            self.wr(reg::EAX, t as u32);
-            self.wr(reg::EDX, high as u32);
-            // The high half is a constant while the low one stays in its
-            // window.
-            let low = Lin::linear(1, -(i128::from(high) << 32));
-            self.keep(low, 0, TWO_32 - 1);
-            self.lin[reg::EAX] = Some(low);
+            self.clock_in_edx_eax(t);
             return Ok(());
         }
         if in_trap && let Some(status) = self.export(ordinal)? {
@@ -1570,6 +1655,32 @@ impl<'a> Walk<'a> {
             return Err(Why::Time(op));
         }
         if self.used_undef.get() { Err(Why::Undefined) } else { Ok(()) }
+    }
+
+    /// A reading of `clock`: the walk's one reading, the first time taken
+    /// from the kernel. A second clock, or one the kernel cannot say, is no
+    /// proof.
+    fn read_clock(&mut self, clock: Clock) -> Result<u64, Why> {
+        if let Some(t) = self.clock {
+            return if self.clock_kind == clock { Ok(t) } else { Err(Why::Clock) };
+        }
+        let t = reading(self.env.kernel, clock).ok_or(Why::Clock)?;
+        self.clock = Some(t);
+        self.clock_kind = clock;
+        Ok(t)
+    }
+
+    /// EDX:EAX the clock's reading `t`, as a value of the clock (`Lin`): EAX
+    /// its low half, EDX its high one, the same while the count stays under
+    /// the next multiple of 2^32.
+    fn clock_in_edx_eax(&mut self, t: u64) {
+        let high = t >> 32;
+        self.wr(reg::EAX, t as u32);
+        self.wr(reg::EDX, high as u32);
+        // The high half is a constant while the low one stays in its window.
+        let low = Lin::linear(1, -(i128::from(high) << 32));
+        self.keep(low, 0, TWO_32 - 1);
+        self.lin[reg::EAX] = Some(low);
     }
 
     /// An export at the top of the stack's call, as the kernel would do it,
@@ -2036,7 +2147,11 @@ impl<'a> Walk<'a> {
             0x0F => {
                 let op2 = self.fetch8()?;
                 match op2 {
-                    0x31 => return Err(Why::Clock),
+                    0x31 => {
+                        // RDTSC: as the counter's call, at the TSC's rate.
+                        let t = self.read_clock(Clock::Tsc)?;
+                        self.clock_in_edx_eax(t);
+                    }
                     0x40..=0x4F => {
                         let (regf, rm) = self.modrm()?;
                         let v = self.get(rm, 32)?;
@@ -2655,6 +2770,9 @@ mod tests {
         fn perf_counter(&self) -> u64 {
             self.0
         }
+        fn tsc(&self) -> Option<u64> {
+            Some(self.0)
+        }
     }
 
     impl Mem {
@@ -2721,6 +2839,71 @@ mod tests {
         let m = counter_wait(1000);
         m.w32(DATA, 100);
         assert!(m.walk_at(&regs_at(CODE), 1100).is_err());
+    }
+
+    #[test]
+    fn a_loop_that_waits_for_the_tsc_holds_until_its_time() {
+        // top: rdtsc; sub eax, [DATA]; sbb edx, [DATA+4]; jnz out;
+        // cmp eax, 1000; jb top; out: hlt
+        let mut c = vec![0x0F, 0x31, 0x2B, 0x05];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x1B, 0x15]);
+        c.extend((DATA + 4).to_le_bytes());
+        c.extend([0x75, 0x07, 0x3D]);
+        c.extend(1000u32.to_le_bytes());
+        c.extend([0x72, 0xE9, 0xF4]);
+        let m = Mem::new(&c);
+        let start = 0x1_FFFF_FF00u64;
+        m.w32(DATA, start as u32);
+        m.w32(DATA + 4, (start >> 32) as u32);
+        let proof = m.walk_at(&regs_at(CODE), start + 0x150).expect("a wait until a time");
+        assert_eq!((proof.until, proof.clock), (Some(start + 999), Clock::Tsc));
+        // A kernel that cannot say the TSC: no proof.
+        let read = |a: u32, buf: &mut [u8]| {
+            let mm = m.0.borrow();
+            buf.copy_from_slice(&mm[a as usize..a as usize + buf.len()]);
+            true
+        };
+        let env = Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &NoObjects };
+        assert_eq!(
+            prove_wait_loop(&regs_at(CODE), &env).map(|_| ()),
+            Err(Miss { why: Why::Clock, at: CODE })
+        );
+    }
+
+    /// A counter wait that keeps its reading in its caller's frame, at
+    /// `[esp+8]`: `read_first` reads what was there before it stores.
+    fn wait_keeping_the_reading(read_first: bool) -> Mem {
+        let mut c = Vec::new();
+        if read_first {
+            c.extend([0x8B, 0x4C, 0x24, 0x08]); // mov ecx, [esp+8]
+        }
+        c.extend([0xFF, 0x15]); // call [DATA+8]
+        c.extend((DATA + 8).to_le_bytes());
+        c.extend([0x89, 0x44, 0x24, 0x08]); // mov [esp+8], eax
+        if !read_first {
+            c.extend([0x8B, 0x44, 0x24, 0x08]); // mov eax, [esp+8]
+        }
+        c.extend([0x2B, 0x05]); // sub eax, [DATA]
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x3D]); // cmp eax, 1000
+        c.extend(1000u32.to_le_bytes());
+        c.extend([0x72, 0xE5, 0xF4]); // jb top; hlt
+        let m = Mem::new(&c);
+        m.w32(DATA + 8, 0x3_0000 + KE_QUERY_PERFORMANCE_COUNTER);
+        m.w32(DATA, 50_000);
+        m.w32(0x8008, 12_345); // an older reading
+        m
+    }
+
+    #[test]
+    fn a_reading_written_over_the_stack_pointer_before_it_is_read_holds() {
+        let m = wait_keeping_the_reading(false);
+        let proof = m.walk_at(&regs_at(CODE), 50_100).expect("the older reading is never read");
+        assert_eq!(proof.until, Some(50_999));
+        // What a pass reads before it writes it has to be as it was.
+        let m = wait_keeping_the_reading(true);
+        assert!(m.walk_at(&regs_at(CODE), 50_100).is_err());
     }
 
     #[test]
@@ -2815,12 +2998,13 @@ mod tests {
         // would see it, a new walk does not. ECX has the old value.
         assert_eq!(after.gpr[reg::ECX], 7);
         // cmpxchg [DATA], ecx: equal to EAX, ECX is stored and ZF set; not
-        // equal, EAX gets the value and ZF is clear.
+        // equal, EAX gets the value, ZF is clear and the value is written
+        // back, as the processor does.
         let mut c = vec![0x0F, 0xB1, 0x0D];
         c.extend(DATA.to_le_bytes());
         let m = Mem::new(&c);
         m.w32(DATA, 3);
-        for (eax, zf, eax_after, stored) in [(3, true, 3, Some(9)), (4, false, 3, None)] {
+        for (eax, zf, eax_after, stored) in [(3, true, 3, Some(9)), (4, false, 3, Some(3))] {
             let mut r = regs_at(CODE);
             r.gpr[reg::EAX] = eax;
             r.gpr[reg::ECX] = 9;
@@ -2924,9 +3108,9 @@ mod tests {
         }
         assert_eq!(
             c.take_line(),
-            "samples 4 proven 1 looks 0 in 0 us | 2 rdtsc @00000010 | 1 store @00000020"
+            "samples 4 proven 1 looks 0 in 0 us (held 0 proven 0) | 2 clock @00000010 | 1 store @00000020"
         );
-        assert_eq!(c.take_line(), "samples 0 proven 0 looks 0 in 0 us");
+        assert_eq!(c.take_line(), "samples 0 proven 0 looks 0 in 0 us (held 0 proven 0)");
     }
 
     #[test]

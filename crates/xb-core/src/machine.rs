@@ -344,6 +344,10 @@ impl Cpu for MachineCpu {
         self.inner.set_tsc(tsc);
     }
 
+    fn guest_tsc(&mut self, bus: &mut dyn xb_cpu::Bus) -> Option<(u64, u64)> {
+        self.inner.guest_tsc(bus)
+    }
+
     fn read_through(&mut self, pa: u32, len: u32, host: *const u8) -> bool {
         self.inner.read_through(pa, len, host)
     }

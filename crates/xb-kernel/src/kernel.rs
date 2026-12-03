@@ -313,6 +313,10 @@ pub(crate) struct SpinState {
     /// While a thread is held on a proof that holds until a time: that
     /// time, in guest nanoseconds (its host wait ends there).
     pub until_ns: Option<u64>,
+    /// The guest's time-stamp counter as the processor last gave it to a
+    /// look, its rate in ticks a second, and the guest time then
+    /// ([`Kernel::tsc_now`]).
+    pub tsc: Option<(u64, u64, u64)>,
     /// When to look again after such a hold ended at its time: the thread
     /// runs the pass that changes something, and is back in its loop soon
     /// after, where nothing else would stop it until the next interrupt.
@@ -340,6 +344,7 @@ const LOOK_AGAIN_NS: u64 = 100_000;
 pub(crate) struct ClockCheck {
     pub thread: usize,
     pub path: Vec<u32>,
+    pub clock: crate::spin::Clock,
     pub until: u64,
 }
 
@@ -1431,12 +1436,20 @@ impl Kernel {
     ///
     /// Only below DISPATCH_LEVEL with interrupts on, where every interrupt,
     /// DPC and thread that could end the loop can still run.
-    pub(crate) fn in_wait_loop(&mut self, p: &mut dyn Platform) -> bool {
+    ///
+    /// `tsc` gives the guest's time-stamp counter and its rate, as
+    /// [`xb_cpu::Cpu::guest_tsc`] does, for a loop that reads it.
+    pub(crate) fn in_wait_loop(
+        &mut self,
+        p: &mut dyn Platform,
+        tsc: &mut dyn FnMut() -> Option<(u64, u64)>,
+    ) -> bool {
         let sampled = std::mem::take(&mut self.spin.sample);
         let regs = self.frame.regs;
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
+        self.spin.tsc = tsc().map(|(t, hz)| (t, hz, self.now()));
         let began = census_on().then(std::time::Instant::now);
         let walk = self.look_here(p);
         if let Some(began) = began {
@@ -1455,12 +1468,14 @@ impl Kernel {
             return false;
         }
         self.spin.until_ns = None;
-        if let Some(until) = self.spin.proof.as_ref().and_then(|p| p.until) {
-            self.clock_proof_made(until);
+        if let Some((clock, until)) =
+            self.spin.proof.as_ref().and_then(|p| Some((p.clock, p.until?)))
+        {
+            self.clock_proof_made(clock, until);
             if !clock_waits_on() {
                 return false;
             }
-            self.spin.until_ns = Some(self.perf_counter_time(until.saturating_add(1)));
+            self.spin.until_ns = Some(self.clock_time(clock, until.saturating_add(1)));
             self.spin.clock_episode = Some(self.now() + CLOCK_EPISODE_NS);
         }
         let now = std::time::Instant::now();
@@ -1486,6 +1501,14 @@ impl Kernel {
     /// a walk can have 2,000 instructions.
     fn look_here(&mut self, p: &mut dyn Platform) -> Result<(), crate::spin::Miss> {
         let walk = self.walk_here(self.spin.proof.as_ref(), p);
+        if census_on() {
+            let c = &mut self.spin.census;
+            match &walk {
+                Ok(None) => c.look_held += 1,
+                Ok(Some(_)) => c.look_proven += 1,
+                Err(m) => *c.look_misses.entry((m.why, m.at)).or_default() += 1,
+            }
+        }
         match walk {
             Ok(None) => Ok(()),
             Ok(proof) => {
@@ -1539,7 +1562,7 @@ impl Kernel {
 
     /// A look proved a loop that holds until clock reading `until`: it is
     /// checked from now on, unless one for the same thread is already.
-    fn clock_proof_made(&mut self, until: u64) {
+    fn clock_proof_made(&mut self, clock: crate::spin::Clock, until: u64) {
         if !census_on() {
             return;
         }
@@ -1548,12 +1571,46 @@ impl Kernel {
             return;
         }
         let path = self.spin.proof.as_ref().map(|p| p.path.clone()).unwrap_or_default();
-        let now = self.perf_counter();
+        let Some(now) = self.clock_now(clock) else { return };
         self.spin.clock_stats.made += 1;
-        let ns = self.perf_counter_time(until.saturating_add(1)).saturating_sub(self.now());
+        let ns = self.clock_time(clock, until.saturating_add(1)).saturating_sub(self.now());
         self.spin.clock_stats.held_ns += ns;
         if now <= until {
-            self.spin.clock = Some(ClockCheck { thread, path, until });
+            self.spin.clock = Some(ClockCheck { thread, path, clock, until });
+        }
+    }
+
+    /// The guest's time-stamp counter now: from the processor's last reading
+    /// ([`SpinState::tsc`]), at its rate. A look reads it anew.
+    pub(crate) fn tsc_now(&self) -> Option<u64> {
+        let (tsc, hz, ns) = self.spin.tsc?;
+        let since = u128::from(self.now().saturating_sub(ns));
+        Some(tsc.wrapping_add((since * u128::from(hz) / 1_000_000_000) as u64))
+    }
+
+    /// A clock's reading now, if the kernel knows it.
+    fn clock_now(&self, clock: crate::spin::Clock) -> Option<u64> {
+        match clock {
+            crate::spin::Clock::Perf => Some(self.perf_counter()),
+            crate::spin::Clock::Tsc => self.tsc_now(),
+        }
+    }
+
+    /// The guest time at which `clock` reads `ticks`, or before: a host
+    /// wait that ends there ends early, never late. The TSC's rate is the
+    /// processor's, which KVM keeps from the host's counter rather than
+    /// from the guest's time: a thousandth of the wait is taken off, and a
+    /// look at the end finds the rest.
+    fn clock_time(&self, clock: crate::spin::Clock, ticks: u64) -> u64 {
+        match clock {
+            crate::spin::Clock::Perf => self.perf_counter_time(ticks),
+            crate::spin::Clock::Tsc => {
+                let (Some(now), Some((_, hz, _))) = (self.tsc_now(), self.spin.tsc) else {
+                    return self.now();
+                };
+                let ns = u128::from(ticks.saturating_sub(now)) * 1_000_000_000 / u128::from(hz);
+                self.now() + u64::try_from(ns - ns / 1000).unwrap_or(u64::MAX)
+            }
         }
     }
 
@@ -1561,7 +1618,7 @@ impl Kernel {
     /// the thread left the loop before it.
     fn clock_check(&mut self) {
         let Some(c) = &self.spin.clock else { return };
-        if self.perf_counter() > c.until {
+        if self.clock_now(c.clock).is_none_or(|t| t > c.until) {
             self.spin.clock_stats.kept += 1;
             self.spin.clock = None;
             return;
@@ -1574,7 +1631,7 @@ impl Kernel {
             && c.path.binary_search(&eip).is_err()
         {
             let early =
-                self.perf_counter_time(c.until.saturating_add(1)).saturating_sub(self.now());
+                self.clock_time(c.clock, c.until.saturating_add(1)).saturating_sub(self.now());
             if self.spin.clock_stats.broken < 20 {
                 log::info!(target: "kernel", "census: clock proof broken: thread left the loop at {eip:08x}, {} us before its time", early / 1000);
             }
@@ -1798,5 +1855,9 @@ impl crate::spin::KernelView for SpinView<'_, '_> {
 
     fn perf_counter(&self) -> u64 {
         self.0.perf_counter()
+    }
+
+    fn tsc(&self) -> Option<u64> {
+        self.0.tsc_now()
     }
 }

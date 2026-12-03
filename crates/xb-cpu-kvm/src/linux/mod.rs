@@ -45,6 +45,9 @@ pub use self::tables::{HIDDEN_GPA, HIDDEN_LEN, SYSTEM_VA, SYSTEM_VA_LEN};
 /// scales `RDTSC` to the same figure).
 const TSC_KHZ: u32 = 733_333;
 
+/// IA32_TIME_STAMP_COUNTER, in the guest's (scaled) units.
+const MSR_IA32_TSC: u32 = 0x10;
+
 /// `KVM_RUN`: `_IO(KVMIO, 0x80)`.
 const KVM_RUN: libc::c_ulong = 0xAE80;
 
@@ -101,6 +104,8 @@ pub struct KvmCpu {
     needs_reset: bool,
     spurious_faults: u32,
     census: Census,
+    /// The rate the vCPU's TSC runs at, when KVM scales it ([`TSC_KHZ`]).
+    tsc_hz: Option<u64>,
 }
 
 // SAFETY: `run` points into a mapping owned by `vcpu`; the value is used from
@@ -248,6 +253,7 @@ impl KvmCpu {
             needs_reset: false,
             spurious_faults: 0,
             census: Census::new(),
+            tsc_hz: tsc.is_ok().then_some(u64::from(TSC_KHZ) * 1000),
         })
     }
 
@@ -1038,9 +1044,15 @@ impl Cpu for KvmCpu {
         }
     }
 
+    fn guest_tsc(&mut self, _bus: &mut dyn Bus) -> Option<(u64, u64)> {
+        // The vCPU's own counter, as its RDTSC reads it (between runs).
+        let hz = self.tsc_hz?;
+        let entry = kvm_bindings::kvm_msr_entry { index: MSR_IA32_TSC, ..Default::default() };
+        let mut msrs = kvm_bindings::Msrs::from_entries(&[entry]).ok()?;
+        (self.vcpu.get_msrs(&mut msrs).ok()? == 1).then(|| (msrs.as_slice()[0].data, hz))
+    }
+
     fn set_tsc(&mut self, tsc: u64) {
-        // IA32_TIME_STAMP_COUNTER, in the guest's (scaled) units.
-        const MSR_IA32_TSC: u32 = 0x10;
         let entry =
             kvm_bindings::kvm_msr_entry { index: MSR_IA32_TSC, data: tsc, ..Default::default() };
         match kvm_bindings::Msrs::from_entries(&[entry]) {
