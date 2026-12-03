@@ -261,6 +261,109 @@ mod compiled {
         );
     }
 
+    /// A single's bits for SSE tests: NaNs quiet and signalling, either
+    /// infinity, zeros, denormals and ordinary values.
+    fn sse_value(rng: &mut Rng) -> u32 {
+        let sign = rng.next() & 0x8000_0000;
+        sign | match rng.next() % 9 {
+            0 => 0x7FC0_0000 | (rng.next() & 0x003F_FFFF),
+            1 => 0x7F80_0001 | (rng.next() & 0x001F_FFFF),
+            2 => 0x7F80_0000,
+            3 => 0,
+            4 => 1 + (rng.next() & 0x007F_FFFE),
+            // Just above the denormals, where products and differences fall below.
+            5 => 0x0080_0000 | (rng.next() & 0x00FF_FFFF),
+            6 => 0x3F80_0000 | (rng.next() & 0x007F_FFFF),
+            _ => rng.next() & 0x7F7F_FFFF,
+        }
+    }
+
+    /// The SSE forms host code makes, from XMM registers and memory full
+    /// of special values, with MXCSR's FTZ on and off, and memory operands
+    /// that are misaligned, cross a page or cannot be written.
+    #[test]
+    fn sse_forms_leave_what_the_interpreter_leaves() {
+        let mut rng = Rng(0x55E5);
+        let forms: &[&[u8]] = &[
+            &[0x0F, 0x28, 0xC1],       // movaps xmm0,xmm1
+            &[0x0F, 0x28, 0x03],       // movaps xmm0,[ebx]
+            &[0x0F, 0x10, 0x03],       // movups xmm0,[ebx]
+            &[0x0F, 0x29, 0x0B],       // movaps [ebx],xmm1
+            &[0x0F, 0x29, 0xC8],       // movaps xmm0,xmm1 (29 form)
+            &[0x0F, 0x11, 0x0B],       // movups [ebx],xmm1
+            &[0x0F, 0x2B, 0x0B],       // movntps [ebx],xmm1
+            &[0xF3, 0x0F, 0x10, 0xC1], // movss xmm0,xmm1
+            &[0xF3, 0x0F, 0x10, 0x03], // movss xmm0,[ebx]
+            &[0xF3, 0x0F, 0x11, 0x0B], // movss [ebx],xmm1
+            &[0xF3, 0x0F, 0x11, 0xC8], // movss xmm0,xmm1 (11 form)
+            &[0x0F, 0x12, 0x03],       // movlps xmm0,[ebx]
+            &[0x0F, 0x16, 0x03],       // movhps xmm0,[ebx]
+            &[0x0F, 0x13, 0x0B],       // movlps [ebx],xmm1
+            &[0x0F, 0x17, 0x0B],       // movhps [ebx],xmm1
+            &[0x0F, 0xC6, 0xC1, 0x1B], // shufps xmm0,xmm1,0x1b
+            &[0x0F, 0xC6, 0xC0, 0xE4], // shufps xmm0,xmm0,0xe4
+            &[0x0F, 0xC6, 0x03, 0x8D], // shufps xmm0,[ebx],0x8d
+            &[0x0F, 0x58, 0xC1],       // addps xmm0,xmm1
+            &[0x0F, 0x58, 0x03],       // addps xmm0,[ebx]
+            &[0x0F, 0x5C, 0xC1],       // subps xmm0,xmm1
+            &[0x0F, 0x59, 0xC1],       // mulps xmm0,xmm1
+            &[0x0F, 0x59, 0x03],       // mulps xmm0,[ebx]
+            &[0x0F, 0x5E, 0xC1],       // divps xmm0,xmm1
+            &[0xF3, 0x0F, 0x58, 0xC1], // addss xmm0,xmm1
+            &[0xF3, 0x0F, 0x59, 0x03], // mulss xmm0,[ebx]
+            &[0xF3, 0x0F, 0x5C, 0xC1], // subss xmm0,xmm1
+            &[0xF3, 0x0F, 0x5E, 0x03], // divss xmm0,[ebx]
+            &[0x0F, 0x54, 0xC1],       // andps xmm0,xmm1
+            &[0x0F, 0x55, 0x03],       // andnps xmm0,[ebx]
+            &[0x0F, 0x56, 0xC1],       // orps xmm0,xmm1
+            &[0x0F, 0x57, 0xC0],       // xorps xmm0,xmm0
+            &[0x0F, 0x14, 0xC1],       // unpcklps xmm0,xmm1
+            &[0x0F, 0x15, 0x03],       // unpckhps xmm0,[ebx]
+            // Two in a row, the second reading the first's result.
+            &[0x0F, 0x59, 0xC1, 0x0F, 0x58, 0xC0],
+        ];
+        for bytes in forms {
+            for round in 0..300 {
+                let mut gpr: [u32; 8] = std::array::from_fn(|_| rng.next());
+                gpr[3] = match round % 10 {
+                    6 => DATA + (rng.next() & 0x7F0) + 4 * (1 + (rng.next() % 3)),
+                    7 => DATA + 0xFF8 + (rng.next() & 7),
+                    8 => READ_ONLY + (rng.next() & 0x7F0),
+                    9 => UNMAPPED + (rng.next() & 0x7F0),
+                    _ => DATA + (rng.next() & 0x7F0),
+                };
+                gpr[4] = STACK + 0x1000;
+                let mut fx = xb_cpu::FxState::new().0;
+                let mxcsr: u32 = 0x1F80 | if round % 3 == 0 { 0x8000 } else { 0 };
+                fx[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+                for k in 0..32 {
+                    let at = 160 + 4 * k;
+                    fx[at..at + 4].copy_from_slice(&sse_value(&mut rng).to_le_bytes());
+                }
+                let mut data = Vec::with_capacity(0x1000);
+                for _ in 0..0x400 {
+                    data.extend_from_slice(&sse_value(&mut rng).to_le_bytes());
+                }
+                let st = State { gpr, eflags: 0x2, data, stack: vec![0; 0x2000], fx };
+                let (want, _) = run(bytes, &st, 0);
+                let (got, _) = run(bytes, &st, 1);
+                let diff: Vec<(usize, u8, u8)> = (0..512)
+                    .filter(|&k| want.6[k] != got.6[k])
+                    .map(|k| (k, want.6[k], got.6[k]))
+                    .collect();
+                assert!(
+                    want == got,
+                    "{bytes:02x?} ebx {:#x} mxcsr {mxcsr:#x}: interpreted {:?} eip {:#x}, compiled {:?} eip {:#x}; fx (offset, interpreted, compiled) {diff:02x?}",
+                    gpr[3],
+                    want.0,
+                    want.2,
+                    got.0,
+                    got.2
+                );
+            }
+        }
+    }
+
     /// `MOVS` and `STOS` of each size, with and without `REP`, from
     /// pointers into RAM: copies that overlap either way, counts beyond
     /// what generated code runs at once, the direction flag set, and runs

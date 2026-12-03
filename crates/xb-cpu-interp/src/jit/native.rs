@@ -19,6 +19,10 @@
 //!   ([`Gen::x87`]): loads, stores, arithmetic, compares and the stack, on
 //!   the registers' doubles. What is rare (an empty or full register, a
 //!   divisor of zero, a NaN out of numbers) is the interpreter's.
+//! * **NEON instructions for SSE** ([`Gen::sse`]): moves, shuffles, bitwise
+//!   operations and single-precision arithmetic on the XMM registers, with
+//!   `simd`'s NaN rules and MXCSR's FTZ applied lane by lane after the
+//!   host's operation.
 //! * **A loop for `MOVS` and `STOS`**, with or without `REP`
 //!   ([`Gen::string`]): the elements whose accesses are made in place, up
 //!   to [`STRING_RUN`] at a time; the handler takes the rest.
@@ -146,6 +150,9 @@ struct Off {
     /// The x87 control and status words.
     fcw: u32,
     fsw: u32,
+    /// The XMM registers and MXCSR.
+    xmm: u32,
+    mxcsr: u32,
     /// [`State::chain`], [`State::trap_lo`], [`State::trap_hi`],
     /// [`State::cur`] and `Mem::seen`.
     chain: u32,
@@ -175,6 +182,8 @@ impl Off {
             valid: o(offset_of!(InterpCpu, fpu.valid)),
             fcw: o(offset_of!(InterpCpu, fpu.fcw)),
             fsw: o(offset_of!(InterpCpu, fpu.fsw)),
+            xmm: o(offset_of!(InterpCpu, xmm)),
+            mxcsr: o(offset_of!(InterpCpu, mxcsr)),
             tmp: o(offset_of!(InterpCpu, jit.tmp)),
             chain: o(offset_of!(InterpCpu, jit.chain)),
             trap_lo: o(offset_of!(InterpCpu, jit.trap_lo)),
@@ -200,6 +209,9 @@ impl Off {
             && self.top < 16384
             && self.valid < 4096
             && [self.fcw, self.fsw].into_iter().all(|v| v.is_multiple_of(2) && v < 8192)
+            // The XMM registers' addresses with `add` (12-bit immediate).
+            && self.xmm + 16 * 8 <= 4096
+            && word(self.mxcsr)
             && [self.tmp, self.chain, self.trap_hi, self.seen]
                 .into_iter()
                 .all(|v| v.is_multiple_of(8) && v + 16 < 32768)
@@ -706,6 +718,50 @@ fn gpr32(r: Register) -> Option<u8> {
         .then(|| (n - Register::EAX as u32) as u8)
 }
 
+/// An XMM register operand's number, 0-7.
+fn xmm_reg(r: Register) -> Option<u8> {
+    let n = r as u32;
+    (Register::XMM0 as u32..=Register::XMM7 as u32)
+        .contains(&n)
+        .then(|| (n - Register::XMM0 as u32) as u8)
+}
+
+/// The NEON words of SSE arithmetic as `simd`'s `fop` does it, lane by
+/// lane, `v2 = v0 OP v1`: the operation, then a NaN result becomes the
+/// default NaN, then a NaN in `b` becomes `b` quieted, then a NaN in `a`
+/// becomes `a` quieted (`a` wins). Uses `v3` to `v6`.
+const SSE_NAN_RULES: [u32; 12] = [
+    0x4E22_E443, // fcmeq v3.4s, v2.4s, v2.4s
+    0x4F07_67E4, // movi v4.4s, #0xff, lsl #24
+    0x4F06_5404, // orr v4.4s, #0xc0, lsl #16: 0xffc00000
+    0x6EE3_1C82, // bif v2.16b, v4.16b, v3.16b
+    0x4EA1_1C25, // mov v5.16b, v1.16b
+    0x4F02_5405, // orr v5.4s, #0x40, lsl #16
+    0x4E21_E426, // fcmeq v6.4s, v1.4s, v1.4s
+    0x6EE6_1CA2, // bif v2.16b, v5.16b, v6.16b
+    0x4EA0_1C05, // mov v5.16b, v0.16b
+    0x4F02_5405, // orr v5.4s, #0x40, lsl #16
+    0x4E20_E406, // fcmeq v6.4s, v0.4s, v0.4s
+    0x6EE6_1CA2, // bif v2.16b, v5.16b, v6.16b
+];
+
+/// MXCSR's FTZ on `v2`, as `simd`'s `ftz` does it: a denormal lane keeps
+/// only its sign. Uses `v3` to `v5`.
+const SSE_FTZ: [u32; 12] = [
+    0x4F03_67E3, // movi v3.4s, #0x7f, lsl #24
+    0x4F04_5403, // orr v3.4s, #0x80, lsl #16: 0x7f800000
+    0x4E23_1C44, // and v4.16b, v2.16b, v3.16b
+    0x4EA0_9884, // cmeq v4.4s, v4.4s, #0
+    0x6F07_67E3, // mvni v3.4s, #0xff, lsl #24
+    0x6F04_5403, // bic v3.4s, #0x80, lsl #16: 0x007fffff
+    0x4E23_1C45, // and v5.16b, v2.16b, v3.16b
+    0x4EA5_8CA5, // cmtst v5.4s, v5.4s, v5.4s
+    0x4E25_1C84, // and v4.16b, v4.16b, v5.16b
+    0x4F04_6403, // movi v3.4s, #0x80, lsl #24
+    0x4E23_1C45, // and v5.16b, v2.16b, v3.16b
+    0x6EA4_1CA2, // bit v2.16b, v5.16b, v4.16b
+];
+
 /// An MMX register operand's number, 0-7.
 fn mm_reg(r: Register) -> Option<u8> {
     let n = r as u32;
@@ -978,6 +1034,262 @@ impl Gen<'_> {
             _ => self.a.str_w_idx(2, RAM, 12),
         }
         slow
+    }
+
+    /// `x10` = the address of XMM register `r`.
+    fn xmm_addr(&mut self, r: u8) {
+        let off = self.o.xmm + 16 * u32::from(r);
+        self.a.word(0x9100_0000 | off << 10 | 19 << 5 | 10); // add x10, x19, #off
+    }
+
+    /// `qV` = XMM register `r`.
+    fn xmm_load(&mut self, v: u32, r: u8) {
+        self.xmm_addr(r);
+        self.a.word(0x3DC0_0000 | 10 << 5 | v); // ldr qV, [x10]
+    }
+
+    /// XMM register `r` = `qV`.
+    fn xmm_store(&mut self, v: u32, r: u8) {
+        self.xmm_addr(r);
+        self.a.word(0x3D80_0000 | 10 << 5 | v); // str qV, [x10]
+    }
+
+    /// The physical address of a `bytes`-byte access at `w1` in `x12`, for
+    /// an access made in place (`translate`'s checks; for a store, also no
+    /// restriction and no decoded code), and for `aligned` an address that
+    /// is a multiple of 16. Pushes the branches for anything else.
+    fn in_place(&mut self, bytes: u32, write: bool, aligned: bool, slow: &mut Vec<usize>) {
+        if aligned {
+            self.a.word(0x7200_0C3F); // tst w1, #0xf
+            slow.push(self.a.b_cond(1)); // b.ne
+        }
+        slow.extend(self.translate(if write { PTE_WRITE } else { PTE_READ }, bytes));
+        if write {
+            slow.push(self.a.cbnz_w(13));
+            self.a.ldrb_idx(13, CODE, 12);
+            slow.push(self.a.cbnz_w(13));
+        } else {
+            // Closed (2) stops a load; read-only (1) does not.
+            slow.push(self.a.tbnz_w(13, 1));
+        }
+        self.a.add_x_lsl12(12, 9, 12);
+    }
+
+    /// The SSE forms of moves, shuffles and arithmetic on XMM registers,
+    /// each as its `simd` handler does it. Everything is read before
+    /// anything is written; an access that is not made in place (or a
+    /// misaligned one, where the form needs alignment) runs the handler
+    /// instead. False (nothing emitted) for the other forms.
+    #[expect(clippy::too_many_lines, reason = "one table of forms")]
+    fn sse(&mut self, i: u32, u: &Uop) -> bool {
+        let ins = &u.ins;
+        let code = ins.code();
+        let mem = (0..ins.op_count()).any(|k| ins.op_kind(k) == OpKind::Memory);
+        let ea = if mem {
+            match ea_of(ins) {
+                Some(ea) => Some(ea),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        let reg = |k: u32| {
+            (ins.op_kind(k) == OpKind::Register).then(|| xmm_reg(ins.op_register(k))).flatten()
+        };
+        enum Form {
+            /// A whole register from a register or memory (aligned or not).
+            In128(bool),
+            /// A whole register to memory.
+            Out128(bool),
+            MovssIn,
+            MovssOut,
+            /// MOVLPS (0) or MOVHPS (1) from or to memory.
+            HalfIn(u32),
+            HalfOut(u32),
+            Shufps(u32),
+            /// The operation's word; scalar (lane 0 only) or packed.
+            Arith(u32, bool),
+            /// A bitwise or interleaving word, `v2 = v0 OP v1`.
+            Bits(u32),
+        }
+        let form = match code {
+            C::Movaps_xmm_xmmm128 => Form::In128(true),
+            C::Movups_xmm_xmmm128 => Form::In128(false),
+            C::Movaps_xmmm128_xmm | C::Movntps_m128_xmm => Form::Out128(true),
+            C::Movups_xmmm128_xmm => Form::Out128(false),
+            C::Movss_xmm_xmmm32 => Form::MovssIn,
+            C::Movss_xmmm32_xmm => Form::MovssOut,
+            C::Movlps_xmm_m64 => Form::HalfIn(0),
+            C::Movhps_xmm_m64 => Form::HalfIn(1),
+            C::Movlps_m64_xmm => Form::HalfOut(0),
+            C::Movhps_m64_xmm => Form::HalfOut(1),
+            C::Shufps_xmm_xmmm128_imm8 => Form::Shufps(u32::from(ins.immediate8())),
+            C::Addps_xmm_xmmm128 => Form::Arith(0x4E21_D402, false),
+            C::Subps_xmm_xmmm128 => Form::Arith(0x4EA1_D402, false),
+            C::Mulps_xmm_xmmm128 => Form::Arith(0x6E21_DC02, false),
+            C::Divps_xmm_xmmm128 => Form::Arith(0x6E21_FC02, false),
+            C::Addss_xmm_xmmm32 => Form::Arith(0x4E21_D402, true),
+            C::Subss_xmm_xmmm32 => Form::Arith(0x4EA1_D402, true),
+            C::Mulss_xmm_xmmm32 => Form::Arith(0x6E21_DC02, true),
+            C::Divss_xmm_xmmm32 => Form::Arith(0x6E21_FC02, true),
+            C::Andps_xmm_xmmm128 => Form::Bits(0x4E21_1C02),
+            C::Andnps_xmm_xmmm128 => Form::Bits(0x4E60_1C22),
+            C::Orps_xmm_xmmm128 => Form::Bits(0x4EA1_1C02),
+            C::Xorps_xmm_xmmm128 => Form::Bits(0x6E21_1C02),
+            C::Unpcklps_xmm_xmmm128 => Form::Bits(0x4E81_3802),
+            C::Unpckhps_xmm_xmmm128 => Form::Bits(0x4E81_7802),
+            _ => return false,
+        };
+        // The register operands this form needs, all XMM.
+        let d = match &form {
+            Form::Out128(_) | Form::MovssOut | Form::HalfOut(_) => reg(1),
+            _ => reg(0),
+        };
+        let Some(d) = d else { return false };
+        let src = if mem { None } else { reg(1) };
+        if !mem && src.is_none() && !matches!(form, Form::Out128(_) | Form::MovssOut) {
+            return false;
+        }
+        let out_reg = if mem { None } else { reg(0) };
+        let mut slow = Vec::new();
+        // `v1` = the source operand: a register, or 16, 8 or 4 bytes.
+        let source = |g: &mut Self, slow: &mut Vec<usize>, scalar: bool| match (src, ea) {
+            (Some(s), _) => g.xmm_load(1, s),
+            (None, Some(ea)) => {
+                g.addr(&ea, 1);
+                if scalar {
+                    slow.extend(g.load_in_place(32));
+                    g.a.word(0x1E27_0001); // fmov s1, w0
+                } else {
+                    g.in_place(16, false, true, slow);
+                    g.a.word(0x3CE0_6800 | 12 << 16 | RAM << 5 | 1); // ldr q1, [x23, x12]
+                }
+            }
+            (None, None) => unreachable!("an SSE source is a register or memory"),
+        };
+        match form {
+            Form::In128(aligned) => {
+                match (src, ea) {
+                    (Some(s), _) => self.xmm_load(1, s),
+                    (None, Some(ea)) => {
+                        self.addr(&ea, 1);
+                        self.in_place(16, false, aligned, &mut slow);
+                        self.a.word(0x3CE0_6800 | 12 << 16 | RAM << 5 | 1);
+                    }
+                    (None, None) => return false,
+                }
+                self.xmm_store(1, d);
+            }
+            Form::Out128(aligned) => match (out_reg, ea) {
+                (Some(r), _) => {
+                    self.xmm_load(1, d);
+                    self.xmm_store(1, r);
+                }
+                (None, Some(ea)) => {
+                    self.xmm_load(0, d);
+                    self.addr(&ea, 1);
+                    self.in_place(16, true, aligned, &mut slow);
+                    self.a.word(0x3CA0_6800 | 12 << 16 | RAM << 5); // str q0, [x23, x12]
+                }
+                (None, None) => return false,
+            },
+            Form::MovssIn => {
+                if let Some(ea) = ea {
+                    self.addr(&ea, 1);
+                    slow.extend(self.load_in_place(32));
+                    self.a.word(0x1E27_0000); // fmov s0, w0: the other lanes 0
+                } else {
+                    let Some(s) = src else { return false };
+                    self.xmm_load(0, d);
+                    self.xmm_load(1, s);
+                    self.a.word(0x6E04_0420); // mov v0.s[0], v1.s[0]
+                }
+                self.xmm_store(0, d);
+            }
+            Form::MovssOut => match (out_reg, ea) {
+                (Some(r), _) => {
+                    self.xmm_load(0, r);
+                    self.xmm_load(1, d);
+                    self.a.word(0x6E04_0420);
+                    self.xmm_store(0, r);
+                }
+                (None, Some(ea)) => {
+                    self.xmm_load(0, d);
+                    self.a.word(0x1E26_0002); // fmov w2, s0
+                    self.addr(&ea, 1);
+                    slow.extend(self.store_in_place(32));
+                }
+                (None, None) => return false,
+            },
+            Form::HalfIn(h) => {
+                let Some(ea) = ea else { return false };
+                self.addr(&ea, 1);
+                self.in_place(8, false, false, &mut slow);
+                self.a.word(0xFC60_6800 | 12 << 16 | RAM << 5 | 1); // ldr d1, [x23, x12]
+                self.xmm_load(0, d);
+                self.a.word(0x6E08_0420 | h << 20); // mov v0.d[h], v1.d[0]
+                self.xmm_store(0, d);
+            }
+            Form::HalfOut(h) => {
+                let Some(ea) = ea else { return false };
+                self.xmm_load(0, d);
+                if h == 1 {
+                    self.a.word(0x6E08_4400); // mov v0.d[0], v0.d[1]
+                }
+                self.addr(&ea, 1);
+                self.in_place(8, true, false, &mut slow);
+                self.a.word(0xFC20_6800 | 12 << 16 | RAM << 5); // str d0, [x23, x12]
+            }
+            Form::Shufps(imm) => {
+                source(self, &mut slow, false);
+                self.xmm_load(0, d);
+                for k in 0..4u32 {
+                    let from = if k < 2 { 0 } else { 1 };
+                    let j = (imm >> (2 * k)) & 3;
+                    // mov v2.s[k], vFrom.s[j]
+                    self.a.word(0x6E00_0400 | (k << 3 | 4) << 16 | (j << 2) << 11 | from << 5 | 2);
+                }
+                self.xmm_store(2, d);
+            }
+            Form::Arith(op, scalar) => {
+                source(self, &mut slow, scalar);
+                self.xmm_load(0, d);
+                self.a.word(op);
+                for w in SSE_NAN_RULES {
+                    self.a.word(w);
+                }
+                self.a.ldr_w(9, 19, self.o.mxcsr);
+                let no_ftz = self.a.tbz_w(9, 15);
+                for w in SSE_FTZ {
+                    self.a.word(w);
+                }
+                let here = self.a.pos();
+                self.a.patch(no_ftz, here);
+                if scalar {
+                    self.a.word(0x6E04_0440); // mov v0.s[0], v2.s[0]
+                    self.xmm_store(0, d);
+                } else {
+                    self.xmm_store(2, d);
+                }
+            }
+            Form::Bits(op) => {
+                source(self, &mut slow, false);
+                self.xmm_load(0, d);
+                self.a.word(op);
+                self.xmm_store(2, d);
+            }
+        }
+        if !slow.is_empty() {
+            let over = self.a.b();
+            let here = self.a.pos();
+            for at in slow {
+                self.a.patch(at, here);
+            }
+            self.handler(i);
+            let here = self.a.pos();
+            self.a.patch(over, here);
+        }
+        true
     }
 
     /// `MOVS` and `STOS`, with or without `REP`, as `exec`'s `string`
@@ -1974,7 +2286,7 @@ impl Gen<'_> {
             return true;
         }
         if !u.fast {
-            if !self.mmx(i, u) {
+            if !self.mmx(i, u) && !self.sse(i, u) {
                 self.handler(i);
             }
             return true;

@@ -19,9 +19,10 @@ hardware virtualization and makes no assumption about the host's page size.
   (`src/simd.rs`), and the arithmetic flags computed when read
   (`src/flags.rs`).
 - The code generator (`src/jit/`): AArch64 code for blocks that have run a
-  few times, NEON for the MMX forms, double-precision instructions for the
-  common x87 forms, a loop for string moves and stores, and a dispatcher through which one
-  compiled block goes straight on to the next.
+  few times, NEON for the MMX forms and the SSE forms titles use most,
+  double-precision instructions for the common x87 forms, a loop for string
+  moves and stores, and a dispatcher through which one compiled block goes
+  straight on to the next.
 
 ## Invariants
 
