@@ -195,6 +195,7 @@ fn reading(kernel: &dyn KernelView, clock: Clock) -> Option<u64> {
 }
 
 /// The exports the walk takes, by ordinal.
+const KE_DELAY_EXECUTION_THREAD: u32 = 99;
 const KE_QUERY_PERFORMANCE_COUNTER: u32 = 126;
 const NT_RELEASE_MUTANT: u32 = 221;
 const NT_WAIT_FOR_SINGLE_OBJECT: u32 = 233;
@@ -1638,7 +1639,7 @@ impl<'a> Walk<'a> {
             let ret = self.pop()?;
             let args = match ordinal {
                 NT_RELEASE_MUTANT => 8,
-                NT_WAIT_FOR_SINGLE_OBJECT => 12,
+                NT_WAIT_FOR_SINGLE_OBJECT | KE_DELAY_EXECUTION_THREAD => 12,
                 _ => 16,
             };
             self.r[reg::ESP] = self.r[reg::ESP].wrapping_add(args);
@@ -1743,6 +1744,28 @@ impl<'a> Walk<'a> {
                 if previous != 0 {
                     self.store(previous, 4, old as u32)?;
                 }
+                Ok(Some(0))
+            }
+            KE_DELAY_EXECUTION_THREAD => {
+                // KeDelayExecutionThread(WaitMode, Alertable, Interval) with
+                // an interval of zero (Sleep(0)): `ke.rs` returns at once,
+                // having given the rest of the slice to a ready thread. With
+                // none ready it does nothing, as a yield ([`Walk::yields`]).
+                let (alertable, interval) = (arg(self, 1)?, arg(self, 2)?);
+                if interval == 0
+                    || !self.env.alone
+                    || self.load(interval, 4)? != 0
+                    || self.load(interval.wrapping_add(4), 4)? != 0
+                {
+                    return Err(no);
+                }
+                if alertable & 0xFF != 0 {
+                    if self.env.kernel.apc_pending() {
+                        return Err(no);
+                    }
+                    self.alertable = true;
+                }
+                self.yields = true;
                 Ok(Some(0))
             }
             _ => Ok(None),
@@ -2894,6 +2917,26 @@ mod tests {
         m.w32(DATA, 50_000);
         m.w32(0x8008, 12_345); // an older reading
         m
+    }
+
+    #[test]
+    fn a_loop_that_sleeps_for_no_time_is_a_yield() {
+        // top: push DATA; push 0; push 1; call [DATA+8]; cmp [DATA+16], 0;
+        // je top; hlt: Sleep(0) until a flag is set.
+        let mut c = vec![0x68];
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x6A, 0x00, 0x6A, 0x01, 0xFF, 0x15]);
+        c.extend((DATA + 8).to_le_bytes());
+        c.extend([0x83, 0x3D]);
+        c.extend((DATA + 16).to_le_bytes());
+        c.extend([0x00, 0x74, 0xE8, 0xF4]);
+        let m = Mem::new(&c);
+        m.w32(DATA + 8, 0x3_0000 + KE_DELAY_EXECUTION_THREAD);
+        assert!(m.proves(&regs_at(CODE)), "an interval of zero, nothing else ready");
+        // A real delay is a wait of the kernel's: no proof.
+        m.w32(DATA, (-10_000i32) as u32);
+        m.w32(DATA + 4, u32::MAX);
+        assert!(!m.proves(&regs_at(CODE)));
     }
 
     #[test]

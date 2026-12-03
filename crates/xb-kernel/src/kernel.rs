@@ -317,6 +317,8 @@ pub(crate) struct SpinState {
     /// look, its rate in ticks a second, and the guest time then
     /// ([`Kernel::tsc_now`]).
     pub tsc: Option<(u64, u64, u64)>,
+    /// No look before this guest time ([`MISS_AGAIN_NS`]).
+    pub look_after: Option<u64>,
     /// When to look again after such a hold ended at its time: the thread
     /// runs the pass that changes something, and is back in its loop soon
     /// after, where nothing else would stop it until the next interrupt.
@@ -336,6 +338,13 @@ const CLOCK_EPISODE_NS: u64 = 10_000_000;
 /// How long after a hold that ended at its time the CPU is stopped to look
 /// again ([`SpinState::look_due`]), in guest nanoseconds.
 const LOOK_AGAIN_NS: u64 = 100_000;
+
+/// While such looks go on, how long after one that found no proof the next
+/// may be, in guest nanoseconds: a loop that keeps the clock's last reading
+/// in a variable needs a pass of its own before it is proven again, and a
+/// thread that comes back to its loop's start several times a pass would
+/// otherwise be looked at each time (Fuzion Frenzy).
+const MISS_AGAIN_NS: u64 = 50_000;
 
 /// A wait loop's proof that holds until a reading of the clock, made by a
 /// look: until then the thread does not leave the loop, as its proof says.
@@ -363,12 +372,12 @@ pub(crate) struct ClockStats {
     pub broken: u32,
 }
 
-/// Whether a proof that holds until a time lets the host wait
-/// (`XBEMU_WAIT_CLOCK=on`); off, such proofs are only checked (with the
-/// census).
+/// Whether a proof that holds until a time lets the host wait; with
+/// `XBEMU_WAIT_CLOCK=off` (to compare) such proofs are only checked (with
+/// the census).
 fn clock_waits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("XBEMU_WAIT_CLOCK").is_some_and(|v| v == "on"))
+    *ON.get_or_init(|| std::env::var_os("XBEMU_WAIT_CLOCK").is_none_or(|v| v != "off"))
 }
 
 /// Whether the census runs (`XBEMU_CENSUS=1`).
@@ -1449,6 +1458,9 @@ impl Kernel {
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
+        if self.spin.look_after.is_some_and(|t| self.now() < t) {
+            return false;
+        }
         self.spin.tsc = tsc().map(|(t, hz)| (t, hz, self.now()));
         let began = census_on().then(std::time::Instant::now);
         let walk = self.look_here(p);
@@ -1458,6 +1470,7 @@ impl Kernel {
         }
         if let Err(miss) = walk {
             if self.spin.clock_episode.is_some_and(|e| self.now() < e) {
+                self.spin.look_after = Some(self.now() + MISS_AGAIN_NS);
                 self.spin.look_due = Some(self.now() + LOOK_AGAIN_NS);
                 self.clock_arm();
             }
