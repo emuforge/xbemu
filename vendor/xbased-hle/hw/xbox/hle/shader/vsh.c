@@ -414,6 +414,66 @@ static void wk_write(const Nv2aVshOperation *o, const WKind *v, WKind (*t)[4])
     }
 }
 
+/* What a register component holds, as far as the depth goes: a product with
+ * c[58].z (0 when the viewport's z scale is), that plus c[59].z (then
+ * c[59].z itself), or anything else */
+enum { ZK_OTHER, ZK_Z58, ZK_C59 };
+
+static uint8_t zk_in(const Nv2aVshInput *in, unsigned c, const uint8_t (*t)[4])
+{
+    const unsigned s = in->swizzle[c] & 3;
+    if (in->type == NV2ART_CONTEXT && !in->is_relative && s == 2) {
+        return in->index == 58 ? ZK_Z58 : in->index == 59 && !in->is_negated ? ZK_C59 : ZK_OTHER;
+    }
+    if (in->type == NV2ART_TEMPORARY && in->index <= 12 && !in->is_negated) {
+        return t[in->index][s];
+    }
+    if (in->type == NV2ART_TEMPORARY && in->index <= 12) {
+        return t[in->index][s] == ZK_Z58 ? ZK_Z58 : ZK_OTHER;     /* (-0 is 0) */
+    }
+    return ZK_OTHER;
+}
+
+static uint8_t zk_op(const Nv2aVshOperation *o, unsigned c, const uint8_t (*t)[4])
+{
+    const uint8_t a = zk_in(&o->inputs[0], c, t), b = zk_in(&o->inputs[1], c, t);
+    switch (o->opcode) {
+    case NV2AOP_MOV:
+        return a;
+    case NV2AOP_MUL:
+        return a == ZK_Z58 || b == ZK_Z58 ? ZK_Z58 : ZK_OTHER;
+    case NV2AOP_MAD: {
+        const uint8_t k = zk_in(&o->inputs[2], c, t);
+        return a == ZK_Z58 || b == ZK_Z58 ? (k == ZK_C59 || k == ZK_Z58 ? k : ZK_OTHER) : ZK_OTHER;
+    }
+    case NV2AOP_ADD:
+        return a == ZK_Z58 ? (b == ZK_C59 || b == ZK_Z58 ? b : ZK_OTHER) :
+               b == ZK_Z58 && a == ZK_C59 ? ZK_C59 : ZK_OTHER;
+    default:
+        return ZK_OTHER;
+    }
+}
+
+static void zk_write(const Nv2aVshOperation *o, const uint8_t *v, uint8_t (*t)[4])
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Nv2aVshOutput *out = &o->outputs[i];
+        unsigned r;
+        if (out->type == NV2ART_TEMPORARY && out->index <= 12) {
+            r = out->index;
+        } else if (out->type == NV2ART_OUTPUT && (out->index & 15) == 0) {
+            r = 12;
+        } else {
+            continue;
+        }
+        for (unsigned c = 0; c < 4; c++) {
+            if (out->writemask & (8u >> c)) {
+                t[r][c] = v[c];
+            }
+        }
+    }
+}
+
 bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
 {
     bool any = false;
@@ -423,10 +483,13 @@ bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
     u->inputs = 0;
     u->wpos = -1;
     u->wdep = HLE_VSH_WDEP_MORE;
+    u->zvp = false;
     WKind t[13][4];
+    uint8_t zt[13][4];
     for (unsigned i = 0; i < 13; i++) {
         for (unsigned c = 0; c < 4; c++) {
             t[i][c] = (WKind){ 0, -1 };     /* registers start at 0, oPos at (0, 0, 0, 1) */
+            zt[i][c] = ZK_OTHER;
         }
     }
     for (unsigned s = 0; s < nslots && s < HLE_VSH_MAX_SLOTS; s++) {
@@ -437,17 +500,22 @@ bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
         }
         /* both operations read before either writes */
         WKind wm[4], wi[4];
+        uint8_t zm[4], zi[4];
         for (unsigned c = 0; c < 4; c++) {
             wm[c] = st.mac.opcode != NV2AOP_NOP ? wk_op(&st.mac, c, (const WKind (*)[4])t) : k_wmore;
             wi[c] = st.ilu.opcode != NV2AOP_NOP ? wk_op(&st.ilu, c, (const WKind (*)[4])t) : k_wmore;
+            zm[c] = st.mac.opcode != NV2AOP_NOP ? zk_op(&st.mac, c, (const uint8_t (*)[4])zt) : ZK_OTHER;
+            zi[c] = ZK_OTHER;               /* (the ILU's results: no viewport depth) */
         }
         if (st.mac.opcode != NV2AOP_NOP) {
             use_op(&st.mac, u, &any);
             wk_write(&st.mac, wm, t);
+            zk_write(&st.mac, zm, zt);
         }
         if (st.ilu.opcode != NV2AOP_NOP) {
             use_op(&st.ilu, u, &any);
             wk_write(&st.ilu, wi, t);
+            zk_write(&st.ilu, zi, zt);
         }
         if (st.is_final) {
             break;
@@ -455,6 +523,7 @@ bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
     }
     u->wpos = t[12][3].dp4;     /* R12 is oPos */
     u->wdep = t[12][3].dp4 >= 0 ? 0 : t[12][3].dep;
+    u->zvp = zt[12][2] == ZK_C59;
     return true;
 }
 

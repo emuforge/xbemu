@@ -58,6 +58,9 @@ typedef struct HleVshUse {
                                    z 0 the positions have no perspective (pb/pbdraw.c flat2d) */
     uint8_t wdep;               /* wpos -1: what else oPos.w depends on, HLE_VSH_WDEP_* bits
                                    (0: constants alone) */
+    bool zvp;                   /* oPos.z is a product with c[58].z plus c[59].z (the XDK's
+                                   viewport transform): with c[58].z 0 every vertex's depth
+                                   is c[59].z (a viewport of MinZ = MaxZ) */
 } HleVshUse;
 #define HLE_VSH_WDEP_V0W  1u    /* the position's w (D3D's pre-transformed vertices: 1 / rhw) */
 #define HLE_VSH_WDEP_MORE 2u    /* any other vertex input, or an operation not followed */

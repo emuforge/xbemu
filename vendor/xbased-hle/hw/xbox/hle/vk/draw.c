@@ -5888,9 +5888,13 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * them instead of clipping the primitive (MechAssault 2's sky, drawn past
      * the far plane, was black): the rasterizer's depth clamp */
     bool zclamp = ds && s->rs[RS_ZENABLE] != 0 && s->zclamp;
+    /* a program's single depth (c->zconst): the depth range's, its z clips
+     * nothing (not with a depth offset, which goes on top of it) */
+    const bool zconst = prog && ds && s->rs[RS_ZENABLE] != 0 && !wbuf && c->zconst >= 0.0f &&
+                        !s->rs[RS_SOLIDOFFSETENABLE];
     if (prog) {
         k.vk.wbuf = wbuf;
-        k.vk.zfree = !ds || s->rs[RS_ZENABLE] == 0;
+        k.vk.zfree = !ds || s->rs[RS_ZENABLE] == 0 || zconst;
         k.vk.zclamp = zclamp;
     } else {
         k.vs.wbuf = wbuf;
@@ -6149,6 +6153,9 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     if (!prog && !rhw && !full) {
         v.minDepth = vpc->minz;
         v.maxDepth = vpc->maxz;
+    }
+    if (zconst) {
+        v.minDepth = v.maxDepth = c->zconst;
     }
     if (!g_rec.valid || memcmp(&g_rec.vp, &v, sizeof(v))) {
         g_rec.vp = v;

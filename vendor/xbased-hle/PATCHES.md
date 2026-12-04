@@ -901,6 +901,24 @@ between those passes, into memory that held none of what the GPU drew:
 the menu showed the names over the movie, without the bar or the icons,
 and the cutscenes' subtitles sat on a dark strip of an older frame.
 
+### 1.2.29: a program's draws at one depth take it as their depth range (Shenmue II's sky)
+
+- `hw/xbox/hle/shader/vsh.c`, `vsh.h`: `HleVshUse.zvp` (`zk_*`): the
+  program's `oPos.z` is a product with `c[58].z` plus `c[59].z`, the XDK's
+  viewport transform (`hle_vsh_uses`, from the 1.2.22 change above).
+- `hw/xbox/hle/pb/pbdraw.c`, `emit`: with `c[58].z` 0 (a viewport of
+  MinZ = MaxZ) every vertex's depth is `c[59].z`: `HleCmdDraw.zconst`
+  (`front/cmd.h`).
+- `hw/xbox/hle/vk/draw.c`: such a depth-tested draw, without W-buffering or
+  a depth offset, has that value as its viewport's depth range, and its z
+  clips nothing (`zfree`).
+
+Why: Shenmue II draws its sky in three layers all at the far plane's
+depth, the first writing it and the next two drawn where theirs is no
+farther. Through the clip space that depth came back a last bit apart from
+triangle to triangle, and the sky showed bare panels, vertical streaks and
+a mesh pattern from the opening credits on.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

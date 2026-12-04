@@ -5595,6 +5595,29 @@ static void emit(HleCmdDraw *d)
      * a float format's own (zfloat_scale) */
     d->zscale = (R(NV097_SET_CONTROL0) & 0x1000u) ? zfloat_scale(zf == 2) : zf == 1 ? 1.0f / 65536.0f
                                                                            : 1.0f / 16777216.0f;
+    /* A viewport of MinZ = MaxZ (its z scale c[58].z 0, a program whose z
+     * is the viewport transform's): every vertex has the depth c[59].z, one
+     * value to the NV2A's depth test. Shenmue II draws its sky in three
+     * layers so, the first writing depth and the next two testing LESSEQUAL;
+     * that depth through the clip space (z = depth * w, divided by w again,
+     * clipped where the domes cross w = 0) came out a last bit apart from
+     * triangle to triangle, and the later layers lost whole triangles to
+     * the first: bare wedges and stepped streaks in the sky (#438, #57). As
+     * the draw's depth range it is that one value at every pixel. */
+    d->zconst = -1.0f;
+    if (!ff && g_pd.vuse_ok && g_pd.vuse.zvp && !(g_pd.consts[VPSCL][2] & 0x7FFFFFFFu)) {   /* (+-0) */
+        float z;
+        memcpy(&z, &g_pd.consts[VPSCL + 1][2], sizeof(z));
+        const float zs = d->zscale;
+        const float zn = z * zs + z * (zs == 0x1p-24f || zs == 0x1p-16f ? zs * zs : 0.0f);
+        d->zconst = zn >= 0.0f && zn <= 1.0f ? zn : -1.0f;  /* (past the planes: culled, as before) */
+        static bool said;
+        if (!said && d->zconst >= 0.0f) {
+            said = true;
+            hle_log("xbased-hle-pb", "zconst: a program's draws at one depth (viewport MinZ = MaxZ, %g): that depth "
+                    "as their depth range", (double)d->zconst);
+        }
+    }
     d->ff_ubo = HLE_DRAW_NO_UBO;
     drawlog(d, ff);
     /* xbemu: the whole record is stored: not cleared first (begin) */
