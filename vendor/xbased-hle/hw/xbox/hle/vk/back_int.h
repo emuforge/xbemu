@@ -139,8 +139,9 @@ VkImage hle_surf_scratch(VkFormat fmt, uint32_t w, uint32_t h);
 void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube);
 
 /* An A8R8G8B8 / X8R8G8B8 target's texels as a 32-bit texture of another
- * byte order over its memory reads them (ord: HLE_DRAW_ORD_*): a view with
- * its channels reordered; VK_NULL_HANDLE when s is no such target. */
+ * byte order over its memory reads them (ord: HLE_DRAW_ORD_*), an 8-bit
+ * target's as A8 or AL8 do: a view with its channels reordered;
+ * VK_NULL_HANDLE when s is no such target. */
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord);
 /* s's format has no alpha (X8R8G8B8, X1R5G5B5): sampled, its alpha is 1
  * whatever passes on it wrote there (its sampled views say so). */

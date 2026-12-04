@@ -789,6 +789,56 @@ static bool native_key(const HleSurfDesc *d)
     return false;
 }
 
+static void native_key_add(const HleSurfDesc *d)
+{
+    if (g_nnative < NATIVE_KEYS && !native_key(d)) {
+        g_native[g_nnative].pa = d->pa;
+        g_native[g_nnative].xfmt = d->xfmt;
+        g_native[g_nnative].pitch = d->pitch;
+        g_native[g_nnative].w = d->w;
+        g_native[g_nnative].h = d->h;
+        g_nnative++;
+    }
+}
+
+/* A linear colour target that is another one's bytes read in another format:
+ * the same memory, rows and row length, a texel of another size. Its image
+ * gets the other's only through the memory, at guest resolution, each texel
+ * copied over its whole block when scaled, and filtered there the blocks
+ * stayed: Group S Challenge renders its track's shadow map through a 256 x
+ * 512 R5G6B5 target and samples the same bytes as a 512 x 512 L8 texture,
+ * and its trees' shadows lay on the road as squares a texel wide, where the
+ * console's filtering blends them (#462). Such a view is at guest
+ * resolution from its start, as the console has it, and when made again
+ * (g_native). */
+static const PbObj *byte_twin(const PbObj *o)
+{
+    const HleFmtInfo *fi = o->d.pitch && !o->owner && !o->d.parent ? hle_fmt_info(o->d.xfmt) : NULL;
+    if (!fi || (fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT)) || !fi->bpp) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        const PbObj *t = &g_pd.objs[i];
+        const HleFmtInfo *ti = t != o && !t->owner && !t->d.parent && t->d.pa == o->d.pa &&
+                               t->d.pitch == o->d.pitch && t->d.h == o->d.h ? hle_fmt_info(t->d.xfmt) : NULL;
+        if (ti && !(ti->flags & (HLE_FI_DEPTH | HLE_FI_DXT)) && ti->bpp && ti->bpp != fi->bpp &&
+            (uint64_t)t->d.w * ti->bpp == (uint64_t)o->d.w * fi->bpp) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+static void obj_rescale(PbObj *o, bool native);
+
+/* A target the size of the display or a multiple of it on both axes (a back
+ * buffer, a supersampled one): never made a view at guest resolution. A
+ * shadow map as large (Group S Challenge's trees', 1024 x 1024) is not one. */
+static bool frame_shaped(const PbObj *o)
+{
+    return g_pd.disp_w && g_pd.disp_h && o->d.w % g_pd.disp_w == 0 && o->d.h % g_pd.disp_h == 0;
+}
+
 /* A target made over the memory of a cube's face after the cube (its own
  * layout: cube_of_targets made views of the targets there then) is one more
  * view of that face, as they are: what it renders is what the cube samples.
@@ -891,6 +941,24 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
     uint32_t olen;
     o->display = coh_len(o, &olen) && coh_display_over(pa, olen);  /* a frame buffer's memory */
     o->shown_seq = o->display ? g_coh_shows : 0;
+    PbObj *twin = !o->display && !frame_shaped(o) ? (PbObj *)byte_twin(o) : NULL;
+    if (twin && !twin->display && !frame_shaped(twin)) {
+        /* both at guest resolution: their bytes go from one image to the
+         * other as they are (rt_first_write) */
+        if (!o->d.native) {
+            o->d.native = true;
+            native_key_add(&o->d);
+            static unsigned s_twins;
+            if (s_twins++ < 8) {
+                hle_log("xbased-hle-pb", "surface %u (%08x %ux%u fmt %02x): surface %u's bytes (%ux%u fmt %02x), "
+                        "at guest resolution", o->id, pa, w, h, xfmt, twin->id, twin->d.w, twin->d.h, twin->d.xfmt);
+            }
+        }
+        if (!twin->d.native && twin != g_pd.rt_obj) {
+            obj_rescale(twin, true);
+            native_key_add(&twin->d);
+        }
+    }
     HleCmdObj *c = begin(HLE_OP_OBJ_CREATE, sizeof(*c));
     c->s = o->d;
     hle_fe_commit();
@@ -1560,6 +1628,17 @@ static void sync_rt(void)
         }
     }
     {
+        /* the twin of a byte view at guest resolution: at it too, made again
+         * before it is bound (object() can't while it is) */
+        PbObj *bo = rt && !ds ? obj_of(rt) : NULL;
+        const PbObj *bt = bo && !bo->d.native && bo != g_pd.rt_obj && !bo->display && !frame_shaped(bo) ?
+                          byte_twin(bo) : NULL;
+        if (bt && bt->d.native) {
+            obj_rescale(bo, true);
+            native_key_add(&bo->d);
+        }
+    }
+    {
         const PbObj *vo = rt && !swz ? obj_of(rt) : NULL;
         g_pd.rt_view_pitch = vo && !vo->d.pitch ? cpitch : 0;
     }
@@ -1650,6 +1729,24 @@ static void rt_first_write(bool full)
         PbObj *o = obj_of(g_pd.rt);
         if (o) {
             coh_first_write(o, full);
+        }
+        /* A byte view whose twin was written since (byte_twin, both at guest
+         * resolution) takes the twin's bytes first, on the GPU, as the
+         * memory they share has them: Group S Challenge clears its tree
+         * shadow maps each frame through their R5G6B5 views and draws the
+         * casters through the L8 ones, and without the clear the shadows of
+         * every frame piled up, the road dark wherever the map reached and
+         * light only past its edges, round the car (#462). */
+        PbObj *t = o && !full && o->d.native ? (PbObj *)byte_twin(o) : NULL;
+        if (t && t->d.native && t->written > o->written) {
+            HleCmdCopy *c = begin(HLE_OP_COPY, sizeof(*c));
+            memset(c, 0, sizeof(*c));
+            c->src = t->id;
+            c->dst = o->id;
+            c->resolve = HLE_COPY_BYTES;
+            hle_fe_commit();
+            o->written = ++g_pd.wseq;
+            coh_drawn(o);
         }
     }
 }
@@ -3939,11 +4036,24 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
  * target, A8R8G8B8 or X8R8G8B8 as the NV2A renders, and the texture's format
  * another 8888 order: HLE_DRAW_ORD_*, the back end reading the target's
  * texels in the texture's order (vk/surf.c hle_surf_order_view). 0: the
- * target's own order, or no target (a texture, a z-read: their own bytes). */
+ * target's own order, or no target (a texture, a z-read: their own bytes).
+ * An 8-bit target (B8) read as A8 or AL8: its byte as their channels. Group
+ * S Challenge draws its trees' shadow map (an L8 view of a 16-bit target)
+ * over its car's shadow buffer as A8, alpha-tested, depth 0 where a tree
+ * shades the car; read as luminance, alpha 1 passed everywhere and the car
+ * lost its whole light, paint dark and no highlights. */
 static uint32_t tex_order(unsigned s, uint32_t id)
 {
     uint32_t ord;
     switch (HLE_FMT_CODE(R(NV097_SET_TEXTURE_FORMAT + 64 * s))) {
+    case HLE_XFMT_A8: case HLE_XFMT_LIN_A8:
+    case HLE_XFMT_AL8: case HLE_XFMT_LIN_AL8: {
+        /* an 8-bit target's byte as A8's alpha (white) or AL8's four */
+        const PbObj *o = obj_of(id);
+        const uint32_t f = HLE_FMT_CODE(R(NV097_SET_TEXTURE_FORMAT + 64 * s));
+        return o && !o->owner && (o->d.xfmt == HLE_XFMT_L8 || o->d.xfmt == HLE_XFMT_LIN_L8) ?
+               (f == HLE_XFMT_A8 || f == HLE_XFMT_LIN_A8 ? HLE_DRAW_ORD_A8 : HLE_DRAW_ORD_AL8) : 0;
+    }
     case HLE_XFMT_A8B8G8R8: case HLE_XFMT_LIN_A8B8G8R8:
         ord = HLE_DRAW_ORD_ABGR;
         break;

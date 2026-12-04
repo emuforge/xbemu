@@ -182,13 +182,17 @@ typedef struct HleCmdClear {
 typedef struct HleCmdCopy {
     uint32_t src, dst;          /* object ids */
     uint32_t resolve;           /* 1: the whole source filtered onto the whole
-                                   destination (a copy swap's downsample), no rects */
+                                   destination (a copy swap's downsample), no rects;
+                                   HLE_COPY_BYTES: the source's bytes into the
+                                   destination's, whole, whatever their formats (byte
+                                   views at guest resolution: pb/pbdraw.c byte_twin) */
     uint32_t dst_level;         /* the destination's level, where it has levels of its
                                    own (pb/pbdraw.c mips_of_targets) */
     uint32_t nrects;
     HleRect rect[HLE_CMD_MAX_RECTS];
     int32_t x[HLE_CMD_MAX_RECTS], y[HLE_CMD_MAX_RECTS];
 } HleCmdCopy;
+#define HLE_COPY_BYTES 2u
 
 /* Texels the CPU wrote (linear rows of pitch bytes at guest PA pa, the
  * destination's format): rectangle i goes to object dst's image with its
@@ -301,7 +305,8 @@ typedef struct HleCmdDraw {
     uint32_t tex_lin;           /* bit s: the stage's format is linear, sampled by texel
                                    coordinates (whatever the layout of a target there) */
     uint32_t tex_ord;           /* bits 2s..2s+1: the stage's 32-bit byte order where it
-                                   samples an A8R8G8B8 target of another (HLE_DRAW_ORD_*) */
+                                   samples an A8R8G8B8 target of another, or its 8-bit
+                                   format over an 8-bit target (HLE_DRAW_ORD_*) */
     uint32_t tex_rect[HLE_TSS_STAGES];  /* a linear stage's own size, its IMAGE_RECT
                                            (width 28:16, height 12:0); 0 for the others */
     /* vertex programs and declarations (P4, pulled forward) */
@@ -355,6 +360,9 @@ typedef struct HleCmdDrawMore {
 #define HLE_DRAW_ORD_ABGR 1u        /* A8B8G8R8: bytes R G B A */
 #define HLE_DRAW_ORD_BGRA 2u        /* B8G8R8A8: bytes A R G B */
 #define HLE_DRAW_ORD_RGBA 3u        /* R8G8B8A8: bytes A B G R */
+/* (an 8-bit target's: its byte as the texture's channels) */
+#define HLE_DRAW_ORD_A8   1u        /* A8: (1, 1, 1, byte) */
+#define HLE_DRAW_ORD_AL8  2u        /* AL8: the byte in all four */
 
 /* Vertex program microcode: nslots 4-dword instructions follow. */
 typedef struct HleCmdVsh {

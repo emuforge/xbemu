@@ -718,6 +718,28 @@ streaky, with copies of the scene beside every edge: its blur reads the
 picture at the console's resolution, and each tap caught one pixel of the
 upscaled picture instead of the average the console gets.
 
+### 1.2.25: a target read back in another format (Group S Challenge's shadows)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `byte_twin`, `frame_shaped`,
+  `native_key_add`: a linear colour target that is another's bytes in
+  another format (same memory, rows and row length) is kept at guest
+  resolution with its twin (`object`, `sync_rt`), and takes the twin's
+  bytes on the GPU when the twin was written since (`rt_first_write`,
+  `HLE_COPY_BYTES`); `tex_order`: an 8-bit target read as A8 or AL8 gives
+  its byte as their channels (`HLE_DRAW_ORD_A8`, `HLE_DRAW_ORD_AL8`).
+- `hw/xbox/hle/vk/back.c`: `copy_bytes`, the byte copy through a buffer,
+  from `cmd_copy`; `hw/xbox/hle/vk/surf.c`, `hle_surf_order_view`: the
+  8-bit target's views. `front/cmd.h`, `vk/back_int.h`: their constants
+  and comments.
+- Not taken from the same release: its render-target dump of depth
+  buffers (`rtd_*` in `vk/back.c`), a debugging aid.
+
+Why: Group S Challenge draws its shadow maps in one format and reads the
+same memory back in another: the road's shadows were blocky patches that
+slid around, the clears never reached the copy the road reads, and the
+car's own shadow read the tree map in the wrong channel, so the car looked
+flat and dark.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

@@ -893,7 +893,8 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
  * Mercenaries copies its scene depth into a colour target and looks its sky
  * dome's fade up by that copy's bytes, sampled as A8B8G8R8 (DPNDNT_GB); read
  * in the target's own order, the lookup took the stencil byte for the
- * depth's and the sky stayed black. */
+ * depth's and the sky stayed black. An 8-bit target (B8) read as A8 gives its
+ * byte as alpha, white otherwise, and as AL8 in all four channels. */
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
 {
     static const uint8_t k_byte[4][4] = {       /* ord: the texture's channel -> byte */
@@ -901,8 +902,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     static const VkComponentSwizzle k_chan[4] = {   /* byte -> the image's channel */
         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
         VK_COMPONENT_SWIZZLE_A };
-    if (!ord || ord > HLE_DRAW_ORD_RGBA || s->d.parent || !s->img || s->fmt != VK_FORMAT_B8G8R8A8_UNORM ||
-        !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+    const bool b8 = s->fmt == VK_FORMAT_R8_UNORM;   /* an 8-bit target: A8's or AL8's channels */
+    if (!ord || ord > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
+        (s->fmt != VK_FORMAT_B8G8R8A8_UNORM && !b8) || !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         return VK_NULL_HANDLE;
     }
     const uint32_t n = MAX(MIN(MAX(s->rendered_levels, 1u), s->nlevels), 1u);
@@ -917,6 +919,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
         if (c[i] == VK_COMPONENT_SWIZZLE_A && hle_surf_x_alpha(s)) {
             c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* X8R8G8B8: alpha 1, as its own view */
         }
+        if (b8) {
+            c[i] = ord == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+        }
     }
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s->img,
@@ -930,6 +935,12 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview_ord = ord;
     s->oview_levels = n;
     s->oview_gen = ++g_view_gen;
+    static unsigned s_b8;
+    if (b8 && s_b8 < 8) {
+        s_b8++;
+        hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,
+                s->d.h, ord == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
+    }
     return s->oview;
 }
 
