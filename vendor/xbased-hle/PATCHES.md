@@ -1,6 +1,7 @@
 # Changes to the vendored files
 
-The base is xbased 1.2.12 with one later fix (`README.md`).
+The base is xbased 1.2.12 with one later fix (`README.md`), and the fixes
+of later releases listed at the end, under "Fixes of later releases".
 `crates/xb-gpu/build.rs` defines `XBEMU_HOST=1`. Changes 1 to 13 and 17
 to 24 are each inside `#if defined(XBEMU_HOST)` (or widen an existing `#if`
 with it); without the define those compile as xbased's do. Changes 14 to 16 are not
@@ -439,6 +440,32 @@ Why: a front end that draws the picture itself is woken when there may be a
 new one, rather than waiting on the display's condition or polling. The
 frame that is front before its work is submitted is taken after the work
 completes, so that wake is needed too.
+
+## Fixes of later releases
+
+Each of these is the part of an xbased release after 1.2.12 that makes one
+compatibility fix, taken alone onto the files above, with xbemu's changes
+1 to 24 kept. They are xbased's code, not inside `XBEMU_HOST` unless said;
+where one meets an xbemu change, what was fitted is said. Not taken: 1.2.13's
+cleanup (it removes the AArch64 and Android paths xbemu builds), 1.2.14's
+joined draws and per-program constant uploads (change 14 does that work
+its own way), the releases' speed work and frame limits, the shader presets
+and video-signal looks, integer scaling and the presenter's other features.
+
+### 1.2.15: a title at most a frame ahead of the GPU
+
+- `hw/xbox/hle/pb/pbdraw.c`: `frame_behind`, called when a frame is shown
+  (`swap`, `present_now`), waits for the previous frame's submission when
+  the GPU has not finished it yet. `present_now` keeps the swap's id before
+  the commit instead of reading the record after it.
+
+Why: Chronicles of Riddick froze a few seconds into a new game on slower
+graphics cards: the decoder ran as many frames ahead of the GPU as the
+upload arena held, and the title had more visibility tests waiting than its
+table holds. On the console the CPU is never more than a few frames ahead
+of what the GPU drew. The decoder waits only when the GPU has not finished
+the frame before by the time the next is shown: a GPU that keeps up is not
+waited for.
 
 ## Not patches, but worth knowing
 

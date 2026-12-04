@@ -218,6 +218,7 @@ static struct {
     unsigned nzr;
     uint32_t next_id;
     uint64_t clears, swaps;             /* swaps: FLIP_INCREMENT_WRITE's */
+    uint64_t swap_value;                /* the last frame shown's submission (frame_behind) */
     uint32_t swap_ids;                  /* every swap's id (those and PCRTC_START's) */
     uint64_t swaps_seen;                /* swaps at the last PCRTC_START */
     uint64_t pcrtc_presents;
@@ -318,6 +319,7 @@ static void coh_take(PbObj *o, uint32_t len);
 static void coh_pend_wait(uint32_t pa, uint32_t len);
 static void coh_pend_wait_inplace(uint32_t pa, uint32_t len);
 static void coh_wait(uint64_t v);
+static void frame_behind(uint64_t value);
 static uint64_t coh_land(PbObj *o);
 static void obj_owns(PbObj *o);
 static void coh_serve(void);
@@ -1844,6 +1846,7 @@ static void swap(void)
     g_pd.shown_written = fo ? fo->written : 0;
     HleCmdSwap *c = begin(HLE_OP_SWAP, sizeof(*c));
     c->value = hle_fe_next_value();
+    const uint64_t frame_value = c->value;
     c->swap_id = ++g_pd.swap_ids;
     shown_part(fo, ax, ay, &c->src_w, &c->src_h);
     g_pd.swaps++;
@@ -1865,6 +1868,7 @@ static void swap(void)
     }
     g_pd.swap_wseq = g_pd.wseq;
     __atomic_store_n(&g_pd.ahead_pa, 0, __ATOMIC_RELEASE);
+    frame_behind(frame_value);
 }
 
 void hle_pbd_run_break(void);
@@ -1928,7 +1932,9 @@ static void present_now(uint32_t id)
     g_pd.shown_written = o ? o->written : 0;
     HleCmdSwap *c = begin(HLE_OP_SWAP, sizeof(*c));
     c->value = hle_fe_next_value();
+    const uint64_t frame_value = c->value;
     c->swap_id = ++g_pd.swap_ids;
+    const uint32_t swap_id = c->swap_id;
     c->surf = id;
     c->dump_off = HLE_SWAP_NO_DUMP;
     shown_part(o, ax, ay, &c->src_w, &c->src_h);
@@ -1937,9 +1943,10 @@ static void present_now(uint32_t id)
     hle_fe_commit();
     g_pd.kick_ns = hle_now_ns();
     g_pd.vis_unsent = false;
-    hle_disp_present(c->swap_id);           /* applies once the back end writes it */
+    hle_disp_present(swap_id);              /* applies once the back end writes it */
     fps_log();
     g_pd.epoch++;
+    frame_behind(frame_value);
 }
 
 bool hle_pbd_flip_due(void)
@@ -5564,6 +5571,31 @@ static void coh_wait(uint64_t v)
     }
     g_coh.waits++;
     hle_tl_wait(v);
+}
+
+/*
+ * A frame shown (its swap, or a display start for a title that flips without
+ * one) and its submission sent: the GPU's work for the frame before is
+ * waited for, the decoder (so the push buffer's GET, and the guest) at most
+ * a frame ahead of what the GPU has drawn. On the console the push buffer
+ * holds two swaps at most and a third waits until the GPU has handled one
+ * (the XDK's Swap: BlockOnFence): the CPU never more than a few frames ahead
+ * of the pictures drawn. The decoder takes a frame at once, and the GPU of
+ * the PC fell behind it by as many frames as the upload arena held, more
+ * since a frame takes less of it (#429): Riddick keeps the visibility tests
+ * it waits on in a table, and on a GTX 1050 at 2x or an RX 580 at 1x more
+ * were waiting than it holds a few seconds into a new game, the next test's
+ * index read past it and the title stopped on its write (#435; at 8x here
+ * every run of nine, with the arena at 32 MiB one of two, none of three
+ * since). A GPU keeping up has the frame before long done: no wait.
+ */
+static void frame_behind(uint64_t value)
+{
+    const uint64_t prev = g_pd.swap_value;
+    g_pd.swap_value = value;
+    if (prev && prev <= hle_fe_last_value() && hle_tl_completed() < prev) {
+        hle_tl_wait(prev);
+    }
 }
 
 /* A free landing slot, the oldest landing in flight waited for if none

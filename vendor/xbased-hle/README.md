@@ -1,12 +1,13 @@
 # vendor/xbased-hle: the GPU renderer
 
-The NV2A push-buffer renderer of **xbased 1.2.12**, with one later fix,
-vendored for `crates/xb-gpu`.
+The NV2A push-buffer renderer of **xbased 1.2.12**, with these fixes of
+later releases (`PATCHES.md`, "Fixes of later releases"), vendored for
+`crates/xb-gpu`.
 
 | | |
 |---|---|
 | Upstream | https://github.com/crazyriddler/xbased |
-| Version | xbased 1.2.12, commit `577f3b8841e166177c613356050f94980622d579`: the files here are that commit's. `hw/xbox/hle/pb/pbdraw.c` also has the change xbased 1.2.16 (commit `5586567b70ffda0df156f509ee496c72140dfa9b`) makes to `target_part` (Alter Echo's intro movie), and nothing else of the releases after 1.2.12. |
+| Version | xbased 1.2.12, commit `577f3b8841e166177c613356050f94980622d579`: the files here are that commit's, with the compatibility fixes of later releases (up to 1.2.30, commit `905f400`) that `PATCHES.md` lists under "Fixes of later releases", each taken alone. `hw/xbox/hle/pb/pbdraw.c` also has the change xbased 1.2.16 (commit `5586567b70ffda0df156f509ee496c72140dfa9b`) makes to `target_part` (Alter Echo's intro movie). Nothing else of the releases after 1.2.12 is here: not their cleanup, speed work or presenter features. |
 | License | GPL-3.0-or-later (`COPYING`, `LICENSE`); xbased derives from hakuX and xemu |
 
 It decodes the push buffer a title's Direct3D sends to the NV2A and draws
@@ -72,7 +73,7 @@ the commit above, and check `host.h`, `pb/pbmode.h`, `vk/swapchain.h`,
 `crates/xb-gpu/src/ffi.rs`: the Rust
 declarations are written by hand, and a changed parameter list still links.
 `diff -ru <xbased>/hw/xbox/hle vendor/xbased-hle/hw/xbox/hle` must show only
-the patches (and, against 1.2.12, the one later fix named above).
+the patches (and, against 1.2.12, the later fixes `PATCHES.md` lists).
 
 Entry points of the renderer that xbemu does not call: `hle_present_set_ff`
 (the fast-forward sign), `hle_pb_flips_in_traps` (xbemu parks the decoder
