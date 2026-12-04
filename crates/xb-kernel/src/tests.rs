@@ -164,6 +164,100 @@ fn a_duplicate_keeps_the_object_until_the_last_handle_closes() {
     assert_eq!(t.k.thread_of_handle(th), t.k.current);
 }
 
+/// The type a closed object's header names: 0 once it is freed.
+fn ob_type(t: &TestKernel, obj: u32) -> u32 {
+    t.r32(obj - 0x10 + 8)
+}
+
+#[test]
+fn a_closed_event_semaphore_or_mutant_goes_and_its_memory_is_used_again() {
+    let mut t = testing::kernel();
+    let out = t.alloc(4);
+    for create in [&[out, 0, 0, 0][..], &[out, 0, 1, 4], &[out, 0, 0]] {
+        let name = match create.len() {
+            3 => "NtCreateMutant",
+            _ if create[2] == 1 && create[3] == 4 => "NtCreateSemaphore",
+            _ => "NtCreateEvent",
+        };
+        assert_eq!(t.call32(name, create), 0, "{name}");
+        let h = t.r32(out);
+        let (obj, _) = t.k.ob_lookup(h).unwrap();
+        let pool = t.k.pool.ob;
+        assert_eq!(t.call32("NtClose", &[h]), 0);
+        assert!(t.k.pool.ob < pool, "{name}: its bytes back to the pool");
+        assert_eq!(ob_type(&t, obj), 0, "{name}: a stale lookup of it fails");
+        assert_eq!(t.call32(name, create), 0);
+        let again = t.k.ob_lookup(t.r32(out)).unwrap().0;
+        assert_eq!(again, obj, "{name}: the next one takes its place");
+        t.call("NtClose", &[t.r32(out)]);
+    }
+}
+
+#[test]
+fn a_closed_object_stays_while_a_reference_or_a_wait_holds_it() {
+    let mut t = testing::kernel();
+    let h = t.event(1, false);
+    let (obj, _) = t.k.ob_lookup(h).unwrap();
+    let ty = ob_type(&t, obj);
+    t.call("ObfReferenceObject", &[obj]);
+    t.call("NtClose", &[h]);
+    assert_eq!(ob_type(&t, obj), ty, "referenced");
+    t.call("ObfDereferenceObject", &[obj]);
+    assert_eq!(ob_type(&t, obj), 0, "gone with the reference");
+
+    let h = t.event(1, false);
+    let (obj, _) = t.k.ob_lookup(h).unwrap();
+    let main = t.k.current.unwrap();
+    let (w, _) = t.spawn(0x2000);
+    t.call("NtWaitForSingleObject", &[h, 0, 0]);
+    assert_eq!(t.switch(), w);
+    t.call("NtClose", &[h]);
+    t.event(0, false);
+    assert_eq!(ob_type(&t, obj), ty, "main waits on it");
+    t.call("KeSetEvent", &[obj, 0, 0]);
+    assert_eq!(t.k.threads[main].state, ThreadState::Ready);
+    let next = t.event(0, false);
+    let again = t.k.ob_lookup(next).unwrap().0;
+    assert_eq!(again, obj, "gone once the wait ended: the next object made takes its place");
+}
+
+#[test]
+fn an_ended_thread_s_object_goes_with_its_last_handle_unless_a_mutant_names_it() {
+    let mut t = testing::kernel();
+    let main = t.k.current.unwrap();
+    t.k.threads[main].priority = 7;
+    let end = |t: &mut TestKernel| {
+        t.k.set_eip(Kernel::trap(ORD_THREAD_RETURN));
+        t.entry(Exit::Trap);
+    };
+    // its handle closed after it ended
+    let (w, wh) = t.spawn(0x2000);
+    let et = t.k.threads[w].ethread;
+    let ty = ob_type(&t, et);
+    assert_eq!(t.switch(), w);
+    end(&mut t);
+    assert_eq!(t.k.threads[w].state, ThreadState::Free);
+    assert_eq!(ob_type(&t, et), ty, "a handle holds it");
+    t.call("NtClose", &[wh]);
+    assert_eq!(ob_type(&t, et), 0, "gone with it");
+    // its handle closed before it ended: gone as it leaves its stack
+    let (w, wh) = t.spawn(0x2000);
+    let et = t.k.threads[w].ethread;
+    t.call("NtClose", &[wh]);
+    assert_eq!(t.switch(), w);
+    end(&mut t);
+    assert_eq!(ob_type(&t, et), 0);
+    // one that ended owning a mutant stays: a thread made there would own it
+    let (w, wh) = t.spawn(0x2000);
+    let et = t.k.threads[w].ethread;
+    assert_eq!(t.switch(), w);
+    let out = t.alloc(4);
+    assert_eq!(t.call32("NtCreateMutant", &[out, 0, 1]), 0);
+    end(&mut t);
+    t.call("NtClose", &[wh]);
+    assert_eq!(ob_type(&t, et), ty);
+}
+
 #[test]
 fn a_named_object_is_opened_by_name_until_its_last_handle_closes() {
     let mut t = testing::kernel();

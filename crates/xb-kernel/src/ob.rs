@@ -5,6 +5,8 @@
 //! (multiples of 4) map to the body. Type is the VA of the kernel's type
 //! object (PsThreadObjectType, ExEventObjectType, ...).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::gm::KResult;
 use crate::kernel::{
     Args, K_OB_NAMES, KERNEL_VA, Kernel, OB_TYPES, ObType, STATUS_INSUFFICIENT_RESOURCES,
@@ -33,6 +35,14 @@ pub(crate) struct State {
     /// Body size of each freeable type's objects (`u32::MAX`: sizes mixed,
     /// never freed).
     size: [u32; OB_TYPES],
+    /// Events, semaphores, mutants and threads this run made, by body VA:
+    /// each one's body size, for freeing it (threads' differ by their
+    /// extension). One made before a savestate's load is not here and stays.
+    counted: HashMap<u32, u32>,
+    /// Mutants that have had an owner: a thread one names stays.
+    owned: HashSet<u32>,
+    /// Closed ones a wait kept, freed once nothing waits on them.
+    waited: Vec<u32>,
     open_told: u32,
 }
 
@@ -42,16 +52,39 @@ impl Default for State {
             handles: vec![(0, ObType::Thread); MAX_HANDLES],
             next: 1,
             size: [0; OB_TYPES],
+            counted: HashMap::new(),
+            owned: HashSet::new(),
+            waited: Vec::new(),
             open_told: 0,
         }
     }
 }
 
+impl State {
+    /// A savestate loaded: none of its objects are ones this run made.
+    pub(crate) fn forget(&mut self) {
+        self.counted.clear();
+        self.owned.clear();
+        self.waited.clear();
+    }
+}
+
 /// File and symbolic-link objects, all one size, whose host state goes with
-/// them, and timers. Other types stay: the scheduler and waits keep their
-/// addresses.
+/// them, and timers.
 fn freeable(ty: ObType) -> bool {
     matches!(ty, ObType::File | ObType::Symlink | ObType::Timer)
+}
+
+/// Events, semaphores, mutants and threads go as the console's do: with
+/// their last handle and reference, unless a thread waits on one; a thread
+/// once it has ended and is off its stack, and not while a mutant names it
+/// its owner. Kept for good, the ones a title made and closed filled the
+/// pool: RalliSport Challenge 2 makes and closes events, mutants and threads
+/// as it loads each race, the pool grew a chunk at a time where contiguous
+/// blocks go, and the 25.3 MiB its main menu asks for found no room with 48
+/// MiB free.
+fn counted(ty: ObType) -> bool {
+    matches!(ty, ObType::Event | ObType::Semaphore | ObType::Mutant | ObType::Thread)
 }
 
 impl Kernel {
@@ -63,7 +96,11 @@ impl Kernel {
     /// Frees an object no handle or reference holds any more (PointerCount 1
     /// is the one it was created with).
     fn ob_release(&mut self, object: u32, ty: Option<ObType>) {
-        let hdr = object - OB_HEADER;
+        if let Some(ty) = ty.filter(|t| counted(*t)) {
+            self.ob_release_counted(object, ty);
+            return;
+        }
+        let hdr = object.wrapping_sub(OB_HEADER);
         let Some(ty) = ty.filter(|t| freeable(*t)) else { return };
         let size = self.ob.size[ty as usize];
         if size == 0
@@ -90,6 +127,85 @@ impl Kernel {
         self.pool_free(hdr, OB_HEADER + size);
     }
 
+    /// An event, semaphore, mutant or thread this run made, with no handle
+    /// and no reference left, goes; true if it went.
+    fn ob_release_counted(&mut self, object: u32, ty: ObType) -> bool {
+        let hdr = object.wrapping_sub(OB_HEADER);
+        let Some(&size) = self.ob.counted.get(&object) else { return false };
+        if self.gm.r32(hdr + 4).unwrap_or(1) != 0
+            || self.gm.r32(hdr).unwrap_or(2) > 1
+            || self.gm.r32(hdr + 8).ok() != Some(self.type_va[ty as usize])
+        {
+            return false;
+        }
+        if ty == ObType::Thread
+            && (self.thread_of(object).is_some() || self.ob_mutant_owner_is(object))
+        {
+            return false; // running or not yet off its stack (`ob_thread_gone`), or a mutant's owner
+        }
+        if self.object_waited(object) {
+            if !self.ob.waited.contains(&object) {
+                self.ob.waited.push(object);
+            }
+            return false;
+        }
+        if let Some(i) = self.ob.waited.iter().position(|&o| o == object) {
+            self.ob.waited.swap_remove(i);
+        }
+        self.ob.counted.remove(&object);
+        self.ob.owned.remove(&object);
+        self.gm.kw32(hdr + 8, 0); // a stale lookup of it fails the type check
+        self.pool.ob = self.pool.ob.saturating_sub(OB_HEADER + size);
+        self.pool_free(hdr, OB_HEADER + size);
+        true
+    }
+
+    /// Whether a mutant (the title's own too) names the thread its owner:
+    /// it never released it, and a thread made where this one was would own
+    /// it.
+    fn ob_mutant_owner_is(&self, ethread: u32) -> bool {
+        self.ob
+            .owned
+            .iter()
+            .any(|&m| self.gm.r32(m + crate::ke::MUTANT_OWNER).ok() == Some(ethread))
+    }
+
+    /// A mutant got an owner.
+    pub(crate) fn ob_mutant_owned(&mut self, mutant: u32) {
+        self.ob.owned.insert(mutant);
+    }
+
+    /// The closed objects waits kept, again: those nothing waits on now go.
+    fn ob_retry(&mut self) {
+        let mut i = self.ob.waited.len();
+        while i > 0 {
+            i -= 1;
+            let Some(&object) = self.ob.waited.get(i) else { continue };
+            match self.ob_type_of(object).filter(|t| counted(*t)) {
+                Some(ty) if self.ob.counted.contains_key(&object) => {
+                    if !self.object_waited(object) && !self.ob_release_counted(object, ty) {
+                        // a handle or a reference again: it goes with that one
+                        self.ob.waited.retain(|&o| o != object);
+                    }
+                }
+                _ => self.ob.waited.retain(|&o| o != object), // not one any more
+            }
+        }
+    }
+
+    /// A thread's slot freed: its ETHREAD goes if nothing holds it.
+    pub(crate) fn ob_thread_gone(&mut self, ethread: u32) {
+        self.ob_release_counted(ethread, ObType::Thread);
+    }
+
+    /// ObfReferenceObject: the object stays until the reference is dropped.
+    pub(crate) fn ob_reference(&mut self, object: u32) {
+        let hdr = object.wrapping_sub(OB_HEADER);
+        if let Ok(count) = self.gm.r32(hdr) {
+            let _ = self.gm.w32(hdr, count.wrapping_add(1));
+        }
+    }
+
     /// ObfDereferenceObject: an object no one holds any more is freed.
     pub(crate) fn ob_dereference(&mut self, object: u32) {
         let hdr = object.wrapping_sub(OB_HEADER);
@@ -103,6 +219,9 @@ impl Kernel {
     /// Allocates an object (OBJECT_HEADER + zeroed body) and returns the
     /// body's VA, or 0.
     pub(crate) fn ob_create(&mut self, ty: ObType, body_size: u32) -> u32 {
+        if !self.ob.waited.is_empty() {
+            self.ob_retry();
+        }
         let s = &mut self.ob.size[ty as usize];
         if freeable(ty) && *s != u32::MAX {
             if *s != 0 && *s != body_size {
@@ -117,6 +236,9 @@ impl Kernel {
             return 0;
         }
         self.pool.ob += OB_HEADER + body_size;
+        if counted(ty) && body_size != 0 {
+            self.ob.counted.insert(h + OB_HEADER, body_size);
+        }
         self.gm.kw32(h, 1); // PointerCount
         self.gm.kw32(h + 8, self.type_va[ty as usize]); // Type
         h + OB_HEADER

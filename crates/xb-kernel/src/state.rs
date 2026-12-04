@@ -100,6 +100,9 @@ impl Kernel {
             self.sched.state(io);
             self.pool.state(io);
             self.ob.state(io);
+            if loading {
+                self.ob.forget(); // the state's objects: none this run made
+            }
             self.ke.state(io);
             self.intr.state(io);
             self.ex.state(io);

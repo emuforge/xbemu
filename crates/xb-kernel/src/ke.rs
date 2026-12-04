@@ -193,7 +193,7 @@ impl Kernel {
         sig > 0
     }
 
-    fn acquire(&self, obj: u32, ethread: u32) {
+    fn acquire(&mut self, obj: u32, ethread: u32) {
         let Ok(ty) = self.gm.r8(obj) else { return };
         let sig = self.signal_state(obj).unwrap_or(0);
         match ty {
@@ -206,6 +206,7 @@ impl Kernel {
             OBJ_MUTANT => {
                 let _ = self.set_signal_state(obj, sig - 1);
                 let _ = self.gm.w32(obj + MUTANT_OWNER, ethread);
+                self.ob_mutant_owned(obj);
             }
             _ => {} // notification objects and threads stay signaled
         }
@@ -519,6 +520,9 @@ impl Kernel {
     fn init_mutant(&mut self, m: u32, owned: bool) -> KResult<()> {
         self.init_header(m, OBJ_MUTANT, 8, i32::from(!owned))?;
         let owner = if owned { self.current.map_or(0, |t| self.threads[t].ethread) } else { 0 };
+        if owner != 0 {
+            self.ob_mutant_owned(m);
+        }
         self.gm.w32(m + MUTANT_OWNER, owner)
     }
 

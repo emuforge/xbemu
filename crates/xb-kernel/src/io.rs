@@ -737,6 +737,11 @@ impl Kernel {
         if event != 0 {
             self.clear_event(event); // as NT does when the request starts
         }
+        if a[1] != 0 {
+            // A handle's event is referenced until it is set, as the
+            // console's I/O manager keeps it: a title may close it meanwhile.
+            self.ob_reference(event);
+        }
         None
     }
 
@@ -782,6 +787,9 @@ impl Kernel {
         let _ = io_status(self, job.iosb, st, n);
         if job.event != 0 {
             self.set_event(job.event);
+            if job.event != job.object + FO_EVENT {
+                self.ob_dereference(job.event); // its handle's, referenced in `io_later`
+            }
         }
         if let Some((ti, id)) = job.thread
             && self.threads[ti].id == id

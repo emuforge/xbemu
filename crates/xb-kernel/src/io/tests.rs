@@ -652,6 +652,24 @@ fn an_overlapped_read_pends_and_completes_through_the_poll_with_its_event_set() 
 }
 
 #[test]
+fn an_event_closed_while_its_read_is_in_flight_stays_until_the_read_sets_it() {
+    let mut fx = fixture();
+    let h = fx.open(&format!(r"{CD}\maps\a10.map"), READ, FILE_OPEN, 0);
+    let ev = fx.mem(4);
+    assert_eq!(fx.tk.call32("NtCreateEvent", &[ev, 0, 0, 0]), STATUS_SUCCESS);
+    let ev = fx.r32(ev);
+    let (event, _) = fx.tk.k.ob_lookup(ev).unwrap();
+    let ty = fx.r32(event - 0x10 + 8);
+    let (buf, iosb, off) = (fx.mem(2048), fx.iosb(), fx.put(&0u64.to_le_bytes()));
+    let st = fx.tk.call32("NtReadFile", &[h, ev, 0, 0, iosb, buf, 2048, off]);
+    assert_eq!(st, STATUS_PENDING);
+    assert_eq!(fx.tk.call32("NtClose", &[ev]), STATUS_SUCCESS);
+    assert_eq!(fx.r32(event - 0x10 + 8), ty, "the read holds it");
+    fx.pump("the read", |fx| fx.r32(iosb) != STATUS_PENDING);
+    assert_eq!(fx.r32(event - 0x10 + 8), 0, "set, then gone with the read's reference");
+}
+
+#[test]
 fn an_overlapped_read_queues_its_apc_to_the_thread_that_issued_it() {
     let mut fx = fixture();
     let h = fx.open(&format!(r"{CD}\maps\a10.map"), READ, FILE_OPEN, 0);

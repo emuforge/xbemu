@@ -753,12 +753,15 @@ impl Kernel {
         {
             // Off its stack for good: the pages go back (titles start
             // threads per movie and load), the slot can hold a new thread.
-            // Its ETHREAD stays, signaled, for whoever still holds a handle.
+            // Its ETHREAD stays, signaled, for whoever still holds a handle,
+            // and goes with the last of them (now, if none is left).
             let (limit, base) = (self.threads[c].stack_limit, self.threads[c].stack_base);
             self.gm.free_at(limit, base - limit);
             self.stack_over_unmap(base);
             self.stack_free(limit, base - limit);
+            let ethread = self.threads[c].ethread;
             self.threads[c] = Thread::default();
+            self.ob_thread_gone(ethread);
         }
         self.frame = self.threads[next].ctx;
         self.frame.regs.fs_base = self.kpcr_va;
