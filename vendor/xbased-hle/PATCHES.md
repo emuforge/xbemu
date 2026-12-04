@@ -821,6 +821,17 @@ show while a mission's start saves, and the copy read memory the frame had
 never reached: the SAVING GAME screen showed garbage or the old difficulty
 menu.
 
+### 1.2.28: a DXT1 volume whose bytes are DXT3 blocks (Fable's fog)
+
+- `hw/xbox/hle/pb/pbres.c`: `dxt1_holds_dxt3`; `tex_define` reads a
+  one-level DXT1 volume whose every 16 bytes are an opaque alpha block and
+  a colour block as DXT3 at half the depth.
+
+Why: Fable: The Lost Chapters describes its fog volume as DXT1 while its
+bytes are DXT3 blocks at half the depth; read as DXT1 every other layer
+was empty, and the fog in Snowspire and the Northern Wastes came out in
+flat horizontal bands.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

@@ -199,6 +199,29 @@ static void dxt_volume(uint32_t xfmt, const uint8_t *s, uint32_t w, uint32_t h, 
     }
 }
 
+/* A DXT1 volume whose bytes are DXT3 blocks: every 16 bytes an opaque alpha
+ * block (eight 0xFF) and a colour block, the same bytes as DXT1 at twice the
+ * depth. Fable: The Lost Chapters' fog is such a volume (64 x 64 x 64 DXT1 in
+ * its header, 64 x 64 x 32 DXT3 in its data; neighbouring colour blocks match
+ * four by four, a column's four slices): read as DXT1 every other slice was
+ * transparent black, and the fog, whose density is the volume's blue, came
+ * out in flat bands (#512). Read as DXT3 at half the depth it is the smooth
+ * noise the game draws. Any colour block not eight 0xFF: a volume of only
+ * 0xFF blocks is DXT1's own transparent one. */
+static bool dxt1_holds_dxt3(const uint8_t *s, uint32_t w, uint32_t h, uint32_t d)
+{
+    const size_t n = (size_t)((w + 3) / 4) * ((h + 3) / 4) * d / 2;     /* 16-byte units */
+    static const uint8_t k_ff[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    bool colour = false;
+    for (size_t i = 0; i < n; i++, s += 16) {
+        if (memcmp(s, k_ff, 8)) {
+            return false;
+        }
+        colour |= memcmp(s + 8, k_ff, 8) != 0;
+    }
+    return colour;
+}
+
 /* A4R4G4B4 -> A8R8G8B8 (bytes B, G, R, A), each 4-bit value n as n * 17, for a
  * GPU without the 4444 formats (Mali's r26: HleCaps.x4444 off) */
 static void expand_4444(const uint16_t *s, size_t n, uint32_t *out)
@@ -352,6 +375,19 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     const HleFmtInfo *ofi = hle_fmt_info(oxfmt);
     uint32_t faces = d.kind == HLE_RK_CUBE ? 6 : 1, levels = MAX(ri.levels, 1u);
     uint32_t depth = vol ? MAX(d.d, 1u) : 1;
+    /* a one-level DXT1 volume whose bytes are DXT3 blocks: DXT3 at half the depth */
+    uint32_t vfmt = d.fmt;
+    if (vol && d.fmt == HLE_XFMT_DXT1 && levels == 1 && faces == 1 && depth >= 2 && !(depth & 1) &&
+        ri.bytes >= (uint32_t)((d.w + 3) / 4) * ((d.h + 3) / 4) * depth * 8 &&
+        dxt1_holds_dxt3(src, d.w, d.h, depth)) {
+        vfmt = HLE_XFMT_DXT3;
+        depth /= 2;
+        static unsigned s_logged;
+        if (s_logged++ < 8) {
+            hle_log("xbased-hle-front", "texture %u: a %ux%ux%u DXT1 volume of DXT3 blocks, read as %ux%ux%u DXT3",
+                    id, d.w, d.h, depth * 2, d.w, d.h, depth);
+        }
+    }
     /* what it comes to in the arena, in 64 bits: an expanded volume (P8, DXT) is up to eight
      * times its data */
     uint64_t total64 = 0;
@@ -394,7 +430,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                 dxt_volume(d.fmt, s, w, h, 1, (uint32_t *)(dst + pos));
             } else if (vol) {
                 if (dxtd) {
-                    dxt_volume(d.fmt, s, w, h, dd, (uint32_t *)(dst + pos));
+                    dxt_volume(vfmt, s, w, h, dd, (uint32_t *)(dst + pos));
                 } else if (p8) {
                     g_autofree uint8_t *idx = g_malloc((size_t)w * h * dd);
                     hle_xg_unswizzle_box(s, w, h, dd, NULL, idx, w, w * h, 0, 0, 0, 1);
