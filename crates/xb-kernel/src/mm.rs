@@ -116,6 +116,7 @@ pub(crate) struct State {
     /// Contiguous allocations that relocated pages.
     moves: u32,
     protect_logged: u32,
+    refused_logged: u32,
     free_logged: u32,
     holders_logged: bool,
 }
@@ -928,6 +929,10 @@ fn nt_protect_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
     // end a page before the start, as it loads a race.
     let limit = if base < USER_HI { u64::from(USER_HI) } else { 1 << 32 };
     if u64::from(base) + u64::from(asked) > limit {
+        if k.mm.refused_logged < 4 {
+            k.mm.refused_logged += 1;
+            log::debug!(target: "kernel", "protect {base:08x}+{asked:x} {:x}: past the end, refused", a[2]);
+        }
         return ok(STATUS_INVALID_PARAMETER);
     }
     base &= !(PAGE_SIZE - 1);
