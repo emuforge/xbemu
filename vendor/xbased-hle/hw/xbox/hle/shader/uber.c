@@ -882,7 +882,7 @@ static const char k_fs_main[] =
     /* the alpha test (psh.c k_cmp) */
     "  if ((pf & 1u) != 0u) {\n"
     "    uint af = (pf >> 1) & 7u;\n"
-    "    float a = outc.a, r = pc.alpha_ref;\n"
+    "    float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"   /* bytes (psh.c) */
     "    bool ok = af == 1u ? a < r : af == 2u ? a == r : af == 3u ? a <= r : af == 4u ? a > r :\n"
     "              af == 5u ? a != r : af == 6u ? a >= r : af == 7u;\n"
     "    if (!ok) discard;\n"

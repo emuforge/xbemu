@@ -775,7 +775,13 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
     final_combiner(&b, k);
     put(&b, "  outc = clamp(outc, 0.0, 1.0);\n");
     if (k->alpha_test && k->alpha_func < 8) {
-        put(&b, "  { float a = outc.a, r = pc.alpha_ref; if (!(%s)) discard; }\n",
+        /* bytes, as the NV2A's 8-bit alpha against its 8-bit reference: in
+         * floats a constant alpha of 1 came out of the triangle's
+         * interpolation a hair below it at scattered pixels. Bloody Roar
+         * Extreme draws its fighters' hair with ALPHAFUNC EQUAL 255, and the
+         * strands broke up into scattered pixels (#461). */
+        put(&b, "  { float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
+                "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
     }
     if (k->fbfetch & HLE_FB_ZEQ) {

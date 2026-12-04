@@ -543,6 +543,15 @@ Fitted:
 - Under `XBEMU_HOST`, `hle_pbd_stop` clears the blocks and the depth
   landings (`vb_forget`).
 
+### 1.2.18: the alpha test compares bytes (Bloody Roar Extreme)
+
+- `hw/xbox/hle/shader/psh.c`, `ff_gen.c`, `uber.c`: the alpha test
+  compares the alpha and the reference as bytes (rounded to 0..255).
+
+Why: Bloody Roar Extreme keeps only the hair's pixels whose alpha is
+exactly 255, and as floats a constant alpha of 1 came out of interpolation
+a hair under it at scattered pixels: the hair broke up into dots.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
