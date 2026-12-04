@@ -787,6 +787,24 @@ target in its own heap, frees it and draws the next tag over the same
 memory. The first tag's picture was written back over the new block's
 header and the game crashed on the first loading screen.
 
+### 1.2.27: the bound small target goes back to memory at a semaphore release (TOCA Race Driver's car numbers)
+
+- `hw/xbox/hle/pb/pbdraw.c`, `pbdraw.h`: `hle_pbd_fence_target`: at the
+  back end's semaphore release, the bound target, small enough to be
+  written back at its unbind and drawn since its last writeback, with its
+  pages to itself, is written back now, and the guest's reads of it wait
+  for the landing too (a guard), not only its stores
+  (`writeback_reads`, `PbObj.wb_written`). `hw/xbox/hle/pb/pbmode.c`
+  calls it before `hle_pbd_fence`.
+- Fitted: `writeback_reads` arms the landing with 1.2.12's
+  `hle_barrier_arm_landing`, as `writeback` did here.
+
+Why: TOCA Race Driver 3 draws each car's number into a small target and
+builds it into the car's paint job as soon as the drawing is done, reading
+it before the picture was in memory: a black hole in the bodywork where
+the number goes (TOCA Race Driver 2 and Pro Race Driver build theirs the
+same way).
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

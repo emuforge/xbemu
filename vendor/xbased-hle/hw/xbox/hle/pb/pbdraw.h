@@ -103,6 +103,10 @@ void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t ox, uint32_t oy, uint32_
 /* Decode thread: a fence (a semaphore release, a report, the push buffer
  * consumed): the images of targets the guest reads (learned) landed for it. */
 void hle_pbd_fence(void);
+/* Decode thread, at the back end's semaphore release before the guest sees
+ * it: the bound small target drawn since its last writeback back in memory,
+ * the guest's reads of it held till it lands. */
+void hle_pbd_fence_target(void);
 /* Decode thread: GET_REPORT for the visibility test that SET_ZPASS_PIXEL_
  * COUNT_ENABLE opened: the back end writes its report at pa (time stamp,
  * pixels, status 0) once the GPU ran its draws. False when nothing can

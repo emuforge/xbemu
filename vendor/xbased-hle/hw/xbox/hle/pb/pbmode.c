@@ -424,6 +424,7 @@ static int kelvin(uint32_t m, uint32_t v)
          * write's barrier already allow (it was dropped, and a wait on it
          * never ended) */
         if (m == NV097_BACK_END_WRITE_SEMAPHORE_RELEASE) {
+            hle_pbd_fence_target();
             hle_pbd_fence();
         }
         if (g_pb.sem_inst) {

@@ -134,6 +134,7 @@ typedef struct PbObj {
     uint32_t lvl_id[16];                /* mips_of_targets: each level's target as last copied, */
     uint64_t lvl_w[16];                 /* ... and its written then */
     uint64_t written;                   /* g_pd.wseq at its last draw, clear or copy */
+    uint64_t wb_written;                /* written when its last writeback was queued (writeback) */
     uint64_t edge_hash[2];              /* its bytes on its first and last page (rt_cpu_sync) */
     bool cpu_used;                      /* the CPU wrote its memory lately (writeback,
                                            cpu_used_expire) */
@@ -1365,7 +1366,16 @@ static void wb_note(uint32_t pa, uint32_t len, uint64_t v)
  * it fades the menu in from; the memory still held the TGA's bytes, and four
  * small upside-down copies of the picture faded in across the top of the
  * screen. XBASED_HLE_PB_CPUWB=0: small targets only (A/B). */
+static void writeback_reads(uint32_t id, bool reads);
+
 static void writeback(uint32_t id)
+{
+    writeback_reads(id, false);
+}
+
+/* reads: the guest's reads wait for the landing too (hle_pbd_fence), not
+ * only its stores (the barrier) */
+static void writeback_reads(uint32_t id, bool reads)
 {
     static int cpu_wb = -1;
     if (cpu_wb < 0) {
@@ -1374,7 +1384,7 @@ static void writeback(uint32_t id)
     }
     const HleSurfDesc *d = id ? object_desc(id) : NULL;
     const HleFmtInfo *fi = d ? hle_fmt_info(d->xfmt) : NULL;
-    const PbObj *o = d ? obj_of(id) : NULL;
+    PbObj *o = d ? obj_of(id) : NULL;
     if (!fi || !d->pitch || (fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT)) ||
         ((uint64_t)d->pitch * d->h > WRITEBACK_MAX && !(cpu_wb && o && o->cpu_used))) {
         return;
@@ -1402,11 +1412,17 @@ static void writeback(uint32_t id)
     rb->pitch = d->pitch;
     rb->arena_off = HLE_RB_DIRECT;
     rb->rows = len / d->pitch;
-    hle_res_rb_land(rb, fb, len, hle_fe_last_value() + 1);     /* the next submission */
-    hle_barrier_arm_landing(d->pa, len, hle_fe_last_value() + 1);
+    const uint64_t lv = hle_fe_last_value() + 1;                /* the next submission */
+    hle_res_rb_land(rb, fb, len, lv);
+    hle_barrier_arm_landing(d->pa, len, lv);
+    if (reads) {
+        hle_barrier_guard(d->pa, len);
+        hle_barrier_guard_landing(d->pa, len, lv);
+    }
     hle_fe_commit();
     wb_note(d->pa, len, hle_fe_last_value() + 1);
     if (o) {
+        o->wb_written = o->written;
         obj_landing_queued(o);
     }
     g_pd.writebacks++;
@@ -7084,6 +7100,30 @@ static void coh_drawn(PbObj *o)
     if (o->learned && !o->want) {
         o->want = true;
         g_coh.wants++;
+    }
+}
+
+/* At a fence the guest will see (the back end's semaphore release), before
+ * it sees it: the bound target, a small one the old paths write back at its
+ * unbind, drawn since its last writeback, goes back now too, the guest's
+ * reads of it waiting for that landing (the barrier holds its stores only).
+ * A title that read the target once the fence passed met memory the GPU
+ * never wrote: the unbind came later, or its landing after the read. TOCA
+ * Race Driver 3 draws each car's number into a 64 x 64 target, compresses
+ * it into the car's DXT1 livery with D3DX and frees it: the panels came out
+ * transparent, holes in the cars where the numbers go (#524, #349). Only a
+ * target that has its pages to itself: a guard over a smaller one would
+ * hold the guest's own bytes beside it too. */
+void hle_pbd_fence_target(void)
+{
+    PbObj *b = g_pd.on && g_pd.device ? g_pd.rt_obj : NULL;
+    uint32_t blen;
+    if (!b || !b->d.pitch || b->written <= b->wb_written || coh_managed(b, &blen)) {
+        return;
+    }
+    const uint64_t len = (uint64_t)b->d.pitch * b->d.h;
+    if (len <= WRITEBACK_MAX && !(b->d.pa & 4095u) && !(len & 4095u)) {
+        writeback_reads(g_pd.rt, true);
     }
 }
 
