@@ -175,6 +175,13 @@ impl Restarts {
 /// `devtime=` option; a title that needs the drives' own time keeps it.
 const DISC_SPEED_ENV: &str = "XBEMU_DISC_SPEED";
 
+/// The host's offset from UTC now, daylight saving in it, in minutes east:
+/// the console's time zone while its EEPROM keeps none. 0 when the host's
+/// zone cannot be found.
+fn host_time_zone_minutes_east() -> i32 {
+    jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()).seconds() / 60
+}
+
 fn disc_speed_from_env() -> Option<xb_fs::TimingMode> {
     let text = std::env::var(DISC_SPEED_ENV).ok()?;
     let mode = xb_fs::TimingMode::from_name(&text);
@@ -276,6 +283,7 @@ impl Hardware {
             events: self.renderer_events.clone(),
         });
         cfg.console = self.console.clone();
+        cfg.console.host_time_zone_minutes_east = host_time_zone_minutes_east();
         let fast_disc = lock(&shared.settings).fast_disc;
         cfg.console.device_timing = disc_speed_from_env().or(Some(disc_speed(fast_disc)));
         cfg.handles = self.handles.clone();

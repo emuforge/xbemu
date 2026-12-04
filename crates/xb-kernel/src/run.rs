@@ -54,8 +54,13 @@ pub struct ConsoleConfig {
     /// `XC_LANGUAGE`: 1 English, 2 Japanese, 3 German, 4 French, 5 Spanish,
     /// 6 Italian, 7 Korean, 8 Chinese (traditional), 9 Portuguese.
     pub language: u32,
-    /// The time zone, minutes east of UTC.
-    pub time_zone_minutes_east: i32,
+    /// A time zone for this run, minutes east of UTC, in place of the
+    /// EEPROM's; `None`: the one the EEPROM keeps (the dashboard's, with its
+    /// daylight saving rules), or the host's when it keeps none.
+    pub time_zone_minutes_east: Option<i32>,
+    /// The host's offset from UTC now, daylight saving in it, minutes east:
+    /// the time zone of an EEPROM that keeps none.
+    pub host_time_zone_minutes_east: i32,
     /// Dolby Digital on (`XC_AUDIO_FLAGS`).
     pub surround: bool,
     /// The console's clock at boot is the host's moved by this much.
@@ -73,7 +78,8 @@ impl Default for ConsoleConfig {
             video_flags: video::HD_480P,
             av_pack: AvPack::Hdtv,
             language: 1,
-            time_zone_minutes_east: 0,
+            time_zone_minutes_east: None,
+            host_time_zone_minutes_east: 0,
             surround: false,
             clock_offset_ms: 0,
             region: None,

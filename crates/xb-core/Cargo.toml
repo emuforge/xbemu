@@ -23,6 +23,9 @@ xb-devices = { path = "../xb-devices" }
 xb-gpu = { path = "../xb-gpu" }
 xb-apu = { path = "../xb-apu" }
 log = "0.4"
+# MIT OR Unlicense, as forge-app has it: the host's time zone, for the
+# console's when its EEPROM keeps none.
+jiff = "0.2"
 # The savestate's compression (the tree's LZ4, as the disc images'). MIT.
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
 

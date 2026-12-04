@@ -87,7 +87,10 @@ new image is an NTSC or PAL console's by the first title's region, with a
 random serial number, MAC address (00:50:F2:xx:xx:xx) and online key, and
 its encrypted section under the MCPX 1.0 EEPROM key. On every run the game
 region (the configuration's, when it names one), the video standard and the
-DVD region follow the running title, and the video flags, audio flags,
-language and time zone are the configuration's (`ConsoleConfig`); those never
-reach the file, whatever a title saved. An image whose section checks under
-no known key is used as it is, its section in the clear.
+DVD region follow the running title, and the video flags, audio flags and
+language are the configuration's (`ConsoleConfig`); those never reach the
+file, whatever a title saved. The time zone is the image's, with its daylight
+saving rules, as a title or a dashboard saved it; an image with none, or a
+run given one, has that offset (the host's now when none is given) as the
+bias, without rules. An image whose section checks under no known key is used
+as it is, its section in the clear.

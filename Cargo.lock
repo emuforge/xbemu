@@ -2976,6 +2976,7 @@ dependencies = [
 name = "xb-core"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "libc",
  "log",
  "lz4_flex",

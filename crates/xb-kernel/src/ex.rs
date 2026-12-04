@@ -91,12 +91,15 @@ const AV_REFRESH_MASK: u32 = 0x00C0_0000;
 /// games 0x9C / password 0xA0 / movies 0xA4, online addresses 0xA8-0xB7, misc
 /// 0xB8, DVD region 0xBC).
 const NV: [(u32, usize, usize); 28] = [
+    // the time zone (XC_TIMEZONE_BIAS, then the standard and daylight
+    // names, dates and biases): where XAPI reads them and the dashboard
+    // saves them
     (0x00, 0x64, 4),
     (0x01, 0x68, 4),
-    (0x02, 0x6C, 4),
-    (0x03, 0x78, 4),
-    (0x04, 0x7C, 4),
-    (0x05, 0x88, 4),
+    (0x02, 0x78, 4),
+    (0x03, 0x88, 4),
+    (0x04, 0x6C, 4),
+    (0x05, 0x7C, 4),
     (0x06, 0x8C, 4),
     (0x07, 0x90, 4),
     (0x08, 0x94, 4),
@@ -564,17 +567,32 @@ impl Kernel {
             self.ex.set_region(2);
             log::debug!(target: "kernel", "ex: a disc for several regions, the language {lang_now}'s: Japan");
         }
-        // And the time zone: its offset from UTC now as the bias (UTC =
-        // local time + bias, minutes), without daylight saving rules of its
-        // own (no names, dates or standard / daylight biases).
-        wr32(&mut self.ex.eeprom, 0x64, cfg.time_zone_minutes_east.wrapping_neg() as u32);
-        self.ex.eeprom[0x68..0x70].fill(0);
-        self.ex.eeprom[0x78..0x80].fill(0);
-        self.ex.eeprom[0x88..0x90].fill(0);
+        // And the time zone: the one the EEPROM keeps, with its daylight
+        // saving rules, as the console keeps the dashboard's. None kept (a
+        // new EEPROM's zeros), or one given for the run: that offset from
+        // UTC as the bias (UTC = local time + bias, minutes), the host's
+        // now when none is given, without rules of its own (no names, dates
+        // or standard / daylight biases). With none the console's clock
+        // read UTC, and save times came out hours off.
+        let kept = self.ex.eeprom[0x64..0x90].iter().any(|&b| b != 0);
+        if !kept || cfg.time_zone_minutes_east.is_some() {
+            let east = cfg.time_zone_minutes_east.unwrap_or(cfg.host_time_zone_minutes_east);
+            wr32(&mut self.ex.eeprom, 0x64, east.wrapping_neg() as u32);
+            self.ex.eeprom[0x68..0x70].fill(0);
+            self.ex.eeprom[0x78..0x80].fill(0);
+            self.ex.eeprom[0x88..0x90].fill(0);
+        }
         self.ex.seal();
         self.ex.eeprom_ready = true;
         let e = &self.ex.eeprom;
-        log::debug!(target: "kernel", "ex: video flags {:08x}, AV pack {}, language {}, time zone bias {} min",
+        let zone = if cfg.time_zone_minutes_east.is_some() {
+            "given"
+        } else if kept {
+            "the EEPROM's"
+        } else {
+            "the host's"
+        };
+        log::debug!(target: "kernel", "ex: video flags {:08x}, AV pack {}, language {}, time zone bias {} min ({zone})",
             rd32(e, 0x94), av_pack_number(cfg.av_pack), rd32(e, 0x90), rd32(e, 0x64) as i32);
         log::debug!(target: "kernel", "ex: console serial {}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
             String::from_utf8_lossy(&e[0x34..0x40]), e[0x40], e[0x41], e[0x42], e[0x43], e[0x44], e[0x45],
@@ -1927,7 +1945,7 @@ mod tests {
         let mut t = kernel_with(|c| {
             c.console.video_flags = video::WIDESCREEN | video::PAL60;
             c.console.language = 4;
-            c.console.time_zone_minutes_east = 60;
+            c.console.time_zone_minutes_east = Some(60);
             c.console.surround = true;
         });
         t.k.title.game_region = 4;
@@ -1993,6 +2011,60 @@ mod tests {
         let third = image(&mut t);
         assert_eq!(rd32(&third, 0x30), eeprom_checksum(&third[0x34..0x60]));
         assert_eq!(std::fs::read(dir.join("eeprom.bin")).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_time_zone_is_the_eeproms_with_its_rules_else_the_hosts() {
+        let dir = std::env::temp_dir().join(format!("xb-kernel-tz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hdd")).unwrap();
+        let boot = |given: Option<i32>| {
+            let mut t = kernel_with(|c| {
+                c.console.time_zone_minutes_east = given;
+                c.console.host_time_zone_minutes_east = -300;
+            });
+            t.k.title.hdd_root = dir.join("hdd");
+            t
+        };
+        // none kept: the host's offset
+        let mut t = boot(None);
+        assert_eq!(rd32(&image(&mut t), 0x64) as i32, 300);
+        // the dashboard saves a zone with daylight saving, as XAPI's indices
+        // name its fields: Central European, the switch on the last Sunday of
+        // March and of October
+        let v = t.alloc(16);
+        for (index, value) in [
+            (0x00, (-60i32) as u32),
+            (0x01, u32::from_le_bytes(*b"CET\0")),
+            (0x02, 0x0005_000A),
+            (0x03, 0),
+            (0x04, u32::from_le_bytes(*b"CEST")),
+            (0x05, 0x0005_0003),
+            (0x06, (-60i32) as u32),
+        ] {
+            t.k.gm.w32(v, value).unwrap();
+            assert_eq!(
+                t.call32("ExSaveNonVolatileSetting", &[index, REG_DWORD, v, 4]),
+                STATUS_SUCCESS
+            );
+        }
+        let img = image(&mut t);
+        assert_eq!((rd32(&img, 0x78), rd32(&img, 0x7C)), (0x0005_000A, 0x0005_0003), "the dates");
+        assert_eq!(&img[0x6C..0x70], b"CEST", "the daylight name");
+        assert_eq!(rd32(&img, 0x8C) as i32, -60, "the daylight bias");
+        // the next boot keeps it, rules and all, whatever the host's is
+        let mut t = boot(None);
+        let next = image(&mut t);
+        assert_eq!(next[0x64..0x90], img[0x64..0x90]);
+        assert_eq!(query(&mut t, 0x05, 4).3, 0x0005_0003u32.to_le_bytes());
+        // one given replaces it for the run, without rules
+        let mut t = boot(Some(120));
+        let given = image(&mut t);
+        assert_eq!(rd32(&given, 0x64) as i32, -120);
+        for (at, what) in [(0x68, "names"), (0x78, "dates"), (0x88, "biases")] {
+            assert_eq!(given[at..at + 8], [0; 8], "no {what}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
