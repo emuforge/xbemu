@@ -363,13 +363,23 @@ static inline const char *hle_push_glsl(void)
  * each texel's image ran 0.42 of a texel (at 6x) past where the NV2A's
  * samples stop, and a font's quad sampled its neighbour's first column
  * along its right and bottom edges, a second line beside every letter of
- * Area 51's HUD and menus. The vertex stages declare HLE_SNAP_OUT_GLSL and
- * clear vSnap first. */
+ * Area 51's HUD and menus. In a 2D draw (HLE_FLAT2D_FLAG) a position is on
+ * a texel's centre where the NV2A's 1/16 truncation puts it there, within
+ * [-1/32, 1/32) of it here: Fable's title tiles share edges 2e-5 pixel
+ * apart (their corners' float error), one on 256.5 and the next just off
+ * it, so one moved and the other didn't, and a row of image pixels between
+ * them showed the black under the background, a thin line across the
+ * screen above 1x (#484). 3D draws move exact centres alone, as before.
+ * The vertex stages declare HLE_SNAP_OUT_GLSL and clear vSnap first. */
 #define HLE_TEXEL_EDGE_FLAG 4096u
 #define HLE_TEXEL_EDGE_GLSL(v) \
     "  { uint rsc = (pc.flags >> 16) & 255u;\n" \
     "    if (rsc > 1u && (pc.flags & 4096u) == 0u) {\n" \
-    "      vec2 e = vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc));\n" \
+    "      vec2 f = fract(" v ");\n" \
+    "      vec2 e = (pc.flags & 8192u) != 0u ?\n" \
+    "          vec2(greaterThanEqual(f, vec2(0.46875))) * vec2(lessThan(f, vec2(0.53125))) *\n" \
+    "              (f - 0.5 / float(rsc)) :\n" \
+    "          vec2(equal(f, vec2(0.5))) * (0.5 - 0.5 / float(rsc));\n" \
     "      vSnap.z = float(all(lessThan(abs(fract(" v " * 2.0 + 0.5) - 0.5), vec2(0.001))));\n" \
     "      " v " -= e;\n" \
     "      vSnap.xy = e * float(rsc); } }\n"

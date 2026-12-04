@@ -687,6 +687,17 @@ screen and movies on the CPU into its depth buffer's memory, rows 6144
 bytes apart, and draws them from there: read 5760 bytes apart, they were
 slanted lines.
 
+### 1.2.23: a 2D draw's positions near a texel's centre round to it (Fable's title screen)
+
+- `hw/xbox/hle/shader/ff.h`, `HLE_TEXEL_EDGE_GLSL`: in a 2D draw
+  (`HLE_FLAT2D_FLAG`) a position within [-1/32, 1/32) of a texel's centre
+  is taken as on it, as the NV2A's 1/16 truncation puts it there; 3D draws
+  move exact centres alone, as before.
+
+Why: Fable: The Lost Chapters' title screen is made of tiles whose edges
+meet a tiny fraction of a pixel apart; one edge moved and the next did
+not, and above 1x a thin black line ran across the screen.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
