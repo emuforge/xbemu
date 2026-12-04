@@ -805,6 +805,22 @@ it before the picture was in memory: a black hole in the bodywork where
 the number goes (TOCA Race Driver 2 and Pro Race Driver build theirs the
 same way).
 
+### 1.2.27: a read of a frame no longer on screen gets the frame first (Splinter Cell Double Agent)
+
+- `hw/xbox/hle/mem/barrier.c`, `hle_mem_stale_access_rw`: a guest read of
+  a protected frame buffer that is no longer the one shown has the frame's
+  image written into the memory first, as the shown one's does; a store
+  into it still only gives its access back.
+- xbased's host half tells a read from a store where its fault handler
+  did not know (`native/hle/dirty.c`); xbemu's fault path passes whether
+  the access was a store (`xb_mem::WriteTracker::on_fault`,
+  `xb_gpu::MemEvents::stale_access`), so nothing changes on its side.
+
+Why: Splinter Cell Double Agent copies its last frame into a texture to
+show while a mission's start saves, and the copy read memory the frame had
+never reached: the SAVING GAME screen showed garbage or the old difficulty
+menu.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

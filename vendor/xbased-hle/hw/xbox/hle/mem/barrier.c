@@ -300,9 +300,10 @@ static void stale_unlock(void)
  * ~90 us (the RP5: Forza, 1.2 MB a range); given back at each swap, the
  * frames' were ~0.4 ms of every swap. Kept, a double-buffered title's two
  * frame buffers are protected after its first two swaps and no swap changes
- * any; a touch of one no longer on screen just gives its access back (no
+ * any; a store into one no longer on screen just gives its access back (no
  * copy: a back buffer's memory as before, Bink movies drawn into it on the
- * CPU), so a title that does that pays a fault and one change a frame.
+ * CPU), so a title that does that pays a fault and one change a frame. A
+ * read of one gets its image first, as the frame on screen's does.
  * hle_barrier_guard's ranges share the table, each with its fill. */
 #define STALE_RANGES 4
 #define GUARD_RANGES 128
@@ -963,11 +964,18 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
     na_drop((unsigned)i);
     const uint64_t st = __atomic_load_n(&g_stale, __ATOMIC_ACQUIRE);
     const bool shown = st == ((uint64_t)lo << 32 | len);
-    if (!shown) {
-        stale_unlock();                     /* not the frame on screen: its access back only */
+    if (!shown && write) {
+        stale_unlock();                     /* a store into a frame no longer on screen: its access back only */
         return;
     }
-    __atomic_store_n(&g_stale, 0, __ATOMIC_RELEASE);
+    /* A read of one no longer on screen gets its image as well: the console's
+     * back buffer holds the frame shown before it. Splinter Cell Double
+     * Agent copies its back buffer into a texture as a mission starts and
+     * persists it for the mission's loading screen; from the memory the GPU
+     * never wrote, that screen was an older frame, or garbage after a boot. */
+    if (shown) {
+        __atomic_store_n(&g_stale, 0, __ATOMIC_RELEASE);
+    }
     stale_unlock();
     /* the image into the memory, then the wait for the copy (the guest's
      * thread is the only one that touches guest memory through its views),
