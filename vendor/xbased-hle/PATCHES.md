@@ -775,6 +775,18 @@ texel, and the glow around Sam's goggles and other small lights came out
 in separate stripes. Reading between texel pairs, the glow comes out soft
 (xbased compared it with the Xbox Series X's).
 
+### 1.2.26: a new target over the bound one's memory takes the CPU's writes there first (Tony Hawk's American Wasteland)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `rt_mem_taken`, called by `object` for a
+  new linear target: the bound colour target over some of its memory takes
+  the CPU's writes there into its image (`rt_cpu_upload`) before the new
+  target takes the pages' dirty bits.
+
+Why: Tony Hawk's American Wasteland draws each graffiti tag into a small
+target in its own heap, frees it and draws the next tag over the same
+memory. The first tag's picture was written back over the new block's
+header and the game crashed on the first loading screen.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

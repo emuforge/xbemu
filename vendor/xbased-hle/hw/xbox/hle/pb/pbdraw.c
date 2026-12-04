@@ -876,6 +876,29 @@ static void cube_face_join(PbObj *o)
     }
 }
 
+static bool rt_cpu_upload(uint32_t id, bool used);
+
+/* A new target's memory takes its pages' dirty bits (the CPU's writes from
+ * then on, object()): the bound colour target over some of that memory
+ * takes the CPU's writes there into its image first. The decoder meets the
+ * new target before the bound one's unbind, whose writeback looks for those
+ * writes by the same bits (rt_cpu_upload): finding none, it put its older
+ * image over them. Tony Hawk's American Wasteland draws a graffiti tag into
+ * a 64 x 64 target from its own heap, frees it and draws the next tag into
+ * one allocated over the same memory: the first tag's writeback landed over
+ * the new block's header, and the free took a pixel for its offset (an
+ * access violation on the first loading screen, #504). */
+static void rt_mem_taken(uint32_t pa, uint32_t len)
+{
+    const PbObj *b = g_pd.rt_obj;
+    if (b && b->d.pitch && b->d.pa == pa && b->d.pitch * b->d.h == len) {
+        return;                             /* (the same memory: the bound one again) */
+    }
+    if (b && b->d.pitch && b->d.pa < pa + len && pa < b->d.pa + b->d.pitch * b->d.h) {
+        rt_cpu_upload(b->id, false);
+    }
+}
+
 /* The object for a surface (memory, format, pitch, size), made the first
  * time; 0 if none can be. A linear surface's height is only what its clip
  * reaches (the NV2A has none): a view of the top rows of one already made,
@@ -964,6 +987,7 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
     c->s = o->d;
     hle_fe_commit();
     if (pitch) {
+        rt_mem_taken(pa, pitch * h);
         hle_mem_written(pa, pitch * h);     /* CPU writes from now on (rt_cpu_sync) */
         obj_edges_set(o);
         restored_pixels(o);
