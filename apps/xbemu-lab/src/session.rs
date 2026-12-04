@@ -16,7 +16,7 @@ use forge_lab::route::{Recorder, Route, STAYS_MS, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xb_core::pad::{analog, button};
-use xb_core::{Core, CoreConfig, CoreState, NullSink, PORTS, PadState, Settings};
+use xb_core::{Core, CoreConfig, CoreState, CpuBackend, NullSink, PORTS, PadState, Settings};
 
 use crate::record::Record;
 
@@ -114,10 +114,16 @@ pub struct Session {
 impl Session {
     /// Boots the record's disc image. The console's hard disk is in
     /// `folder/data`, so a title finds what an earlier session saved there.
+    /// `cpu` is the CPU backend.
     ///
     /// # Errors
     /// The record, saying why the title did not boot.
-    pub fn boot(mut record: Record, folder: &Path, data: &str) -> Result<Self, Box<Record>> {
+    pub fn boot(
+        mut record: Record,
+        folder: &Path,
+        data: &str,
+        cpu: CpuBackend,
+    ) -> Result<Self, Box<Record>> {
         let log = format!("{}.log", Record::file(record.method).trim_end_matches(".json"));
         if let Ok(file) = File::create(folder.join(log)) {
             let logger = FileLog { file: Mutex::new(file), start: Instant::now() };
@@ -128,7 +134,8 @@ impl Session {
         }
         // Sessions run side by side: none asks for the host's performance
         // profile. Loading is not what is looked at, so it is fast.
-        let settings = Settings { host_performance: false, fast_disc: true, ..Settings::default() };
+        let settings =
+            Settings { host_performance: false, fast_disc: true, cpu, ..Settings::default() };
         let config = CoreConfig {
             disc: record.disc.clone(),
             hdd: folder.join(data).join("hdd"),

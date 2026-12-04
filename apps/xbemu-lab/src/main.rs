@@ -23,14 +23,15 @@ use forge_lab::route::Route;
 
 use record::Record;
 use session::{Replay, Session};
+use xb_core::CpuBackend;
 
 const USAGE: &str = "usage:
-  xbemu-lab sweep IMAGE|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+  xbemu-lab sweep IMAGE|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--cpu CPU] [--out DIR]
       run titles unattended, each in its own process; without --again, those
       this build has not run
   xbemu-lab summary [--out DIR]
       what the sweeps and sessions found, failures grouped by cause
-  xbemu-lab serve IMAGE [--out DIR]
+  xbemu-lab serve IMAGE [--cpu CPU] [--out DIR]
       start a live session, paused between requests; it prints its folder
   xbemu-lab ask SESSION 'COMMAND; COMMAND...'
       press BUTTONS [HOLD_MS [RUN_MS]] | wait [MS] | settle [MAX_MS [STILL_MS]] |
@@ -45,6 +46,7 @@ const USAGE: &str = "usage:
       for results/ and its pictures, for a release; look at them first
 
 OUTCOME: running relaunched exited fatal boot-error crashed hung
+CPU: auto (the default: KVM where the host has it) kvm translator
 DIR is local/lab unless given. It has pictures, savestates and file names of
 yours, and stays on this machine; only what pack writes is to be shared.";
 
@@ -83,6 +85,16 @@ impl Args {
         number.ok_or_else(|| format!("--{name} is a number from 1 to {most}"))
     }
 
+    /// The CPU backend `--cpu` names, `auto` unless given.
+    fn cpu(&self) -> Result<CpuBackend, String> {
+        match self.options.get("cpu").map(String::as_str) {
+            None | Some("auto") => Ok(CpuBackend::Auto),
+            Some("kvm") => Ok(CpuBackend::Kvm),
+            Some("translator") => Ok(CpuBackend::Translator),
+            Some(other) => Err(format!("--cpu {other}: auto, kvm or translator")),
+        }
+    }
+
     fn out(&self) -> PathBuf {
         self.options.get("out").map_or_else(|| PathBuf::from("local/lab"), PathBuf::from)
     }
@@ -103,12 +115,12 @@ fn main() -> ExitCode {
     };
     let read = |known: &[&str]| Args::read(rest, known);
     let result = match command.as_str() {
-        "sweep" => read(&["jobs", "seconds", "again", "out"]).and_then(|a| sweep(&a)),
-        "sweep-one" => read(&["seconds", "out"]).and_then(|a| sweep_one(&a)),
+        "sweep" => read(&["jobs", "seconds", "again", "cpu", "out"]).and_then(|a| sweep(&a)),
+        "sweep-one" => read(&["seconds", "cpu", "out"]).and_then(|a| sweep_one(&a)),
         "replay" => read(&["times", "idle", "out"]).and_then(|a| replay(&a)),
         "replay-one" => read(&["idle", "out"]).and_then(|a| replay_one(&a)),
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
-        "serve" => read(&["out"]).and_then(|a| serve(&a)),
+        "serve" => read(&["cpu", "out"]).and_then(|a| serve(&a)),
         "ask" => read(&[]).and_then(|a| ask(&a)),
         "vouch" => read(&["by"]).and_then(|a| vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| pack(&a)),
@@ -174,6 +186,8 @@ fn is_image(path: &Path) -> bool {
 fn sweep(args: &Args) -> Result<(), String> {
     let jobs = args.number("jobs", 4, 256)? as usize;
     let seconds = args.number("seconds", 45, LONGEST)?;
+    let cpu = args.options.get("cpu").cloned();
+    args.cpu()?;
     let again = args.options.get("again").map(|name| {
         let outcome = Outcome::ALL.into_iter().find(|o| o.name() == name);
         outcome.ok_or_else(|| format!("{name} is no outcome; see xbemu-lab help"))
@@ -216,7 +230,7 @@ fn sweep(args: &Args) -> Result<(), String> {
     let (total, done) = (work.len(), AtomicUsize::new(0));
     println!("{total} titles to run, {jobs} at a time, {seconds} s each");
     queue::each(work, jobs, |(record, folder)| {
-        let result = sweep_title(&program, record, &folder, seconds);
+        let result = sweep_title(&program, record, &folder, seconds, cpu.as_deref());
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         match result {
             Ok(r) => println!(
@@ -240,6 +254,7 @@ fn sweep_title(
     mut record: Record,
     folder: &Path,
     seconds: u64,
+    cpu: Option<&str>,
 ) -> Result<Record, String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     for old in std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
@@ -254,7 +269,9 @@ fn sweep_title(
     command
         .arg("sweep-one")
         .arg(&record.disc)
-        .args(["--seconds", &seconds.to_string(), "--out"])
+        .args(["--seconds", &seconds.to_string()])
+        .args(cpu.map(|cpu| ["--cpu", cpu]).into_iter().flatten())
+        .arg("--out")
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -279,7 +296,7 @@ fn sweep_one(args: &Args) -> Result<(), String> {
     let (disc, folder) = (args.one()?, args.out());
     let info = disc_info(disc)?;
     let record = Record::new(disc, &info, Who::Unattended);
-    match Session::boot(record, &folder, "sweep-data") {
+    match Session::boot(record, &folder, "sweep-data", args.cpu()?) {
         Ok(mut session) => {
             session.sweep(Duration::from_secs(args.number("seconds", 45, LONGEST)?));
             // Before the machine stops, in case that fails.
@@ -360,6 +377,7 @@ fn replay_one(args: &Args) -> Result<(), String> {
         Record::new(Path::new(disc), &info, Who::Unattended),
         &folder,
         "replay-data",
+        CpuBackend::Auto,
     ) {
         Ok(mut session) => {
             let idle = Duration::from_secs(args.number("idle", 60, LONGEST)?);
@@ -411,7 +429,7 @@ fn serve(args: &Args) -> Result<(), String> {
     let record = Record::new(disc, &info, Who::Agent);
     let folder = record.folder(&args.out());
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    match Session::boot(record, &folder, "data") {
+    match Session::boot(record, &folder, "data", args.cpu()?) {
         Ok(mut session) => {
             let served = live::serve(&mut session, &folder);
             session.shutdown();

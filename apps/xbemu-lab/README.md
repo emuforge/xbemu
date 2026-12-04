@@ -46,6 +46,10 @@ xbemu-lab serve game.cci        # prints the session's folder; runs until quit
 xbemu-lab ask SESSION 'wait 9000; press start; wait 2000'
 ```
 
+`--cpu translator` (or `kvm`) runs a session or a sweep on that CPU backend,
+to see what a change does on each; `auto`, the default, is KVM where the host
+has it, as the app's.
+
 Each answer names a picture (`view`) of what the title now shows. **The
 title is paused between requests**, so time taken to look and think does
 not pass for it. A session ends by itself after 15 minutes without a
