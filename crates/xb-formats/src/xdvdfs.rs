@@ -52,6 +52,9 @@ const ENTRY_HEAD: usize = 14;
 /// byte and a separator and the kernel's paths are at most 260 characters,
 /// so nothing a title can open is deeper.
 const WALK_DEPTH: usize = 130;
+/// The longest name FATX holds, and so a copy made through a tool that keeps
+/// to it.
+const FATX_NAME_MAX: usize = 42;
 
 /// A file or directory of the disc.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +88,27 @@ struct RawEntry<'a> {
 }
 
 impl RawEntry<'_> {
+    /// Whether the name is `component` as a copy tool that keeps to FATX's
+    /// 42 characters leaves a longer one: its first 42, or its stem cut so
+    /// that its extension (from the last dot) still fits.
+    fn is_cut_from(&self, component: &str) -> bool {
+        let want: Vec<char> = component.chars().collect();
+        if self.name.len() != FATX_NAME_MAX || want.len() <= FATX_NAME_MAX {
+            return false;
+        }
+        let same = |have: &[u8], want: &[char]| {
+            have.len() == want.len()
+                && have.iter().zip(want).all(|(&b, c)| c.eq_ignore_ascii_case(&char::from(b)))
+        };
+        let head = same(self.name, &want[..FATX_NAME_MAX]);
+        let ext = want.iter().rposition(|&c| c == '.').map_or(0, |dot| want.len() - dot);
+        let stem = ext != 0
+            && ext < FATX_NAME_MAX
+            && same(&self.name[..FATX_NAME_MAX - ext], &want[..FATX_NAME_MAX - ext])
+            && same(&self.name[FATX_NAME_MAX - ext..], &want[want.len() - ext..]);
+        head || stem
+    }
+
     fn to_owned(self) -> DirEntry {
         DirEntry {
             name: self.name.iter().map(|&b| char::from(b)).collect(),
@@ -267,6 +291,15 @@ impl<S: BlockSource> Xdvdfs<S> {
     }
 
     /// Finds `name` in the directory `dir`, ASCII case-insensitively.
+    ///
+    /// A name longer than FATX's 42 characters that is not there is also
+    /// found as a tool that keeps to them cut it ([`RawEntry::is_cut_from`]):
+    /// Midnight Club 3: DUB Edition Remix asks for its tournaments' loading
+    /// screens by names of 43 characters
+    /// (`flash\loadscreen_career_tournament_DetMuscle.xbck`), and a copy made
+    /// so has them cut. The open failed, and the game stopped at the disc
+    /// error as a tournament started, as it does on a console that runs it
+    /// from its hard disk.
     pub fn lookup_in(&self, dir: &DirEntry, name: &str) -> Result<DirEntry> {
         let table = self.table(dir)?;
         let mut found = None;
@@ -276,6 +309,17 @@ impl<S: BlockSource> Xdvdfs<S> {
             }
             found.is_some()
         });
+        if found.is_none() && name.chars().count() > FATX_NAME_MAX {
+            each_entry(&table, |e| {
+                if e.is_cut_from(name) {
+                    found = Some(e.to_owned());
+                }
+                found.is_some()
+            });
+            if let Some(e) = &found {
+                log::debug!(target: "disc", "{name} found as {} (the copy's name was cut)", e.name);
+            }
+        }
         found.ok_or(Error::NotFound)
     }
 
@@ -630,6 +674,30 @@ pub(crate) mod tests {
                 assert_eq!(fs.lookup(&p).unwrap(), e);
             }
         }
+    }
+
+    #[test]
+    fn a_name_past_42_characters_is_found_as_a_copy_tool_cut_it() {
+        // Midnight Club 3: DUB Edition Remix's 43-character name, cut both ways
+        let long = "loadscreen_career_tournament_DetMuscle.xbck";
+        let (head, stem) = (&long[..42], format!("{}.xbck", &long[..37]));
+        let tree = vec![Node::dir(
+            "flash",
+            vec![
+                Node::file(head, vec![1]),
+                Node::file(&stem.replace("Muscl", "Other"), vec![2]),
+                Node::file(&format!("x{}", &stem[1..]), vec![3]),
+            ],
+        )];
+        let fs = Xdvdfs::open(MemSource(build(0, Links::Balanced, &tree))).unwrap();
+        assert_eq!(fs.lookup(&format!("flash\\{long}")).unwrap().name, head);
+        let other = long.replace("Muscle", "Other!");
+        let found = fs.lookup(&format!("FLASH\\{}", other.to_uppercase())).unwrap();
+        assert_eq!(found.name, stem.replace("Muscl", "Other"), "the stem cut, the extension kept");
+        let short = format!("flash\\{}", &long[..41]);
+        assert!(matches!(fs.lookup(&short), Err(Error::NotFound)), "only past 42");
+        let cut_other = format!("y{}", &long[1..]);
+        assert!(matches!(fs.lookup(&format!("flash\\{cut_other}")), Err(Error::NotFound)));
     }
 
     #[test]
