@@ -330,6 +330,9 @@ typedef struct HleCmdDraw {
     float fog_carry[6];         /* the fog (oFog.x) the draw's vertex i finds left for it, at
                                    i mod 6 (the vertex 6 before it, pb/pbdraw.c g_fogc), for
                                    a program writing no oFog; NaN: nothing left yet */
+    uint32_t flat2d;            /* 1: positions without perspective (w the same for every
+                                   vertex: pb/pbdraw.c flat2d), a 2D draw: its stages read
+                                   where the console reads at a resolution scale (ff.h) */
 } HleCmdDraw;
 
 /* The HLE_OP_DRAW (or HLE_OP_DRAW_MORE) record just before it in the ring,

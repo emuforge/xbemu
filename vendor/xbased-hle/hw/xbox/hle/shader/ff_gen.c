@@ -507,7 +507,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
     if (k->wbuf) {
         put(&b, HLE_WBUF_IN_GLSL);
     }
-    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL HLE_UNSNAP_GLSL);
+    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
     if (k->sblend || (k->fbfetch & ~HLE_FB_ZEQ)) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
@@ -516,11 +516,14 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
         put(&b, HLE_ZEQ_DECL_GLSL);
     }
     put(&b, "void main() {\n  vec4 cur = vDiffuse, tmp = vec4(0.0), r;\n");
-    /* the coordinates where the vertices were, read at the console pixel's
-     * centre over a 2D quad (ff.h), before any stage can discard */
+    /* a 2D draw's coordinates where the vertices were, read at the console
+     * pixel's centre (ff.h), before any stage can discard; any other draw's
+     * as they come */
     for (unsigned s = 0; s < k->nstages; s++) {
-        if (k->st[s].texture) {
+        if (k->st[s].texture && k->two_d) {
             put(&b, "  vec4 vTex%u = snap2d(%uu, unsnap(vTex%ui));\n", s, s, s);
+        } else if (k->st[s].texture) {
+            put(&b, "  vec4 vTex%u = vTex%ui;\n", s, s);
         }
     }
     if (k->wbuf) {

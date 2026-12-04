@@ -259,6 +259,8 @@ static struct {
      * flipped_pa, a flip there: the swap that comes is one flipped */
     uint32_t ahead_pa, flipped_pa;
     uint64_t swap_wseq;                 /* wseq at the last swap */
+    HleVshUse vuse;                     /* what the last program() reads (hle_vsh_uses) */
+    bool vuse_ok;
     uint64_t flipped_presents;
     uint64_t shown;
     int64_t flipped_ns;                 /* the last flip (hle_now_ns) */
@@ -2557,10 +2559,32 @@ static void vsh_forget(void)
     g_vh_prog.ok = g_vh_ff.ok = false;
 }
 
+/* What each program reads (hle_vsh_uses), by its hash: worked out once, the
+ * last one's in g_pd.vuse. xbased 1.2.14 has it for the constants a draw
+ * uploads; here only its position's w is read, by flat2d (1.2.22). */
+static struct {
+    uint64_t h;
+    HleVshUse u;
+    bool have, ok;
+} g_vuse[512];
+
+static void program_use(uint64_t h, const void *slots, uint32_t n)
+{
+    const unsigned i = (unsigned)(h ^ (h >> 29)) & 511u;
+    if (!g_vuse[i].have || g_vuse[i].h != h) {
+        g_vuse[i].h = h;
+        g_vuse[i].have = true;
+        g_vuse[i].ok = hle_vsh_uses((const uint32_t *)slots, n, &g_vuse[i].u);
+    }
+    g_pd.vuse = g_vuse[i].u;
+    g_pd.vuse_ok = g_vuse[i].ok;
+}
+
 /* The program from PROGRAM_START to its final instruction. */
 static uint64_t program(void)
 {
     uint32_t start = R(NV097_SET_TRANSFORM_PROGRAM_START);
+    g_pd.vuse_ok = false;
     if (start >= HLE_VSH_MAX_SLOTS) {
         return 0;
     }
@@ -2568,6 +2592,7 @@ static uint64_t program(void)
      * its program, its slots not compared again (up to 2 KB a draw) */
     VshHash *vc = &g_vh_prog;
     if (vc->ok && vc->pgen == g_pd.pgen && vc->start == start) {
+        program_use(vc->h, vc->slots, vc->n);
         return vsh_put(vc->h, vc->slots, vc->n);
     }
     uint32_t n = 0;
@@ -2580,6 +2605,7 @@ static uint64_t program(void)
     const uint64_t h = send_vsh(g_pd.pmem[start], n, vc);
     vc->pgen = g_pd.pgen;
     vc->start = start;
+    program_use(h, g_pd.pmem[start], n);
     return h;
 }
 
@@ -4729,6 +4755,96 @@ void hle_pbd_idle_seen(void)
     }
 }
 
+/* A 2D draw: on the frame, its positions' w the same at every vertex (no
+ * perspective: menus, HUDs, fonts, whatever matrix or program places them):
+ * a constant's dot with the position whose x, y and z are 0, the constants
+ * alone, or the vertices sharing it. The program's w through hle_vsh_uses
+ * (wpos, wdep), the fixed function's through the composite matrix's last row
+ * (shader/ffhw.c: w = its dot with the position, eye space when skinning).
+ * Decided here once a draw (with vk/draw.c two_d's depth test and texture):
+ * only a 2D draw's pixel stage reads where the console reads at a resolution
+ * scale (shader/ff.h), every other's has none of that code. */
+#define FLAT2D_MAX 4096u        /* vertices a draw's w is compared over (a HUD's, a menu's) */
+
+static uint32_t flat2d(bool ff)
+{
+    /* drawn on the frame (a target the display's size): menus, HUDs and
+     * fonts are; a small target's 2D draws are effects (Midnight Club 3's
+     * 256 x 256 passes: at 8x their reading at the console's pixels was the
+     * whole of the 2D work's cost, 13% of the GPU's time a frame) */
+    const PbObj *t = g_pd.rt_obj;
+    if (g_pd.disp_w && g_pd.disp_h && (!t || t->d.w < g_pd.disp_w || t->d.h < g_pd.disp_h)) {
+        return 0;
+    }
+    float row[4] = { 0.0f, 0.0f, 0.0f, 1.0f };     /* the w: row . v0 */
+    bool v0w = false;
+    if (ff) {
+        memcpy(row, &g_pd.r[0x06B0 >> 2], sizeof(row));   /* SET_COMPOSITE_MATRIX row 3 */
+    } else if (!g_pd.vuse_ok) {
+        return 0;
+    } else if (g_pd.vuse.wpos >= 0 && g_pd.vuse.wpos < HLE_VSH_CONSTANTS) {
+        memcpy(row, g_pd.consts[g_pd.vuse.wpos], sizeof(row));
+    } else if (g_pd.vuse.wdep == 0) {
+        return 1;                           /* the constants' alone */
+    } else if (g_pd.vuse.wdep == HLE_VSH_WDEP_V0W) {
+        v0w = true;                         /* the position's w's (D3D's pre-transformed: 1 / rhw) */
+    } else {
+        return 0;
+    }
+    if (!v0w && row[0] == 0.0f && row[1] == 0.0f && row[2] == 0.0f) {
+        return row[3] != 0.0f;              /* no perspective in the matrix */
+    }
+    /* A perspective matrix (or pre-transformed vertices) over vertices that
+     * share their w (text and panels on a plane facing the camera: Prince of
+     * Persia: The Sands of Time's menus, at the depth they stand in; Area
+     * 51's, its rhw 1): each vertex's w, the first two apart ending it (a 3D
+     * mesh's, at once). The fixed function's when it doesn't skin (skinned,
+     * its w is the blended position's). */
+    if (ff && (R(0x0328) & 7)) {
+        return 0;
+    }
+    const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT);
+    uint32_t vsize = 0;                     /* an inline array's vertex bytes (fogc_inputs) */
+    for (unsigned a = 0; g_pd.ninl && a < ATTRS; a++) {
+        const uint32_t f = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a);
+        vsize += (f >> 4) & 0xF ? (attr_bytes(f) + 3) & ~3u : 0;
+    }
+    const uint32_t n = g_pd.nimm ? g_pd.nimm : g_pd.ninl ? (vsize ? g_pd.ninl * 4 / vsize : 0) : g_pd.nidx;
+    if (!n || n > FLAT2D_MAX || (!g_pd.nimm && !((fmt >> 4) & 0xF))) {
+        return 0;
+    }
+    const uint32_t nb = hle_vimm_element_bytes(fmt & 0xFF);
+    const uint64_t base = (uint64_t)(R(NV097_SET_VERTEX_DATA_ARRAY_OFFSET) & 0x7FFFFFFFu);
+    float w0 = 0.0f;
+    bool have = false;
+    for (uint32_t p = 0; p < n; p++) {
+        float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (g_pd.nimm) {
+            memcpy(v, g_pd.imm + (size_t)p * ATTRS * 4, sizeof(v));
+        } else if (g_pd.ninl) {
+            if (!nb) {
+                return 0;
+            }
+            hle_vimm_element(fmt & 0xFF, (const uint8_t *)g_pd.inl + (size_t)p * vsize, v);   /* the position first */
+        } else {
+            const uint64_t pa = base + (uint64_t)(fmt >> 8) * g_pd.idx[p];
+            const uint8_t *src = nb && pa < hle_ram_size() ? hle_pa_ptr((uint32_t)pa, nb) : NULL;
+            if (!src) {
+                return 0;
+            }
+            hle_vimm_element(fmt & 0xFF, src, v);
+        }
+        const float wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + v[3] * row[3];
+        if (!have) {
+            w0 = wv;
+            have = true;
+        } else if (fabsf(wv - w0) > fabsf(w0) * 1e-5f) {
+            return 0;
+        }
+    }
+    return have && (v0w || w0 != 0.0f);
+}
+
 /* vertex p's inputs: the arrays' (the inline array's, vsize bytes a vertex,
  * or the immediate vertices'), the rest the current values */
 static void fogc_inputs(uint32_t p, uint32_t vsize, float in[ATTRS][4])
@@ -4976,6 +5092,7 @@ static void emit(HleCmdDraw *d)
     state();
     uint32_t zf = (R(NV097_SET_SURFACE_FORMAT) >> 4) & 0xF;
     d->vsh = ff ? ff_program() : program();
+    d->flat2d = flat2d(ff);
     d->fog_carry_on = 0;
     if (!ff) {
         fogc_emit(d);

@@ -645,6 +645,37 @@ its shadows and keeps only the pixels at the depth of the first pass. Far
 off, the two passes came out a few steps apart, and the shadows on distant
 buildings and under the ledges flickered in bands as the camera moved.
 
+### 1.2.22: only 2D draws read where the console reads, and all their letters alike (Prince of Persia's menus, Midnight Club 3)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `flat2d`, decided once a draw (`emit`): a
+  draw on a target of the display's size whose positions have the same w
+  at every vertex (a fixed-function draw's composite matrix, a program's
+  through `hle_vsh_uses`); `HleCmdDraw.flat2d` (`front/cmd.h`).
+- `hw/xbox/hle/vk/draw.c`: `two_d`, such a draw (or a fixed-function one
+  pre-transformed or without perspective) at a resolution scale, with no
+  depth test that decides anything and a texture of the console's
+  resolution; it goes in the pixel keys (`HleFfPsKey.two_d`,
+  `HlePshKey.two_d`) and the push block (`HLE_FLAT2D_FLAG`, for the uber
+  shader).
+- `hw/xbox/hle/shader/ff.h`, `ff_gen.c`, `psh.c`: only a 2D draw's shaders
+  have the code of change "1.2.19 and 1.2.21" above, and it reads every
+  quad at the console's pixels, not only quads on the console's pixel
+  grid.
+- `hw/xbox/hle/shader/vsh.c`, `vsh.h`: `HleVshUse` and `hle_vsh_uses`
+  (xbased 1.2.14, which uses them to upload only the constants a program
+  reads, not taken here), with 1.2.22's `wpos` and `wdep`: what a program's
+  `oPos.w` is made of. `pbdraw.c`: `program_use`, `g_vuse`, `g_pd.vuse`
+  (1.2.14's), set by `program()`; here only `flat2d` reads them.
+
+Why: in Prince of Persia: The Sands of Time's menus the letters of one
+word, set off the console's pixel grid, came out some sharp, some soft;
+and the 2D reading in every draw's shaders still cost Midnight Club 3 GPU
+time.
+
+Fitted: a run of draws (change 14) is sent with its first draw's
+`flat2d`, which its later strips share; a 2D reading also needs no depth
+test that decides anything, which a 3D mesh's strips have.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

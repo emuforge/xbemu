@@ -150,6 +150,9 @@ typedef struct HleFfPsKey {
                                          its pixel as the earlier draws left it (uFb),
                                          as the NV2A's texture unit reads the memory
                                          the draw renders */
+    uint8_t two_d;                    /* a 2D draw at a resolution scale (HleCmdDraw
+                                         flat2d): its stages read where the console reads
+                                         (HLE_UNSNAP_GLSL); 0: as interpolated, no code */
 } HleFfPsKey;
 
 /* Push constants (std430 layout, <= 256 bytes: 256 used); HLE_PUSH_GLSL
@@ -373,38 +376,47 @@ static inline const char *hle_push_glsl(void)
 /* vSnap: xy the move (image pixels), z 1 when the vertex is on the console's
  * pixel grid (a centre or an edge, both ways: a 2D quad's) */
 #define HLE_SNAP_OUT_GLSL "layout(location = 22) flat out vec4 vSnap;\n"
-/* The pixel stage's side: t (an interpolated texture coordinate) where the
- * vertices were before HLE_TEXEL_EDGE_GLSL moved them; unmoved, t as it is.
+/* A 2D draw's pixel stage (vk/draw.c two_d, decided on the CPU once a
+ * draw: positions without perspective on the frame, whatever matrix or
+ * program places them, no depth test that decides anything, a texture of
+ * the console's resolution: a menu's, a HUD's, a font's), at a resolution
+ * scale, reads its textures as the console does; only its shaders have this
+ * code (the keys' two_d, HLE_FLAT2D_FLAG for the interpreters), every other
+ * draw's samples as interpolated and costs what it did before it.
  *
- * snap2d (s: the stage, a 2D one; t unsnapped): over a 2D quad (its
- * provoking vertex on the console's pixel grid, vSnap.z: SeaBlade's menus
- * put their letters' edges on pixel edges, Area 51 on pixel centres), a
- * texture of the console's resolution (HleFfPush.flags bit 4 + s clear: not
- * a target at the resolution scale) that its pixels cross a texel or more of
- * each (a font's, an icon's, 1:1) is read where the NV2A reads it, at the
- * centre of the console pixel the image pixel lies in. Bilinear at every
- * image pixel, the outer ones of each quad still took up to 42% of the texel
- * past its edge, the next glyph's, a thin line beside each letter. A texture
- * stretched over more pixels than texels keeps its smooth reading (its edge
- * texels barely move), and a target at the scale keeps its own detail. Both
- * before any discard (their derivatives), and only where they act: the
- * draw's words and vSnap (flat: the primitive's, so the same in all of a
- * quad's invocations, helpers too) keep the derivatives in control flow
- * uniform over each quad. Taken at every pixel of every draw, their
- * derivatives gave Midnight Club 3 at 5x 45% more GPU time a second than
- * 1.2.18 (#482: 146 ms -> 212 ms; 167 ms like this), and it stuttered where
- * the GPU had been enough: the 3D draws' vertices never move and their
- * stages read t as it is. */
+ * unsnap: t (an interpolated texture coordinate) where the vertices were
+ * before HLE_TEXEL_EDGE_GLSL moved them; unmoved, t as it is.
+ *
+ * snap2d (s: the stage, a 2D one; t unsnapped): a texture of the console's
+ * resolution (HleFfPush.flags bit 4 + s clear: not a target at the
+ * resolution scale) that the console's pixels cross a texel or more of each
+ * (a font's, an icon's, 1:1) is read where the NV2A reads it, at the centre
+ * of the console pixel the image pixel lies in: the console's picture of
+ * the quad, each of its pixels on the image's. Bilinear at every image
+ * pixel, the outer ones of each quad took up to 42% of the texel past its
+ * edge, the next glyph's, a thin line beside each letter (Area 51); read so
+ * only over quads on the console's pixel grid, the letters of one word set
+ * off that grid (Prince of Persia: The Sands of Time's menus, proportional
+ * places at the depth they stand in) came out some sharp, some smooth. A
+ * texture stretched over more pixels than texels keeps its smooth reading
+ * (its edge texels barely move), and a target at the scale keeps its own
+ * detail. Both before any discard (their derivatives); the draw's words
+ * and vSnap (flat: the primitive's, so the same in all of a quad's
+ * invocations, helpers too) keep the derivatives in uniform control flow.
+ * In every draw's shaders (1.2.19, 1.2.21) the 2D reading cost Midnight
+ * Club 3 at 5x 45%, then 14% more GPU time than 1.2.18 (#482); over its
+ * screen-facing sprites and 256 x 256 effect passes, still 15% at 8x. */
+#define HLE_FLAT2D_FLAG 8192u
 #define HLE_UNSNAP_GLSL \
     "layout(location = 22) flat in vec4 vSnap;\n" \
     "vec4 unsnap(vec4 t) {\n" \
-    "  if (vSnap.x == 0.0 && vSnap.y == 0.0) return t;\n" \
+    "  if ((pc.flags & 8192u) == 0u || (vSnap.x == 0.0 && vSnap.y == 0.0)) return t;\n" \
     "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
     "  return t - (vSnap.x != 0.0 ? dx * vSnap.x : vec4(0.0)) - (vSnap.y != 0.0 ? dy * vSnap.y : vec4(0.0));\n" \
     "}\n" \
     "vec4 snap2d(uint s, vec4 t) {\n" \
     "  uint rsc = (pc.flags >> 16) & 255u;\n" \
-    "  if (rsc <= 1u || vSnap.z == 0.0 || (pc.flags & (16u << s)) != 0u) return t;\n" \
+    "  if (rsc <= 1u || (pc.flags & 8192u) == 0u || (pc.flags & (16u << s)) != 0u) return t;\n" \
     "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
     "  vec2 u = (pc.flags & (1u << s)) != 0u ? vec2(1.0) :\n" \
     "      vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(pc.tex[s] & 0xFFFFu)], uSmp[0]), 0));\n" \

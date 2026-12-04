@@ -464,8 +464,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
-            HLE_UNSNAP_GLSL
-            "%s"
+            "%s%s"
             /* Xbox linear (non-swizzled) textures use texel coordinates */
             "vec4 samp(uint s, vec2 uv) {\n"
             "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
@@ -510,12 +509,14 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "%s%s%s"
             "void main() {\n"
             "  vec4 v0 = vDiffuse, v1 = vSpecular;\n"
-            "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
+            "%s"
             "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
         (k->fbfetch & ~HLE_FB_ZEQ) || k->sblend ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
             "uniform subpassInput uFb;\n" : "",
         k->fbfetch & HLE_FB_ZEQ ? HLE_ZEQ_DECL_GLSL : "",
+        /* a 2D draw's coordinates where the console reads them (ff.h): its shaders alone have the code */
+        k->two_d ? HLE_UNSNAP_GLSL : "",
         /* a linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the stage fog.w names */
         k->vol & (HLE_PSH_RECT | HLE_PSH_RECT4) ? HLE_NVRECT_GLSL : "",
         rect_code,
@@ -546,14 +547,20 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
             "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
             "}\n" : "",
-        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : "unsnap(vTex3i)");
+        k->two_d ? "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
+                 : "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
+        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : k->two_d ? "unsnap(vTex3i)" : "vTex3i");
     /* the plain 2D stages' coordinates over a 2D quad, read at the console
      * pixel's centre (ff.h snap2d), before any stage can discard */
     for (unsigned s = 0; s < 4; s++) {
         if (((k->tex_modes >> (5 * s)) & 0x1F) == HLE_PST_PROJECT2D && !HLE_PSH_TKIND(k, s) &&
             !((k->vol >> s) & 1) && !((k->shadow >> s) & 1) && !((k->fbfetch >> s) & 1) &&
             !(s == 3 && k->point_sprite)) {
-            put(&b, "  vec4 vTex%uS = snap2d(%uu, vTex%u);\n", s, s, s);
+            if (k->two_d) {
+                put(&b, "  vec4 vTex%uS = snap2d(%uu, vTex%u);\n", s, s, s);
+            } else {
+                put(&b, "  vec4 vTex%uS = vTex%u;\n", s, s);
+            }
         }
     }
     if (k->wbuf) {

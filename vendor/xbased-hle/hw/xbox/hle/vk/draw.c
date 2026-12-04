@@ -5663,6 +5663,28 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     } else {
         k.ps.wbuf = wbuf;
     }
+    /* A 2D draw at a resolution scale: positions without perspective on the
+     * frame (HleCmdDraw flat2d; a fixed-function draw's pre-transformed
+     * vertices, or a matrix whose w row has no x, y, z), no depth test that
+     * decides anything (a menu, a HUD, a font: a world's sprites and
+     * particles test it), and a texture of the console's resolution to read
+     * (a pass over scaled targets keeps their detail). Its pixel stage reads
+     * where the console reads (shader/ff.h); every other draw's pipeline has
+     * none of that code and costs what it did before it (Midnight Club 3 at
+     * 8x, uncapped: the GPU's time a frame the same with and without it) */
+    bool console_tex = false;           /* a stage reads a texture of the console's resolution */
+    for (unsigned st = 0; st < HLE_TSS_STAGES && !console_tex; st++) {
+        console_tex = c->tex[st] && !((c->tex_unset >> st) & 1) && tex_find(c->tex[st]) != NULL;
+    }
+    const bool two_d = (rt ? rt->scale : ds->scale) > 1 && console_tex &&
+                       (!ds || s->rs[RS_ZENABLE] == 0 || s->rs[RS_ZFUNC] == 0x207) &&
+                       (prog ? c->flat2d != 0
+                             : rhw || (s->mvp[3] == 0.0f && s->mvp[7] == 0.0f && s->mvp[11] == 0.0f));
+    if (s->psh) {
+        k.pk.two_d = two_d;
+    } else {
+        k.ps.two_d = two_d;
+    }
     /* A 24-bit integer depth buffer on a device without D24S8 (AMD's: its
      * image D32_SFLOAT_S8, surf.c): the pixel stage cuts the depth to the
      * buffer's steps, as the integer buffer's own conversion does. A float
@@ -5926,7 +5948,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     /* the target's scale (point sizes, texel edges) and the scaled linear
      * surfaces' (stage_slot); antialiased: texel edges as they are (ff.h) */
     pc.flags |= MIN(rs, 255u) << 16 | MIN(g_hle_rscale, 255u) << 24 |
-                (aax > 1.0f || aay > 1.0f ? HLE_TEXEL_EDGE_FLAG : 0u);
+                (aax > 1.0f || aay > 1.0f ? HLE_TEXEL_EDGE_FLAG : 0u) | (two_d ? HLE_FLAT2D_FLAG : 0u);
     if (!g_hvk.caps.bindless) {
         fixed_bind(cb, &pc);            /* the textures a set of the draw's own */
     }

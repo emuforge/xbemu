@@ -97,6 +97,7 @@ typedef struct HlePshKey {
                                            v1 (a shader without one) */
     uint8_t sblend;                     /* the NV2A's signed blend equations (ff.h
                                            HleFfPsKey.sblend) */
+    uint8_t two_d;                      /* a 2D draw at a resolution scale (ff.h HleFfPsKey.two_d) */
     uint8_t dither;                     /* SET_DITHER_ENABLE into a 16-bit target: the colour
                                            dithered to its channels' steps as it is written,
                                            1 R5G6B5, 2 X1R5G5B5 / A1R5G5B5 (vk/draw.c
