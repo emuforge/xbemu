@@ -604,6 +604,17 @@ ran past where the NV2A's samples stop, and a font's quad sampled its
 neighbour's first column. Taken at every pixel of every draw (1.2.19), the
 derivatives cost Midnight Club 3 much GPU time, which 1.2.21 fixed.
 
+### 1.2.20: a mode set with half the frame's pitch shows its top half (Kung Fu Chaos)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `g_disp_half`, set by `mode_size` when an SD
+  mode's pitch is half the frame's row; `shown_part` then shows the top
+  half of the frame, stretched over the display.
+
+Why: Kung Fu Chaos draws its fights at 640 x 240 in the top of its
+640 x 480 back buffers and sets that pitch, and the console shows each of
+those lines twice; shown whole, the fights were squeezed into the top half
+of the screen.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

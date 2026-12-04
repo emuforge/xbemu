@@ -535,6 +535,13 @@ static uint32_t sd_height(uint32_t cur, unsigned hz)
     return hz == 50 ? 576 : 480;
 }
 
+/* The display scans out the frame's top half, each of its lines twice: an
+ * SD mode set with half the frame's pitch. Kung Fu Chaos draws its fights
+ * at 640 x 240 in the top of its 640 x 480 back buffers and sets that pitch
+ * (1280 bytes for 32-bit pixels); the whole buffer shown, the fight was
+ * squeezed into the screen's top half above the menus' leftovers (#331). */
+static bool g_disp_half;
+
 /* The display the video mode shows: its width by the frame buffer's pitch,
  * its height the HD modes' or (SD) sd_height of cur, the height the title
  * draws at now. */
@@ -546,6 +553,12 @@ static bool mode_size(uint32_t cur, uint32_t *w, uint32_t *h, uint32_t *seq)
     *seq = hle_pb_display_mode_get(&pitch, &xfmt, &hz, &mw);
     const HleFmtInfo *fi = pitch ? hle_fmt_info(xfmt) : NULL;
     const uint32_t bytes = fi && !(fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT)) ? fi->bpp / 8 : 0;
+    g_disp_half = bytes && (mw == 640 || mw == 720) && pitch * 2 == mw * bytes;
+    if (g_disp_half) {
+        *w = mw;
+        *h = sd_height(cur, hz);
+        return true;
+    }
     /* the mode's own width (its timing's) when its rows hold it: a frame
      * buffer may be wider than the picture. Max Payne's USA disc shows its
      * graphic novel and loading screens in the 640 x 480 480p mode from a
@@ -1984,7 +1997,7 @@ static void shown_part(const PbObj *o, uint32_t ax, uint32_t ay, uint32_t *w, ui
 {
     const bool crop = o && g_disp_moded && g_pd.disp_w && g_pd.disp_h;
     *w = crop ? MIN(g_pd.disp_w * MAX(ax, 1u), o->d.w) : 0;
-    *h = crop ? MIN(g_pd.disp_h * MAX(ay, 1u), o->d.h) : 0;
+    *h = crop ? MIN(g_pd.disp_h * MAX(ay, 1u) / (g_disp_half ? 2 : 1), o->d.h) : 0;
 }
 
 /* id goes on screen as it is now, with no flip: the display scans out the
