@@ -3711,7 +3711,13 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
      * 640 x 576 back buffer it drew before: the part was copied once, and
      * the movie stayed on its first frame while it played (#197). */
     const bool cpu = src && (coh_mem_newer(src) || obj_written(src));
-    if (!src || !bytes || rel % pitch % bytes || x + w > src->d.w || y + h > src->d.h || !src->written ||
+    /* A part may run past the target's last row: those rows are the
+     * memory's (Evil Dead: A Fistful of Boomstick draws each item's picture
+     * into a 256 x 256 target and samples it from row 4, 256 rows: from
+     * memory alone the inventory showed the item chosen before, its pickup
+     * box an empty black frame, #449). Most of it within the target. */
+    const uint32_t ch = src && y < src->d.h ? MIN(h, src->d.h - y) : 0;
+    if (!src || !bytes || rel % pitch % bytes || x + w > src->d.w || 2 * ch < h || !src->written ||
         (dst && src->written <= dst->written && !cpu)) {
         return dst ? dst->id : 0;           /* the image there is the newer */
     }
@@ -3738,23 +3744,31 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
         }
     }
     const bool whole = w >= dst->d.w && h >= dst->d.h;
+    if (ch < h) {
+        static unsigned s_told;
+        if (s_told++ < 4) {
+            hle_log("xbased-hle-pb", "texture %08x %ux%u: rows %u.. of target %u (%ux%u), %u of them past its end "
+                    "(first 4 logged)", pa, w, h, y, src->id, src->d.w, src->d.h, h - ch);
+        }
+    }
     /* each image with its memory's newer bytes first (coh_first_write: the
-     * CPU's, a copy's; the part's, unless the copy covers all of it) */
+     * CPU's, a copy's; the part's, unless the copy covers all of it: rows
+     * past the target's end stay the memory's) */
     coh_first_write(src, false);
-    coh_first_write(dst, whole);
+    coh_first_write(dst, whole && ch == h);
     HleCmdCopy *c = begin(HLE_OP_COPY, sizeof(*c));
     memset(c, 0, sizeof(*c));
     c->src = src->id;
     c->dst = dst->id;
     c->nrects = 1;
-    c->rect[0] = (HleRect){ (int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + h) };
+    c->rect[0] = (HleRect){ (int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + ch) };
     hle_fe_commit();
-    hle_mem_written(pa, pitch * h);         /* the image holds the copy, not the memory */
+    hle_mem_written(pa, pitch * ch);        /* the image holds the copy, not the memory */
     if (whole) {
         dst->written = ++g_pd.wseq;
         dst->mem_pitch = 0;
     }
-    obj_gpu_rows(dst, (uint64_t)y + h);
+    obj_gpu_rows(dst, (uint64_t)y + ch);
     coh_drawn(dst);
     return dst->id;
 }
@@ -6063,6 +6077,22 @@ void hle_pbd_method(uint32_t m, uint32_t v)
         break;
     case NV097_SET_BEGIN_END:
         if (v) {
+            /* A begin with no end since the last one: what was begun is
+             * drawn first, as its end would. Evil Dead: A Fistful of
+             * Boomstick's precompiled push buffers send a mesh of more than
+             * 2047 words of indices as a begin, 2047 words, another begin and
+             * the rest: given only the rest, its first car lost most of its
+             * body, see-through to the inside, its tyres and the street
+             * behind (#449). */
+            if (g_pd.in_draw && (g_pd.nidx || g_pd.nimm || g_pd.ninl)) {
+                static unsigned s_told;
+                if (s_told++ < 4) {
+                    hle_log("xbased-hle-pb", "a begin with no end before it: the %u indices begun drawn first "
+                            "(first 4 logged)", g_pd.nidx);
+                }
+                g_pd.in_draw = false;
+                draw();
+            }
             g_pd.in_draw = true;
             g_pd.prim = v;
             g_pd.nidx = g_pd.nimm = g_pd.ninl = 0;

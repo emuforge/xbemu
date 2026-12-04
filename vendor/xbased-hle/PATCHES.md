@@ -740,6 +740,23 @@ slid around, the clears never reached the copy the road reads, and the
 car's own shadow read the tree map in the wrong channel, so the car looked
 flat and dark.
 
+### 1.2.25: a mesh sent in two parts, and a picture read past its target's end (Evil Dead: A Fistful of Boomstick)
+
+- `hw/xbox/hle/pb/pbdraw.c`, `hle_pbd_method`: a `SET_BEGIN_END` that
+  begins while a draw is begun and holds vertices draws that one first, as
+  its end would. xbased calls its join code there (1.2.14's joined draws,
+  not taken); here it is `draw()`, what an end calls.
+- `pbdraw.c`, `target_part`: a texture over a target's memory that runs
+  past the target's last rows takes the rows within it from the target
+  (most of it must be within), the rest from memory.
+
+Why: Evil Dead's precompiled push buffers send a mesh of more than 2047
+index words as a begin, 2047 words, another begin and the rest: given only
+the rest, the car at the start of the first level was see-through. And
+the game reads each item's picture a few rows past the end of the target
+it draws it into, which was refused: the pickup box and the inventory
+showed no picture of the item.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
