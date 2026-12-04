@@ -213,7 +213,7 @@ static struct {
      * from the depth image (HLE_OP_ZREAD) at each use, or the CPU's bytes
      * when it wrote the memory since (zread) */
     struct {
-        uint32_t id, src, pa, w, h, xfmt;
+        uint32_t id, src, pa, w, h, pitch, xfmt;
         uint64_t edge_hash[2];          /* the memory's bytes on its first and last page */
     } zr[MAX_ZREADS];
     uint64_t zr_uploads;                /* CPU-written zread memory uploaded (debug) */
@@ -3353,11 +3353,19 @@ static void tex_evict(void)
  * HLE_ZREAD_HALVES): Midtown Madness 3 reads its depth buffer as 1280 x 480
  * L16, the words' upper halves its depth's top 16 bits, into the alpha its
  * sky dome blends in by (DST_ALPHA); read from memory the GPU never wrote,
- * the alpha stayed 0 and the sky was the clear colour. */
-static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, const uint8_t map[4], uint32_t xfmt)
+ * the alpha stayed 0 and the sky was the clear colour. pitch: the
+ * texture's rows in memory (0: w's bytes). Max Payne 2 in its 480p mode
+ * decodes its movies on the CPU into its 1440 x 480 depth buffer's memory,
+ * rows 6144 bytes apart as the buffer's, and draws them from there as a
+ * texture: read as rows of 5760, each row 96 texels on from the one above,
+ * the movie was slanted lines. */
+static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, uint32_t pitch, const uint8_t map[4], uint32_t xfmt)
 {
     const bool halves = map[0] == HLE_ZREAD_HALVES;
     const uint32_t bpp = halves ? 2 : 4;
+    if (pitch < w * bpp) {
+        pitch = w * bpp;
+    }
     const PbObj *src = NULL;
     for (unsigned i = 0; i < g_pd.nobjs; i++) {
         const PbObj *o = &g_pd.objs[i];
@@ -3395,7 +3403,7 @@ static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, const uint8_t map[4],
     }
     unsigned i = 0;
     while (i < g_pd.nzr && !(g_pd.zr[i].pa == pa && g_pd.zr[i].w == w && g_pd.zr[i].h == h &&
-                             g_pd.zr[i].xfmt == xfmt)) {
+                             g_pd.zr[i].pitch == pitch && g_pd.zr[i].xfmt == xfmt)) {
         i++;
     }
     const bool fresh = i == g_pd.nzr;
@@ -3413,13 +3421,15 @@ static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, const uint8_t map[4],
         g_pd.zr[i].pa = pa;
         g_pd.zr[i].w = w;
         g_pd.zr[i].h = h;
+        g_pd.zr[i].pitch = pitch;
         g_pd.zr[i].xfmt = xfmt;
         HleCmdObj *c = begin(HLE_OP_OBJ_CREATE, sizeof(*c));
         memset(c, 0, sizeof(*c));
         c->s = (HleSurfDesc){ .id = g_pd.zr[i].id, .xfmt = halves ? xfmt : HLE_XFMT_LIN_A8R8G8B8,
-                              .w = w, .h = h, .pa = pa, .pitch = w * bpp, .levels = 1, .faces = 1 };
+                              .w = w, .h = h, .pa = pa, .pitch = pitch, .levels = 1, .faces = 1 };
         hle_fe_commit();
-        hle_log("xbased-hle-pb", "texture %08x (%ux%u) reads depth target %u", pa, w, h, src->id);
+        hle_log("xbased-hle-pb", "texture %08x (%ux%u, rows %u bytes apart) reads depth target %u", pa, w, h, pitch,
+                src->id);
     }
     /* What the CPU wrote into the memory since is the memory's now: its rows
      * go into the texture's image, and the back end converts the depth image
@@ -3428,11 +3438,11 @@ static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, const uint8_t map[4],
      * depth buffer's memory, written on the CPU: converted from the cleared
      * depth image instead, they were 0xFFFFFF00, a yellow screen) */
     {
-        const uint32_t len = w * bpp * h;
+        const uint32_t len = h ? pitch * (h - 1) + w * bpp : 0;
         if (fresh ? hle_mem_written(pa, len) : span_written(pa, len, g_pd.zr[i].edge_hash)) {
             const HleRect r = { 0, 0, (int32_t)w, (int32_t)h };
             const int32_t pt[1][2] = { { 0, 0 } };
-            hle_res_upload(g_pd.zr[i].id, pa, w * bpp, 1, &r, pt);
+            hle_res_upload(g_pd.zr[i].id, pa, pitch, 1, &r, pt);
             if (g_pd.zr_uploads++ < 8) {
                 hle_log("xbased-hle-pb", "texture %08x over depth target %u: the CPU's writes (%ux%u, "
                         "first 8 logged)", pa, src->id, w, h);
@@ -3737,8 +3747,8 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
                (MAX(pitch, 64u) / 64 - 1) << HLE_SIZE_PITCH_SHIFT;
         static const uint8_t k_halves[4] = { HLE_ZREAD_HALVES, 0, 0, 0 };
         uint8_t map[4];
-        uint32_t zid = hle_res_zread_map(code, map) ? zread(pa, rect >> 16, rect & 0xFFFF, map, code) :
-                       code == HLE_XFMT_LIN_L16 ? zread(pa, rect >> 16, rect & 0xFFFF, k_halves, code) : 0;
+        uint32_t zid = hle_res_zread_map(code, map) ? zread(pa, rect >> 16, rect & 0xFFFF, pitch, map, code) :
+                       code == HLE_XFMT_LIN_L16 ? zread(pa, rect >> 16, rect & 0xFFFF, pitch, k_halves, code) : 0;
         if (zid) {
             return zid;
         }
@@ -6830,7 +6840,7 @@ static uint64_t vb_land_depth(const PbObj *x)
     if (!hle_res_zread_map(HLE_XFMT_LIN_A8R8G8B8, map)) {
         return 0;
     }
-    const uint32_t zid = zread(x->d.pa, x->d.w, x->d.h, map, HLE_XFMT_LIN_A8R8G8B8);
+    const uint32_t zid = zread(x->d.pa, x->d.w, x->d.h, x->d.pitch, map, HLE_XFMT_LIN_A8R8G8B8);
     if (!zid) {
         return 0;                           /* a colour target there is the memory's last writer */
     }

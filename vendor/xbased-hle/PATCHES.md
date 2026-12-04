@@ -676,6 +676,17 @@ Fitted: a run of draws (change 14) is sent with its first draw's
 `flat2d`, which its later strips share; a 2D reading also needs no depth
 test that decides anything, which a 3D mesh's strips have.
 
+### 1.2.23: a texture over a depth buffer's memory keeps its rows' pitch (Max Payne 2)
+
+- `hw/xbox/hle/pb/pbdraw.c`, `zread`: takes the texture's pitch, and makes,
+  finds and uploads the texture with it (0 or less than a row: the row's
+  bytes, as before).
+
+Why: Max Payne 2 in its 480p widescreen mode decodes its logos, legal
+screen and movies on the CPU into its depth buffer's memory, rows 6144
+bytes apart, and draws them from there: read 5760 bytes apart, they were
+slanted lines.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
