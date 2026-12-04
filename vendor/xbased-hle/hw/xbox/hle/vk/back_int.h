@@ -83,6 +83,9 @@ void hle_surf_written(HleVkSurf *s);
 
 HleVkSurf *hle_surf_get(uint32_t id);
 HleVkSurf *hle_surf_define(const HleSurfDesc *d);
+/* s again at scale when it is at a smaller one (a new image, the old parked);
+ * the surface to use from then on */
+HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale);
 bool hle_surf_ensure(HleVkSurf *s);
 void hle_surf_destroy_after(uint32_t id, uint64_t value);
 void hle_surf_stamp_parked(uint64_t value);

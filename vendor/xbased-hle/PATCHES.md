@@ -615,6 +615,23 @@ Why: Kung Fu Chaos draws its fights at 640 x 240 in the top of its
 those lines twice; shown whole, the fights were squeezed into the top half
 of the screen.
 
+### 1.2.22: cars' reflection cubes (Need for Speed Underground, Project Gotham Racing, Burnout, Forza)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `cube_face_join`: a target made over a cube
+  face's memory after the cube, in another layout, is one more view of
+  that face.
+- `hw/xbox/hle/vk/surf.c`, `back_int.h`: `hle_surf_rescaled` (and
+  `surf_new`, `hle_surf_define`'s second half); `hw/xbox/hle/vk/back.c`,
+  `open_pass`: a depth buffer drawn with a view of a texture made at the
+  render scale is made again at that scale.
+
+Why: Need for Speed Underground and Project Gotham Racing make their
+reflection cube in the menus and draw its faces another way in a race,
+which the renderer kept apart from the cube; and the faces were drawn
+with a depth buffer at the console's resolution while the faces were at
+the internal one, so only a corner of each face was drawn again (Burnout
+Revenge's cars reflected the car select garage on every road).
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

@@ -631,6 +631,9 @@ static bool open_pass(bool lrz_off)
     if (rt && !hle_surf_ensure(rt)) {
         rt = NULL;
     }
+    if (ds && rt && rt->d.parent && !ds->d.parent && !ds->d.native && ds->scale < rt->scale) {
+        ds = hle_surf_rescaled(ds, rt->scale);  /* a cube face's, a texture level's: at its scale */
+    }
     if (ds && !hle_surf_ensure(ds)) {
         ds = NULL;
     }

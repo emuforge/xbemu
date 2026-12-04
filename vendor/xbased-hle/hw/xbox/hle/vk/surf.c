@@ -267,6 +267,8 @@ HleVkSurf *hle_surf_get(uint32_t id)
     return NULL;
 }
 
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale);
+
 HleVkSurf *hle_surf_define(const HleSurfDesc *d)
 {
     HleVkSurf *s = hle_surf_get(d->id);
@@ -289,6 +291,43 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
         s->destroy_after = HLE_SURF_PARKED;
         unhint(s);
     }
+    return surf_new(d, 0);
+}
+
+/* A depth buffer drawn with a view of a texture made at the render scale (a
+ * cube's face, a mipmapped texture's level) takes that view's scale. The view
+ * is at its texture's scale while a small depth buffer is at guest resolution
+ * (surf_scale), and a pass is only as large as the smaller of the two, so it
+ * covered a 1x corner of each face. Burnout Revenge draws its car's
+ * reflection cube each frame with a 128 x 128 depth buffer. At 6x only that
+ * corner of each 768 x 768 face took the race, and the car went on
+ * reflecting the garage the faces held from the car select screen, on any
+ * road (#388). The old image is parked as a redefinition's is. The new one
+ * starts empty, and its first pass reads it as cleared. */
+HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale)
+{
+    if (!s || s->scale >= scale) {
+        return s;
+    }
+    const HleSurfDesc d = s->d;
+    HleVkSurf *n = surf_new(&d, scale);
+    if (!n) {
+        return s;
+    }
+    s->destroy_after = HLE_SURF_PARKED;
+    unhint(s);
+    static unsigned s_logged;
+    if (s_logged++ < 16) {
+        hle_log("xbased-hle-back", "surface %u: %ux%u fmt 0x%x at %ux, as the view it is drawn with (first 16 logged)",
+                d.id, d.w, d.h, d.xfmt, scale);
+    }
+    return n;
+}
+
+/* A new surface for d in a free slot, at scale (0: surf_scale's) */
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
+{
+    HleVkSurf *s;
     for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
         if (!g_surf[i].alive) {
             s = &g_surf[i];
@@ -298,7 +337,7 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
             hle_idhint_made(&g_surf_hint);      /* remembered misses may now hit */
             s->d = *d;
             s->fmt = surf_format(d->xfmt, &s->aspect, &s->texel_bytes);
-            s->scale = surf_scale(d, s->aspect);
+            s->scale = scale ? scale : surf_scale(d, s->aspect);
             s->w = d->w * s->scale;
             s->h = d->h * s->scale;
             s->layout = VK_IMAGE_LAYOUT_UNDEFINED;

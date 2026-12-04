@@ -787,6 +787,42 @@ static bool native_key(const HleSurfDesc *d)
     return false;
 }
 
+/* A target made over the memory of a cube's face after the cube (its own
+ * layout: cube_of_targets made views of the targets there then) is one more
+ * view of that face, as they are: what it renders is what the cube samples.
+ * Need for Speed Underground and Project Gotham Racing clear their cars'
+ * reflection cube each frame through linear targets and draw its faces
+ * swizzled, in the races only: made in the menus, where the faces are
+ * cleared and never drawn, the cube had linear views alone, and the race
+ * drew its faces into swizzled targets of their own, the cube black and the
+ * cars without reflections (#388, #166; started in a race, or in PGR's
+ * attract demo, the same cars reflected the street). */
+static const HleSurfDesc *object_desc(uint32_t id);
+
+static void cube_face_join(PbObj *o)
+{
+    const HleFmtInfo *fi = hle_fmt_info(o->d.xfmt);
+    if (!fi || (fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT)) || o->d.w != o->d.h) {
+        return;
+    }
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        const PbObj *v = &g_pd.objs[i];
+        const HleFmtInfo *vi = v != o && v->d.parent && v->d.pa == o->d.pa && v->d.w == o->d.w &&
+                               v->d.h == o->d.h ? hle_fmt_info(v->d.xfmt) : NULL;
+        const HleSurfDesc *c = vi && vi->bpp == fi->bpp ? object_desc(v->d.parent) : NULL;
+        if (c && c->faces == 6) {
+            o->d.parent = v->d.parent;
+            o->d.face = v->d.face;
+            static unsigned s_logged;
+            if (s_logged++ < 16) {
+                hle_log("xbased-hle-pb", "surface %u (%08x format %02x): a view of face %u of cube %u (first 16 "
+                        "logged)", o->id, o->d.pa, o->d.xfmt, o->d.face, o->d.parent);
+            }
+            return;
+        }
+    }
+}
+
 /* The object for a surface (memory, format, pitch, size), made the first
  * time; 0 if none can be. A linear surface's height is only what its clip
  * reaches (the NV2A has none): a view of the top rows of one already made,
@@ -847,6 +883,7 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
     o->d.pitch = pitch;
     o->d.levels = 1;
     o->d.faces = 1;
+    cube_face_join(o);
     o->d.native = native_key(&o->d);
     obj_owns(o);
     uint32_t olen;
