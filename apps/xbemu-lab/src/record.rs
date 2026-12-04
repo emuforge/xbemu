@@ -129,6 +129,8 @@ impl Record {
             scenes: self.scenes,
             control: self.control,
             vouched: self.vouched.filter(|(s, _)| *s == stage).map(|(_, who)| who),
+            // A live core plays no movies: a title is playable only when a person played it
+            movie: None,
             pictures,
         }
     }
