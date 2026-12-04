@@ -12,11 +12,15 @@ option) any later version. See `COPYING`.
 | [xbased](https://github.com/crazyriddler/xbased) | started from hakuX; the reference this core was written from | GPL-3.0-or-later |
 
 xbemu is a derived work of xbased. The Rust code in `crates/` and `apps/`
-was written from xbased 1.2.5, with fixes of its releases up to 1.2.16
+was written from xbased 1.2.5, with fixes of its releases up to 1.2.30
 ported since: much of the kernel, the devices, the disc formats and the
 memory model follow its design, and it remains the reference the core is
-checked against. The vendored renderer and audio processor are xbased
-1.2.12's files (each directory's README names the commit). That is why xbemu is, and has to be,
+checked against. Some of the later fixes were written in xbemu's own way,
+such as the kernel pool's chunks at addresses of their own (from 1.2.17's
+idea that the pool's memory moves out of a large block's way). The vendored
+renderer and audio processor are xbased 1.2.12's files; the renderer has the
+fixes of later releases up to 1.2.30 that its `PATCHES.md` lists, each taken
+on its own (each directory's README names the commit). That is why xbemu is, and has to be,
 GPL-3.0-or-later. The aim is a core in pure Rust; the vendored code below is
 what has not been rewritten yet.
 

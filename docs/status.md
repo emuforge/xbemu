@@ -56,6 +56,7 @@ Known problems with titles:
 | ESPN NFL Football | at times it stops drawing new frames in its first 30 seconds, most often in its opening videos. The first build that was swept (8c12a73) does it too |
 | Phantasy Star Online Episode I & II | skipped for now, as it is of little use without Xbox Live. After its title screen it starts the dashboard's updater, which crashes. No dashboard is installed |
 | NBA Live 07 | always loads at the console's disc speed. With fast loading it runs out of its own memory and stops |
+| Crash Tag Team Racing | is always told that the console's widescreen setting is off: its own 16:9 mode cuts off the top and the bottom of the picture, its button prompts too |
 
 ## Limitations
 
@@ -79,8 +80,9 @@ Known problems with titles:
   empty. The interpreter is slow for both Fables without its code generator,
   which has not been run with these titles.
 - Xbox Music Mixer has code to run in ring 3. With KVM a thread's ring is not
-  kept when another thread runs. The translator and the interpreter stop the
-  title there. Its menus do not go there.
+  kept when another thread runs, and choosing a song ends the session there
+  (a triple fault). The translator and the interpreter stop the title there.
+  Its menus do not go there.
 - A savestate holds the title's cache partitions but not its saved games
   nor the console's stored settings. It names the executable it is of, which is
   booted first when another one runs; all of a disc's are kept under the title
