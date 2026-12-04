@@ -853,6 +853,21 @@ else had for a tenth of a second, so all of it ran at 9 fps (Conker's
 loading bar moves that way too). And a savestate loaded into such a
 title showed nothing new until it flipped again.
 
+### 1.2.28: an emboss of the frame's own alpha reads it at the console's resolution (Delta Force's menus)
+
+- `hw/xbox/hle/vk/draw.c`, `tap_source`: a filter's taps reading the
+  target being drawn, by a pass that writes only its alpha, read the
+  target's guest-resolution copy too (`stage_slot`,
+  `hle_draw_snap_needed`, `hle_draw_tex_needs_prep`), the change "1.2.24"
+  above; a source that is a view (`d.parent`) or has no image is left out.
+- Not taken: the draw dump's first vertices (`dc_detail`), a debugging
+  aid.
+
+Why: Delta Force: Black Hawk Down embosses its menus' paper in the frame's
+alpha, two readings of the frame a texel apart; above 2x those readings
+fell on the edges of each console pixel's block, and a grid of white
+dashes lay over the lit paper.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
