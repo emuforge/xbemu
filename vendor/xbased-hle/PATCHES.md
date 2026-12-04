@@ -632,6 +632,19 @@ with a depth buffer at the console's resolution while the faces were at
 the internal one, so only a corner of each face was drawn again (Burnout
 Revenge's cars reflected the car select garage on every road).
 
+### 1.2.22 and 1.2.28: room between two passes over the same depth (Prince of Persia's shadows)
+
+- `hw/xbox/hle/vk/draw.c`, `hle_draw_cmd_draw`: a pass that tests
+  LESSEQUAL or GREATEREQUAL without writing depth is moved 16 steps of a
+  24-bit or float depth buffer toward the eye (one step of a 16-bit
+  buffer), where 1.2.12 moved it one step. 1.2.22 made it four; 1.2.28
+  sixteen.
+
+Why: Prince of Persia: The Sands of Time draws the level a second time for
+its shadows and keeps only the pixels at the depth of the first pass. Far
+off, the two passes came out a few steps apart, and the shadows on distant
+buildings and under the ledges flickered in bands as the camera moved.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

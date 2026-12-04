@@ -5691,11 +5691,22 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * math the same depth on every pass, ours can come out a step off (the
      * strips' vertex order, the clip-space round trip), and the pass then
      * fails in hatched rows (Fable's terrain layers over its depth prepass).
-     * One step toward the eye absorbs it. */
+     * A few steps toward the eye absorb it. Far off, at depths near 1 where
+     * a float step is the 24-bit buffer's own step, two interpolations of the
+     * same triangle land up to a few steps apart: Prince of Persia: The Sands
+     * of Time's shadow pass over its distant buildings (the base pass's
+     * program, matrices and vertices) failed in diagonal bands that moved
+     * with the camera, its windows flickering, at one step (#483), and the
+     * shade under a far ledge on its right still came and went in stripes at
+     * four: there the two passes land five to eight steps apart, the same
+     * picture from eight steps on. Sixteen steps of a 24-bit or float buffer,
+     * twice that; one of a 16-bit buffer, whose step is 256 of those. */
     if (zt && tri && !(dbgf & 4) && !s->rs[RS_ZWRITEENABLE] &&
         (s->rs[RS_ZFUNC] == 0x203 || s->rs[RS_ZFUNC] == 0x206)) {
+        const bool d16 = ds->d.xfmt == HLE_XFMT_D16 || ds->d.xfmt == HLE_XFMT_LIN_D16;
+        const float steps = d16 ? 1.0f : 16.0f;
         zslope = bias ? zslope : 0.0f;
-        zofs = (bias ? zofs : 0.0f) + (s->rs[RS_ZFUNC] == 0x203 ? -1.0f : 1.0f);
+        zofs = (bias ? zofs : 0.0f) + (s->rs[RS_ZFUNC] == 0x203 ? -steps : steps);
         bias = true;
     }
     /* EQUAL passes that do not write need that depth bit for bit (Halo's
