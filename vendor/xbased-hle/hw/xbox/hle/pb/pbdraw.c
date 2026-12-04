@@ -44,6 +44,7 @@
 #define NV097_SET_WINDOW_CLIP_HORIZONTAL  0x02C0u   /* 8 of them: x min 11:0, max 27:16 */
 #define NV097_SET_WINDOW_CLIP_VERTICAL    0x02E0u   /* 8 of them: y min 11:0, max 27:16 */
 #define NV097_FLIP_INCREMENT_WRITE        0x012Cu
+#define NV_PCRTC_START                    0x00600800u  /* the display's start address (a register) */
 #define NV097_SET_ZPASS_PIXEL_COUNT_ENABLE 0x17CCu  /* 1: a visibility test counts */
 #define NV097_SET_ZSTENCIL_CLEAR_VALUE    0x1D8Cu
 #define NV097_SET_COLOR_CLEAR_VALUE       0x1D90u
@@ -102,6 +103,8 @@
 #define MAX_OBJS 128
 #define MAX_ZREADS 8
 #define SCAN_IDLE_NS 100000000              /* nothing presented this long: the title isn't flipping */
+#define SCAN_NOFLIP_NS 8000000              /* ... one that hasn't flipped for NOFLIP_NS: each vblank */
+#define NOFLIP_NS 500000000
 /* The texture table (open addressing), this full: the least recently used
  * go (tex_evict). GTA Vice City driving fast through the city keeps more
  * than 1536 in use within seconds: full every ~20 s, a quarter of it dropped
@@ -222,6 +225,8 @@ static struct {
     unsigned nzr;
     uint32_t next_id;
     uint64_t clears, swaps;             /* swaps: FLIP_INCREMENT_WRITE's */
+    int64_t swap_ns;                    /* ... the last one's time (atomic: hle_pbd_scan_due) */
+    int64_t start_ns;                   /* the decoder's start (a run's, a savestate's) */
     uint64_t swap_value;                /* the last frame shown's submission (frame_behind) */
     uint32_t swap_ids;                  /* every swap's id (those and PCRTC_START's) */
     uint64_t swaps_seen;                /* swaps at the last PCRTC_START */
@@ -233,6 +238,7 @@ static struct {
     uint32_t shown_id;                  /* the object last presented */
     int64_t shown_ns;                   /* ... when (atomic: hle_pbd_scan_due) */
     uint64_t scan_presents;             /* frames on screen the CPU changed, shown again */
+    uint64_t copy_presents;             /* whole-frame blits into the frame on screen, shown */
     uint64_t shown_written;             /* ... its written then */
     uint64_t wseq;                      /* draws, clears and copies into objects */
     PbObj *rt_obj;                      /* the bound colour target's */
@@ -416,6 +422,7 @@ static void ff_regs_init(void)
 bool hle_pbd_start(void)
 {
     memset(&g_pd, 0, sizeof(g_pd));
+    g_pd.start_ns = hle_now_ns();
     ff_regs_init();
     vsh_forget();                           /* program memory starts empty */
     g_pd.next_id = 1;
@@ -2112,6 +2119,7 @@ static void swap(void)
     g_pd.swaps++;
     g_pd.epoch++;
     g_pd.kick_ns = hle_now_ns();
+    __atomic_store_n(&g_pd.swap_ns, g_pd.kick_ns, __ATOMIC_RELAXED);
     g_pd.vis_unsent = false;                /* a swap submits */
     c->surf = id;
     c->dump_off = HLE_SWAP_NO_DUMP;
@@ -2177,9 +2185,31 @@ static void shown_part(const PbObj *o, uint32_t ax, uint32_t ay, uint32_t *w, ui
     *h = crop ? MIN(g_pd.disp_h * MAX(ay, 1u) / (g_disp_half ? 2 : 1), o->d.h) : 0;
 }
 
+/* The frame on screen: the object last presented, or, none yet, the target
+ * at the display's start (taken as shown, nothing of it presented): a
+ * savestate loaded into a title that doesn't flip, its display set before
+ * it was saved, presented nothing again (Delta Force: Black Hawk Down's
+ * menus and briefings, #520). */
+static uint32_t on_screen(void)
+{
+    if (!g_pd.shown_id && g_pd.device) {
+        const uint32_t id = object_at(hle_host_gpu_reg(NV_PCRTC_START) & 0x0FFFFFFFu);
+        const PbObj *o = obj_of(id);
+        if (o && o->d.pitch) {
+            g_pd.shown_id = id;
+            g_pd.shown_ax = g_pd.shown_ay = 1;
+            g_pd.shown_written = 0;
+            hle_log("xbased-hle-pb", "frame on screen: %u (%08x %ux%u), the display's start, nothing presented yet",
+                    id, o->d.pa, o->d.w, o->d.h);
+        }
+    }
+    return g_pd.shown_id;
+}
+
 /* id goes on screen as it is now, with no flip: the display scans out the
- * memory it points at */
-static void present_now(uint32_t id)
+ * memory it points at (due_ns: the vblank it is on screen from, 0 as it
+ * comes) */
+static void present_at(uint32_t id, uint64_t due_ns)
 {
     const PbObj *o = obj_of(id);
     /* the frame shown again keeps its antialiasing (a swap's frame needn't be
@@ -2204,10 +2234,15 @@ static void present_now(uint32_t id)
     hle_fe_commit();
     g_pd.kick_ns = hle_now_ns();
     g_pd.vis_unsent = false;
-    hle_disp_present(swap_id);              /* applies once the back end writes it */
+    hle_disp_present_at(swap_id, due_ns);   /* applies once the back end writes it */
     fps_log();
     g_pd.epoch++;
     frame_behind(frame_value);
+}
+
+static void present_now(uint32_t id)
+{
+    present_at(id, 0);
 }
 
 bool hle_pbd_flip_due(void)
@@ -2305,10 +2340,20 @@ uint32_t hle_pbd_frames_swapped(void)
     return __atomic_load_n(&g_pd.pend_head, __ATOMIC_ACQUIRE);
 }
 
+/* The scanout's look at the frame on screen (hle_pbd_scanout), at a vblank:
+ * after 100 ms with nothing presented, or at each vblank once the title
+ * hasn't flipped for half a second. A title drawing into the frame on screen
+ * between its vblank waits shows each picture at the vblank after it then:
+ * Delta Force: Black Hawk Down's mission briefing, drawn by a thread of its
+ * own, its text typed out a letter a frame, ran at 9 fps (#520). Counted from
+ * the decoder's start when nothing was presented yet. */
 bool hle_pbd_scan_due(void)
 {
-    const int64_t t = __atomic_load_n(&g_pd.shown_ns, __ATOMIC_RELAXED);
-    return g_pd.on && t && hle_now_ns() - t > SCAN_IDLE_NS;
+    const int64_t s = __atomic_load_n(&g_pd.shown_ns, __ATOMIC_RELAXED), now = hle_now_ns();
+    const int64_t t = s ? s : g_pd.start_ns;
+    const int64_t idle = now - __atomic_load_n(&g_pd.swap_ns, __ATOMIC_RELAXED) > NOFLIP_NS ? SCAN_NOFLIP_NS :
+                                                                                         SCAN_IDLE_NS;
+    return g_pd.on && t && now - t > idle;
 }
 
 void hle_pbd_scanout(void)
@@ -2325,7 +2370,7 @@ void hle_pbd_scanout(void)
                         __atomic_load_n(&g_pd.pend_tail, __ATOMIC_ACQUIRE));
         }
     }
-    if (!g_pd.on || !g_pd.shown_id || !hle_pbd_scan_due()) {
+    if (!g_pd.on || !hle_pbd_scan_due() || !on_screen()) {
         return;
     }
     if (present_flipped()) {
@@ -3307,6 +3352,25 @@ bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t d
     dd->mem_pitch = 0;                      /* copied into: its own order */
     obj_gpu_rows(dd, (uint64_t)oy + h);
     coh_drawn(dd);
+    /* The frame on screen copied over whole by a title that doesn't flip
+     * (none for half a second, none waiting): the display scans that memory
+     * out, the new frame from this vblank on (due then, as a flip's: two
+     * copies in one vblank, the second is what the scan shows). Delta Force:
+     * Black Hawk Down presents so, its back buffer copied into the front
+     * buffer (CopyRects) after each vblank wait: shown only when the scanout
+     * found the title idle, its menus and movies ran at 9 fps (#520). */
+    if (dst == on_screen() && !ox && !oy && hle_now_ns() - g_pd.swap_ns > NOFLIP_NS &&
+        __atomic_load_n(&g_pd.pend_tail, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_pd.pend_head, __ATOMIC_ACQUIRE)) {
+        uint32_t sw, sh;
+        shown_part(dd, g_pd.shown_ax, g_pd.shown_ay, &sw, &sh);
+        if (w >= (sw ? sw : dd->d.w) && h >= (sh ? sh : dd->d.h)) {
+            if (g_pd.copy_presents++ < 4) {
+                hle_log("xbased-hle-pb", "blit %ux%u into the frame on screen (%u), no flip: shown (first 4 logged)",
+                        w, h, dst);
+            }
+            present_at(dst, hle_host_flip_vblank_ns());
+        }
+    }
     return true;
 }
 

@@ -832,6 +832,27 @@ bytes are DXT3 blocks at half the depth; read as DXT1 every other layer
 was empty, and the fog in Snowspire and the Northern Wastes came out in
 flat horizontal bands.
 
+### 1.2.28: a title that never flips is shown at each vblank (Delta Force: Black Hawk Down)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `hle_pbd_blit_images`: a whole-frame copy
+  into the frame on screen, by a title that has not flipped for half a
+  second and has no flip waiting, is shown from the vblank it lands in
+  (`present_at`, `hle_disp_present_at`). `hle_pbd_scan_due`: a title that
+  has not flipped for half a second has its screen looked at each vblank
+  (8 ms) instead of after 100 ms with nothing presented, counted from the
+  decoder's start when nothing was presented yet (`g_pd.swap_ns`,
+  `start_ns`). `on_screen`: with nothing presented, the target at the
+  display's start (`NV_PCRTC_START`) is taken as the frame on screen.
+- Not taken from the same release: the debug property's poll once an
+  epoch (`drawlog`) and a quieter log line (`writeback_range`).
+
+Why: Delta Force: Black Hawk Down never flips in its intro movies, menus
+and briefings: it copies each frame into the one on screen, or draws
+straight into it, and those frames reached the screen only when nothing
+else had for a tenth of a second, so all of it ran at 9 fps (Conker's
+loading bar moves that way too). And a savestate loaded into such a
+title showed nothing new until it flipped again.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
