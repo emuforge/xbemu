@@ -372,64 +372,117 @@ impl GuestMem {
 
     // -------------------------------------------- kernel-area fast access
     //
-    // The kernel's own memory (its image area, the KPCR, the pool) lies in
-    // RAM reached through the contiguous window, which is always mapped:
-    // these accessors take such an address and cannot fail.
+    // The kernel's own memory lies in RAM reached through the contiguous
+    // window, which is always mapped (its image area, the KPCR, the pool's
+    // first range), or in the pool's pages ([`crate::pool::POOL_VA`]), which
+    // the kernel maps itself and which stay mapped while anything is in
+    // them. These accessors take such an address and cannot fail: a page
+    // that is not there reads as zeros and takes no store.
 
+    /// The physical address of the `n` bytes of kernel memory at `va`, if
+    /// they are on consecutive physical bytes: always in the window; else on
+    /// one mapped page.
     #[inline]
-    fn kpa(va: u32) -> u32 {
-        debug_assert!(va >= CONTIG_WINDOW, "{va:08x} is not a contiguous-window address");
-        va.wrapping_sub(CONTIG_WINDOW)
+    fn kpa(&self, va: u32, n: u32) -> Option<u32> {
+        debug_assert!(va >= CONTIG_WINDOW, "{va:08x} is not kernel memory");
+        let pa = va.wrapping_sub(CONTIG_WINDOW);
+        if pa < self.ram.size() {
+            Some(pa)
+        } else if (va & (PAGE_SIZE - 1)) + n <= PAGE_SIZE {
+            self.space.translate(va)
+        } else {
+            None
+        }
+    }
+
+    /// The physical runs of `[va, va + len)` of kernel memory: one in the
+    /// window, page by page elsewhere, as the pages are mapped.
+    fn kruns(&self, va: u32, len: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let pa = va.wrapping_sub(CONTIG_WINDOW);
+        let window = u64::from(pa) + u64::from(len) <= u64::from(self.ram.size());
+        let (one, paged) = if window {
+            (Some((pa, len)), None)
+        } else {
+            (None, Some(self.space.phys_runs(va, len)))
+        };
+        one.into_iter().chain(paged.into_iter().flatten())
+    }
+
+    /// Reads kernel memory; what is not mapped reads as zeros.
+    fn kread<const N: usize>(&self, va: u32) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        let mut done = 0usize;
+        for (pa, n) in self.kruns(va, N as u32) {
+            self.ram.read(pa, &mut bytes[done..done + n as usize]);
+            done += n as usize;
+        }
+        bytes
     }
 
     /// Reads a byte of kernel memory.
     #[inline]
     pub(crate) fn kr8(&self, va: u32) -> u8 {
-        self.ram.read_u8(Self::kpa(va)).unwrap_or(0)
+        self.kpa(va, 1).and_then(|pa| self.ram.read_u8(pa)).unwrap_or(0)
     }
 
     /// Reads a `u32` of kernel memory.
     #[inline]
     pub(crate) fn kr32(&self, va: u32) -> u32 {
-        self.ram.read_u32(Self::kpa(va)).unwrap_or(0)
+        match self.kpa(va, 4) {
+            Some(pa) => self.ram.read_u32(pa).unwrap_or(0),
+            None => u32::from_le_bytes(self.kread(va)),
+        }
     }
 
     /// Writes a byte of kernel memory.
     #[inline]
     pub(crate) fn kw8(&self, va: u32, v: u8) {
-        let pa = Self::kpa(va);
-        self.note_store(pa, 1);
-        self.ram.write_u8(pa, v);
+        if let Some(pa) = self.kpa(va, 1) {
+            self.note_store(pa, 1);
+            self.ram.write_u8(pa, v);
+        }
     }
 
     /// Writes a `u16` of kernel memory.
     #[inline]
     pub(crate) fn kw16(&self, va: u32, v: u16) {
-        let pa = Self::kpa(va);
-        self.note_store(pa, 2);
-        self.ram.write_u16(pa, v);
+        match self.kpa(va, 2) {
+            Some(pa) => {
+                self.note_store(pa, 2);
+                self.ram.write_u16(pa, v);
+            }
+            None => self.kwrite(va, &v.to_le_bytes()),
+        }
     }
 
     /// Writes a `u32` of kernel memory.
     #[inline]
     pub(crate) fn kw32(&self, va: u32, v: u32) {
-        let pa = Self::kpa(va);
-        self.note_store(pa, 4);
-        self.ram.write_u32(pa, v);
+        match self.kpa(va, 4) {
+            Some(pa) => {
+                self.note_store(pa, 4);
+                self.ram.write_u32(pa, v);
+            }
+            None => self.kwrite(va, &v.to_le_bytes()),
+        }
     }
 
     /// Writes bytes of kernel memory.
     pub(crate) fn kwrite(&self, va: u32, data: &[u8]) {
-        let pa = Self::kpa(va);
-        self.note_store(pa, data.len() as u32);
-        self.ram.write(pa, data);
+        let mut done = 0usize;
+        for (pa, n) in self.kruns(va, data.len() as u32) {
+            self.note_store(pa, n);
+            self.ram.write(pa, &data[done..done + n as usize]);
+            done += n as usize;
+        }
     }
 
-    /// Zeroes kernel memory.
+    /// Fills kernel memory with `byte`.
     pub(crate) fn kfill(&self, va: u32, byte: u8, len: u32) {
-        let pa = Self::kpa(va);
-        self.note_store(pa, len);
-        self.ram.fill(pa, byte, len as usize);
+        for (pa, n) in self.kruns(va, len) {
+            self.note_store(pa, n);
+            self.ram.fill(pa, byte, n as usize);
+        }
     }
 
     // ------------------------------------------------------------ mapping
@@ -540,10 +593,5 @@ impl GuestMem {
     /// highest free run (`AddressSpace::alloc_block`).
     pub(crate) fn alloc_block(&mut self, len: u32) -> Option<u32> {
         self.space.alloc_block(&mut self.phys, &mut self.maps, self.hooks.as_mut(), len)
-    }
-
-    /// The kernel's own blocks.
-    pub(crate) fn alloc_contig_high(&mut self, len: u32) -> Option<u32> {
-        self.space.alloc_contig_high(&mut self.phys, &mut self.maps, self.hooks.as_mut(), len)
     }
 }

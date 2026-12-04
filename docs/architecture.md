@@ -58,6 +58,7 @@ Layout facts every crate may rely on:
 | `0x0001_0000` | the title's XBE image |
 | `0x8000_0000` | all of physical RAM, contiguous (`CONTIG_WINDOW + pa`) |
 | `0xD000_0000` | kernel-allocated stacks and system memory |
+| `0xE800_0000` | the kernel pool's pages past its first 64 KiB (its first range is in RAM's window); they move out of a contiguous block's way as virtual memory does |
 | `0xF000_0000` | NV2A's view of RAM |
 | `0xFD00_0000` | NV2A registers (16 MiB) |
 | `0xFE00_0000` | the other devices' windows, mapped as one run up to `0xFFFE_0000`; an address no device below claims is a register file that holds what is written |

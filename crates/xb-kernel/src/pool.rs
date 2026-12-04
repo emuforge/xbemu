@@ -1,17 +1,33 @@
 //! The kernel pool.
 //!
-//! Guest memory for ExAllocatePool and kernel objects, in physical RAM
-//! reached through the contiguous window: an initial range, then 64 KiB
-//! chunks added as it fills. First-fit over a sorted free list kept on the
-//! host; blocks are 16-byte aligned.
+//! Guest memory for ExAllocatePool and kernel objects: an initial range in
+//! physical RAM reached through the contiguous window, then 64 KiB chunks
+//! added as it fills. First-fit over a sorted free list kept on the host;
+//! blocks are 16-byte aligned.
+//!
+//! The chunks are pages mapped at addresses of their own ([`POOL_VA`]), as
+//! the console's pool is: system memory, under its own addresses, never in
+//! the way of a contiguous block. Here their pages move out of a contiguous
+//! block's way as the title's virtual pages do. RalliSport Challenge 2 frees
+//! a race's blocks and asks for 25.3 MiB as its main menu comes back, with
+//! 48 MiB free. Four pages of chunks, with objects still in them, stood in
+//! every window it could have when they were in the contiguous window, and
+//! the title showed its dirty disc screen.
 
 use xb_types::{CONTIG_WINDOW, PAGE_SIZE, align_up};
 
-use crate::kernel::Kernel;
+use crate::kernel::{GPU_WINDOW, Kernel};
 
 const POOL_ALIGN: u32 = 16;
 const POOL_CHUNK: u32 = 0x10000;
 const POOL_RANGES: usize = 8192;
+
+/// Where the pool's chunks are mapped, up to the GPU's view of RAM: room
+/// for all of a debug kit's 128 MiB. The kernel's stacks are below. A
+/// savestate from before has its chunks in the contiguous window, and they
+/// stay there.
+pub(crate) const POOL_VA: u32 = 0xE800_0000;
+const _: () = assert!(GPU_WINDOW - POOL_VA >= 128 << 20);
 
 /// The pool's bookkeeping.
 #[derive(Default)]
@@ -49,13 +65,19 @@ impl Kernel {
         self.gm.kfill(va, 0, len);
     }
 
-    /// More pool: a chunk of free physical RAM joins the free list.
+    /// More pool: a chunk of free pages, mapped where no page of the pool
+    /// is, joins the free list.
     fn pool_grow(&mut self, size: u32) -> bool {
         let chunk = align_up(size.max(POOL_CHUNK), POOL_CHUNK);
-        let Some(pa) = self.gm.alloc_contig_high(chunk) else { return false };
-        self.gm.kfill(CONTIG_WINDOW | pa, 0, chunk);
+        let Some(va) = self.gm.space.find_free(chunk, POOL_VA, GPU_WINDOW, POOL_CHUNK, false)
+        else {
+            return false;
+        };
+        if !self.gm.alloc_at(va, chunk) {
+            return false;
+        }
         self.pool.len += chunk;
-        self.pool_free(CONTIG_WINDOW | pa, chunk);
+        self.pool_free(va, chunk);
         true
     }
 
@@ -146,7 +168,11 @@ impl Kernel {
             } else {
                 self.pool.free.remove(i);
             }
-            self.gm.free_phys(a - CONTIG_WINDOW, b - a);
+            if a >= POOL_VA {
+                self.gm.free_at(a, b - a);
+            } else {
+                self.gm.free_phys(a - CONTIG_WINDOW, b - a); // a chunk of an older state
+            }
             given += b - a;
         }
         if given != 0 {
@@ -164,3 +190,70 @@ impl Kernel {
 }
 
 xb_types::state_fields!(Pool { first, len, free, ex, ob, lost });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::kernel;
+
+    #[test]
+    fn the_pool_grows_by_pages_of_its_own_that_kernel_access_reaches_across() {
+        let mut t = kernel();
+        let mut blocks = Vec::new();
+        let grown = loop {
+            let va = t.k.pool_alloc(0x0FF0);
+            assert_ne!(va, 0);
+            blocks.push(va);
+            if va >= POOL_VA {
+                break va;
+            }
+        };
+        assert!(t.k.gm.mapped(grown) && grown < GPU_WINDOW);
+        // Kernel access over two of its pages, which need not be consecutive
+        // in RAM: here the second one is moved away.
+        let boundary = (grown & !(POOL_CHUNK - 1)) + PAGE_SIZE;
+        let pa = t.k.gm.phys_of(boundary).unwrap();
+        assert_ne!(t.call32("MmAllocateContiguousMemoryEx", &[PAGE_SIZE, pa, pa, 0, 4]), 0);
+        assert_ne!(t.k.gm.phys_of(boundary - 1).unwrap() + 1, t.k.gm.phys_of(boundary).unwrap());
+        t.k.gm.kwrite(boundary - 3, b"across");
+        assert_eq!(t.k.gm.read_vec(boundary - 3, 6).unwrap(), b"across");
+        t.k.gm.kfill(boundary - 1, 0x5A, 2);
+        assert_eq!(t.k.gm.read_vec(boundary - 3, 6).unwrap(), b"acZZss");
+        t.k.gm.kw32(boundary - 2, 0xA1B2_C3D4);
+        assert_eq!(t.k.gm.kr32(boundary - 2), 0xA1B2_C3D4);
+        assert_eq!(t.k.gm.r32(boundary - 2), Ok(0xA1B2_C3D4));
+        t.k.gm.kw16(boundary - 1, 0x7788);
+        assert_eq!(t.k.gm.r16(boundary - 1), Ok(0x7788));
+
+        // Freed whole, its pages go back to RAM, and come back as it grows.
+        let free = t.k.gm.phys.free_pages();
+        for &va in blocks.iter().filter(|&&va| va >= POOL_VA) {
+            t.k.pool_free(va, 0x0FF0);
+        }
+        assert!(t.k.pool_give_back() >= POOL_CHUNK);
+        assert!(t.k.gm.phys.free_pages() >= free + POOL_CHUNK / PAGE_SIZE);
+        assert!(!t.k.gm.mapped(grown));
+        while t.k.pool_alloc(0x0FF0) < POOL_VA {}
+        assert!(t.k.gm.mapped(grown));
+    }
+
+    /// RalliSport Challenge 2's: pages of the pool with objects in them
+    /// stood in every window of the block it asked for.
+    #[test]
+    fn a_contiguous_block_moves_the_pool_s_pages_out_of_its_way() {
+        let mut t = kernel();
+        let object = loop {
+            let va = t.k.pool_alloc(0x100);
+            if va >= POOL_VA {
+                break va;
+            }
+        };
+        t.k.gm.kw32(object, 0x0B1E_C700);
+        let pa = t.k.gm.phys_of(object).unwrap() & !(PAGE_SIZE - 1);
+        // The one window is that page.
+        let block = t.call32("MmAllocateContiguousMemoryEx", &[PAGE_SIZE, pa, pa, 0, 4]);
+        assert_eq!(block, CONTIG_WINDOW | pa);
+        assert_ne!(t.k.gm.phys_of(object).unwrap() & !(PAGE_SIZE - 1), pa);
+        assert_eq!(t.k.gm.kr32(object), 0x0B1E_C700);
+    }
+}

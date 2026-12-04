@@ -25,10 +25,11 @@ use xb_types::{PAGE_SIZE, align_up};
 use crate::apc::{Apc, ApcChain};
 use crate::gm::KResult;
 use crate::kernel::{
-    Args, GPU_WINDOW, Kernel, ORD_THREAD_RETURN, ObType, STACK_OVER_PA,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
+    Args, Kernel, ORD_THREAD_RETURN, ObType, STACK_OVER_PA, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_HANDLE, STATUS_SUCCESS,
 };
 use crate::platform::Platform;
+use crate::pool::POOL_VA;
 use crate::seh::SehLevel;
 
 const KT_TYPE: u32 = 0x00;
@@ -267,8 +268,8 @@ impl Kernel {
     /// Stack slots in the kernel stack region, each with an unmapped guard
     /// below. A slot given back (a thread's end, MmDeleteKernelStack) is
     /// taken again by a stack it holds, what it has over kept as a slot of
-    /// its own; the region ends at the GPU's view of RAM, where an
-    /// allocation fails instead of mapping over it (titles start a thread
+    /// its own; the region ends where the pool's pages are, where an
+    /// allocation fails instead of mapping over them (titles start a thread
     /// per movie and load).
     pub(crate) fn stack_alloc(&mut self, size: u32) -> Option<u32> {
         if self.sched.next_stack_va == 0 {
@@ -287,7 +288,7 @@ impl Kernel {
             return Some(va + STACK_GUARD);
         }
         let slot = self.sched.next_stack_va;
-        if span > GPU_WINDOW - slot {
+        if span > POOL_VA - slot {
             log::warn!(target: "kernel", "ps: the stack region is full ({} KiB more asked)", size >> 10);
             return None;
         }
