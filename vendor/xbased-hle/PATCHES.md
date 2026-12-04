@@ -502,6 +502,23 @@ Fitted:
   keep turning across an idle. A draw then finds the same six values in
   another order than on the console.
 
+### 1.2.17: cubes made of targets (Voodoo Vince, Juiced, Sega GT 2002)
+
+- `hw/xbox/hle/pb/pbdraw.c`, `cube_of_targets`: when a cube is made of the
+  targets a title drew its faces into, what each face's target held goes
+  into the cube's face before the target's own image is let go.
+- `pbdraw.c`: `PbObj.used`, `owner_slot`, `owners_release` (at each swap),
+  `evict_slot`'s range kept: a cube's or mipmaps' own object takes an
+  evicted slot when none is free, and with fewer than 16 slots left one
+  neither sampled nor drawn into for 60 swaps goes, its faces' targets
+  images of their own again.
+
+Why: Voodoo Vince draws its glass's reflection cubes once as a scene
+starts, and the cube made later sampled faces never drawn: the crystal
+ball and the bottles and windows came out white (Juiced's building glass
+and headlights the same). Sega GT 2002 makes new cubes for each race and
+menu, and after a few races none were left room: the cars came out white.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
