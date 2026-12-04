@@ -1813,6 +1813,46 @@ static uint32_t scanout_object(uint32_t pa)
     return id;
 }
 
+/* A frame buffer's layout: the video mode's, or with the mode unknown (a
+ * state loaded: the title set it before) any colour layout that isn't
+ * swizzled */
+static bool fb_layout(const PbObj *o, uint32_t pitch, uint32_t xfmt)
+{
+    if (pitch) {
+        return o->d.xfmt == xfmt && o->d.pitch == pitch;
+    }
+    const HleFmtInfo *fi = o->d.pitch ? hle_fmt_info(o->d.xfmt) : NULL;
+    return fi && !(fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT));
+}
+
+/* The frame buffer finished after the target bound at a swap: one the
+ * display starts at, drawn since the swap before and after the bound
+ * target's last draw (the newest such), when the bound one is no frame
+ * buffer. D3D's Present flips its back buffer, whatever is bound: Area 51
+ * copies its scene into the frame buffer, draws its HUD and menus over it
+ * there, then binds its scene target again for the next frame before the
+ * Present, and the scene went on screen without them (#471). NULL: the bound
+ * target is the frame. */
+static PbObj *frame_after(const PbObj *bound)
+{
+    uint32_t pitch, xfmt;
+    unsigned hz;
+    hle_pb_display_mode_get(&pitch, &xfmt, &hz, NULL);
+    if (!bound || display_start(bound->d.pa)) {
+        return NULL;
+    }
+    PbObj *best = NULL;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        PbObj *o = &g_pd.objs[i];
+        if (o != bound && !o->owner && o->written > g_pd.swap_wseq && o->written > bound->written &&
+            fb_layout(o, pitch, xfmt) && covers_display(o) && display_start(o->d.pa) &&
+            (!best || o->written > best->written)) {
+            best = o;
+        }
+    }
+    return best;
+}
+
 static void owners_release(void);
 
 static void swap(void)
@@ -1846,6 +1886,19 @@ static void swap(void)
             ax = g_pd.frame_aa_x;
             ay = g_pd.frame_aa_y;
         }
+    }
+    /* an antialiased target bound is shown as it is (D3D filters it into the
+     * frame buffer itself) */
+    PbObj *fb = ax == 1 && ay == 1 ? frame_after(fo) : NULL;
+    if (fb) {
+        static bool s_logged;
+        if (!s_logged) {
+            s_logged = true;
+            hle_log("xbased-hle-pb", "swap: frame buffer %08x drawn after the target bound (%08x %ux%u): "
+                    "shown", fb->d.pa, fo->d.pa, fo->d.w, fo->d.h);
+        }
+        id = fb->id;
+        fo = fb;
     }
     coh_shown(fo);                          /* the front buffer's path keeps its memory */
     /* memory the CPU wrote is the image now: nothing older to fill */

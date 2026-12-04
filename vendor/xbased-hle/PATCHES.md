@@ -552,6 +552,16 @@ Why: Bloody Roar Extreme keeps only the hair's pixels whose alpha is
 exactly 255, and as floats a constant alpha of 1 came out of interpolation
 a hair under it at scattered pixels: the hair broke up into dots.
 
+### 1.2.19: the frame buffer drawn after the bound target is shown (Area 51)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `fb_layout`, `frame_after`; `swap` shows a
+  frame buffer the display starts at, drawn since the last swap and after
+  the bound target's last draw, when the bound target is no frame buffer.
+
+Why: Area 51 copies its scene into the frame buffer, draws its HUD and
+menus over it there, then binds its scene target again before the
+Present, and the scene went on screen without the HUD or the pause menu.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
