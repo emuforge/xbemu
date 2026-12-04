@@ -38,7 +38,7 @@ accesses are little endian; sizes 1, 2 and 4 are accepted at any offset.
 | `PCRTC_INTR_0` | `0x600100` | bit 0: vblank pending | write 1 to clear |
 | `PCRTC_INTR_EN_0` | `0x600140` | stored | stored; line re-evaluated |
 | `PCRTC_START` | `0x600800` | stored | stored; the display shows that frame buffer |
-| `PCRTC_RASTER` | `0x600808` | scanline (0..524) since the last vblank | stored |
+| `PCRTC_RASTER` | `0x600808` | scanline since the last vblank: 0..524, or 0..749 in a 720p mode and 0..1124 in 1080i (the AV mode's timing) | stored |
 | `PRMDIO` palette | `0x6813C8`, `0x6813C9` | stored | byte writes: index, then R, G, B per entry; the 256th entry applies the table as the gamma ramp |
 | `NV_USER` `DMA_PUT`/`GET`/`REF` | `0x800040`/`44`/`48` | CACHE1's `DMA_PUT`/`GET`/`REF` | stored into CACHE1's; **a `DMA_PUT` write is the kick** |
 

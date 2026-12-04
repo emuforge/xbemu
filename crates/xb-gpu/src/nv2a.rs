@@ -14,7 +14,7 @@
 //! | `PTIMER` | `0x009100`..`0x009420` | guest time, alarm interrupt |
 //! | `PFB_CSTATUS` | `0x10020C` | installed memory |
 //! | `PGRAPH_INTR`, `_EN`, `INCREMENT`, `FIFO` | `0x400100`.. | traps, the flip counters, FIFO access |
-//! | `PCRTC_INTR_0`, `_EN`, `START`, `RASTER` | `0x600100`.. | vblank, the frame buffer shown, the scanline |
+//! | `PCRTC_INTR_0`, `_EN`, `START`, `RASTER` | `0x600100`.. | vblank, the frame buffer shown, the scanline (the video mode's lines) |
 //! | `PRMDIO` palette | `0x6813C8` | the gamma ramp |
 //! | `NV_USER` | `0x800040`.. | channel 0's DMA_PUT/GET/REF; a PUT write kicks the decoder |
 //!
@@ -38,8 +38,6 @@ use crate::regs::{NV2A_SIZE, RegFile, reg};
 pub const FRAME_NS_60: u64 = 16_683_333;
 /// One frame at 50 Hz, nanoseconds.
 pub const FRAME_NS_50: u64 = 20_000_000;
-/// Scanlines per frame as `PCRTC_RASTER` counts them.
-const LINES: u64 = 525;
 
 /// An alarm the guest's time passed less than this ago fires at once instead
 /// of after the low word wraps (4.3 s): the guest set it late and Direct3D's
@@ -382,7 +380,7 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
                 let since =
                     self.clock.now_ns().wrapping_sub(self.last_vblank_ns.load(Ordering::Acquire));
                 let frame = self.frame_ns.load(Ordering::Relaxed);
-                ((since % frame) * LINES / frame) as u32
+                ((since % frame) * self.raster_lines() / frame) as u32
             }
             _ => return self.regs.read(off, size),
         };
@@ -702,6 +700,21 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
     /// Records the AV mode word of `AvSetDisplayMode`.
     pub fn set_av_mode(&self, mode: u32) {
         self.av_mode.store(mode, Ordering::Relaxed);
+    }
+
+    /// The lines `PCRTC_RASTER` counts through from one vblank to the next,
+    /// as the AV mode's timing (its bits 15:8) has them: 750 at 720p
+    /// (`0x0A`), 1125 at 1080i (`0x0C`), 525 in the 480-line, 480p and PAL
+    /// modes. Direct3D's `GetRasterStatus` is in the vertical blank from the
+    /// display's height on, so counted to 525 in every mode the raster never
+    /// reached a 720-line mode's blank: Soulcalibur II in 720p waited for it
+    /// after its sixth frame, on a black screen.
+    fn raster_lines(&self) -> u64 {
+        match (self.av_mode() >> 8) & 0xFF {
+            0x0A => 750,
+            0x0C => 1125,
+            _ => 525,
+        }
     }
 
     /// The width of the AV mode last set, where its timing (the mode's bits
@@ -1075,6 +1088,23 @@ pub(crate) mod tests {
         assert_eq!(r.nv.mmio_read(0x00_1804, 4), 0xDEAD_12EF);
         // The renderer sees the same value.
         assert_eq!(r.nv.gpu_reg(0x00_1804), 0xDEAD_12EF);
+    }
+
+    #[test]
+    fn the_raster_counts_the_video_modes_lines() {
+        let r = rig();
+        let t0 = r.clock.now.load(Ordering::SeqCst);
+        r.nv.last_vblank_ns.store(t0, Ordering::SeqCst);
+        // Most of a frame after the vblank: past line 720 only where the
+        // mode has more lines than that.
+        r.clock.now.store(t0 + FRAME_NS_60 * 99 / 100, Ordering::SeqCst);
+        let raster = |mode: u32| {
+            r.nv.set_av_mode(mode);
+            r.nv.mmio_read(reg::PCRTC_RASTER, 4)
+        };
+        assert_eq!(raster(0x0004_0301), 519, "480i: 525 lines");
+        assert_eq!(raster(0x0004_0A0A), 742, "720p: 750 lines");
+        assert_eq!(raster(0x0004_0C0C), 1113, "1080i: 1125 lines");
     }
 
     #[test]
