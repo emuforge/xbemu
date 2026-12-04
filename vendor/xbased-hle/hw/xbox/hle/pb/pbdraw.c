@@ -88,6 +88,7 @@
  * indices: hle_draw_prim_indices) */
 #define NV2A_PRIM_LINE_LOOP 3u
 #define NV2A_PRIM_QUADS     8u
+#define NV2A_PRIM_TRIANGLE_STRIP 6u
 
 #define VPSCL 58                            /* the viewport's constant slots */
 #define VPOFF 59
@@ -5115,6 +5116,192 @@ static void fogc_emit(HleCmdDraw *d)
     }
 }
 
+/* The vertices of the inline draw being emitted: their copy in the arena,
+ * what the draw reads (draw_inline) */
+static struct {
+    uint8_t *dst;
+    uint32_t n, vsize;
+} g_inl;
+
+/* program pr run for one vertex's inputs: its outputs (NV2AOR_*) */
+static void vtx_run(const Nv2aVshProgram *pr, float in[ATTRS][4], float out[13][4])
+{
+    static Nv2aVshCPUFullExecutionState es;
+    Nv2aVshExecutionState st = nv2a_vsh_emu_initialize_full_execution_state(&es);
+    memcpy(es.input_regs, in, sizeof(es.input_regs));
+    memcpy(es.context_regs, g_pd.consts, sizeof(es.context_regs));
+    for (unsigned o = 0; o < 13; o++) {
+        es.output_regs[4 * o + 0] = es.output_regs[4 * o + 1] = es.output_regs[4 * o + 2] = 0.0f;
+        es.output_regs[4 * o + 3] = 1.0f;
+    }
+    nv2a_vsh_emu_execute(&st, (Nv2aVshProgram *)pr);
+    memcpy(out, es.output_regs, 13 * 4 * sizeof(float));
+}
+
+/* A blur's pass over a target of its source's size whose taps (the stages
+ * reading the one texture, d->taps) meet the pixels' centres at texel
+ * centres two texels apart along one axis: each tap reads one texel and
+ * every other one is left out, a comb. The taps move half a texel along
+ * that axis, each then blending two, a box of twice as many texels side by
+ * side. Splinter Cell Pandora Tomorrow blurs its bloom down to 32x32, each
+ * level first from the one twice its size, taps at half texels (a box),
+ * then across itself at 1 and 3 texels, which the pixel centres D3D's
+ * 0.53125 offset gives put on texel centres: the glow round Sam's goggles
+ * came out in stripes a texel apart, where the Series X draws one soft
+ * glow. Inline quads whose texture coordinates the program passes on. */
+static void comb_taps(HleCmdDraw *d, uint64_t prog)
+{
+    const PbObj *rt = g_pd.rt_obj;
+    const unsigned taps = d->taps & 0xFu;
+    const bool strip = g_pd.prim == NV2A_PRIM_TRIANGLE_STRIP;   /* or a quad, a fan (7) */
+    if (!g_inl.dst || g_inl.n != 4 || (g_pd.prim != NV2A_PRIM_QUADS && g_pd.prim != 7u && !strip) || !rt ||
+        __builtin_popcount(taps) < 2) {
+        return;
+    }
+    const unsigned s0 = (unsigned)__builtin_ctz(taps);
+    const PbObj *src = obj_of(d->tex[s0]);
+    if (!src || !src->d.w || !src->d.h || src->d.w != rt->d.w || src->d.h != rt->d.h) {
+        return;
+    }
+    for (unsigned s = 0; s < 4; s++) {
+        if ((taps >> s & 1) && (d->tex[s] != d->tex[s0] || ((R(0x1B14 + 64 * s) >> 24) & 0xF) != 2)) {
+            return;                         /* one texture, bilinear (SET_TEXTURE_FILTER's MAG) */
+        }
+    }
+    const unsigned pi = fogc_prog(prog);
+    if (!g_fogc.p[pi].ok) {
+        return;
+    }
+    float in[4][ATTRS][4], out[4][13][4];
+    for (unsigned v = 0; v < 4; v++) {
+        fogc_inputs(v, g_inl.vsize, in[v]);
+        vtx_run(&g_fogc.p[pi].prog, in[v], out[v]);
+    }
+    /* the corners where they are drawn (the shaders' 1/32 back), one w, a
+     * rectangle over the whole target */
+    float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
+    for (unsigned v = 0; v < 4; v++) {
+        if (out[v][NV2AOR_POS][3] != out[0][NV2AOR_POS][3]) {
+            return;
+        }
+        for (unsigned a = 0; a < 2; a++) {
+            lo[a] = MIN(lo[a], out[v][NV2AOR_POS][a] - 0.03125f);
+            hi[a] = MAX(hi[a], out[v][NV2AOR_POS][a] - 0.03125f);
+        }
+    }
+    const float size[2] = { (float)rt->d.w, (float)rt->d.h };
+    for (unsigned a = 0; a < 2; a++) {
+        if (fabsf(lo[a]) > 0.0625f || fabsf(hi[a] - size[a]) > 0.0625f) {
+            return;
+        }
+        for (unsigned v = 0; v < 4; v++) {
+            const float p = out[v][NV2AOR_POS][a] - 0.03125f;
+            if (p != lo[a] && p != hi[a]) {
+                return;
+            }
+        }
+    }
+    unsigned corners = 0;
+    for (unsigned v = 0; v < 4; v++) {
+        const unsigned cx = out[v][NV2AOR_POS][0] - 0.03125f == hi[0];
+        const unsigned cy = out[v][NV2AOR_POS][1] - 0.03125f == hi[1];
+        corners |= 1u << (cx | cy << 1);
+    }
+    const unsigned far = strip ? 3u : 2u;   /* the corner across from the first: the quad covered */
+    if (corners != 0xFu || out[0][NV2AOR_POS][0] == out[far][NV2AOR_POS][0] ||
+        out[0][NV2AOR_POS][1] == out[far][NV2AOR_POS][1]) {
+        return;
+    }
+    /* each tap along each axis: a texel a pixel, the same along the other
+     * axis, and where the first pixel's centre reads (from the first
+     * texel's centre, in texels) */
+    const float unit[2] = { d->tex_lin >> s0 & 1 ? 1.0f : size[0], d->tex_lin >> s0 & 1 ? 1.0f : size[1] };
+    float at[4][2] = { { 0 } };
+    for (unsigned s = 0; s < 4; s++) {
+        for (unsigned a = 0; a < 2 && (taps >> s & 1); a++) {
+            float c_lo = NAN, c_hi = NAN;
+            for (unsigned v = 0; v < 4; v++) {
+                const float c = out[v][NV2AOR_TEX0 + s][a] * unit[a];
+                float *side = out[v][NV2AOR_POS][a] - 0.03125f == lo[a] ? &c_lo : &c_hi;
+                if (!isnan(*side) && *side != c) {
+                    return;
+                }
+                *side = c;
+            }
+            const float rate = (c_hi - c_lo) / (hi[a] - lo[a]);
+            if (fabsf(rate - 1.0f) > 1e-4f) {
+                return;
+            }
+            at[s][a] = c_lo + (0.5f - lo[a]) * rate - 0.5f;
+        }
+    }
+    /* the axis whose taps are at texel centres two texels apart, the other
+     * axis the same for all of them */
+    int axis = -1;
+    for (unsigned a = 0; a < 2 && axis < 0; a++) {
+        int k[4], nk = 0;
+        bool comb = true;
+        for (unsigned s = 0; s < 4 && comb; s++) {
+            if (!(taps >> s & 1)) {
+                continue;
+            }
+            const float r = roundf(at[s][a]);
+            comb = fabsf(at[s][a] - r) < 1e-3f && fabsf(at[s][a ^ 1] - at[s0][a ^ 1]) < 1e-3f;
+            k[nk++] = (int)r;
+        }
+        for (int i = 1; i < nk && comb; i++) {          /* in order, 2 apart */
+            for (int j = i; j > 0 && k[j] < k[j - 1]; j--) {
+                const int t = k[j];
+                k[j] = k[j - 1];
+                k[j - 1] = t;
+            }
+        }
+        for (int i = 1; i < nk && comb; i++) {
+            comb = k[i] - k[i - 1] == 2;
+        }
+        axis = comb ? (int)a : -1;
+    }
+    if (axis < 0) {
+        return;
+    }
+    /* the program passes each tap's coordinates on from its float
+     * attribute (v9 + stage) */
+    for (unsigned s = 0; s < 4; s++) {
+        const unsigned ai = 9 + s;
+        const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * ai);
+        if (!(taps >> s & 1)) {
+            continue;
+        }
+        if ((fmt & 0xF) != 2 || ((fmt >> 4) & 0xF) <= (uint32_t)axis || !(d->attr[ai] & 0xFF)) {
+            return;
+        }
+        for (unsigned v = 0; v < 4; v++) {
+            if (out[v][NV2AOR_TEX0 + s][axis] != in[v][ai][axis]) {
+                return;
+            }
+        }
+    }
+    for (unsigned s = 0; s < 4; s++) {
+        if (!(taps >> s & 1)) {
+            continue;
+        }
+        for (unsigned v = 0; v < 4; v++) {
+            uint8_t *p = g_inl.dst + (size_t)v * g_inl.vsize + (d->attr[9 + s] >> 16) + 4u * (unsigned)axis;
+            float f;
+            memcpy(&f, p, 4);
+            f += 0.5f / unit[axis];
+            memcpy(p, &f, 4);
+        }
+    }
+    static unsigned s_told;
+    if (s_told++ < 4) {
+        hle_log("xbased-hle-pb", "blur pass into surface %u (%ux%u): its taps of surface %u two texels apart at "
+                "texel centres, moved half a texel %s (first 4 logged)", rt->id, rt->d.w, rt->d.h, src->id,
+                axis ? "down" : "right");
+    }
+}
+
+
 /* A program's draw done (draw_prim): its vertices, the places its last 6
  * take; vsize: an inline array's vertex bytes */
 static void fogc_after(uint32_t n, uint32_t vsize)
@@ -5229,6 +5416,9 @@ static void emit(HleCmdDraw *d)
             d->taps |= m;
         }
     }
+    if (!ff && d->taps) {
+        comb_taps(d, program());            /* (program() again below: its cache) */
+    }
     state();
     uint32_t zf = (R(NV097_SET_SURFACE_FORMAT) >> 4) & 0xF;
     d->vsh = ff ? ff_program() : program();
@@ -5333,7 +5523,11 @@ static void draw_inline(void)
     d.nbind = 1;
     d.bind_off[0] = off;
     d.bind_stride[0] = vsize;
+    g_inl.dst = dst;                        /* (comb_taps) */
+    g_inl.n = n;
+    g_inl.vsize = vsize;
     emit(&d);
+    g_inl.dst = NULL;
 }
 
 /* Vertex arrays read in place: the GPU fetches them from guest RAM (the

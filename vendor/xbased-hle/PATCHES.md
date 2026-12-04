@@ -757,6 +757,24 @@ the game reads each item's picture a few rows past the end of the target
 it draws it into, which was refused: the pickup box and the inventory
 showed no picture of the item.
 
+### 1.2.25: a blur's taps two texels apart read between pixel pairs (Splinter Cell Pandora Tomorrow's glow)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `comb_taps`, from `emit` for a program draw
+  with a filter's taps: an inline quad over a target of its source's size
+  whose taps meet the pixels' centres at texel centres two texels apart
+  along one axis has their coordinates moved half a texel along it, in the
+  draw's copy of the vertices (`g_inl`, set by `draw_inline`); `vtx_run`
+  runs the program for a vertex on the CPU (with `fogc_prog` and
+  `fogc_inputs` of the Blade II change above).
+- Fitted: xbased has the program's hash at hand there (1.2.14's `emit`);
+  here `program()` is called for it, and again where the draw takes it,
+  from its cache.
+
+Why: one of Splinter Cell Pandora Tomorrow's blur passes reads every other
+texel, and the glow around Sam's goggles and other small lights came out
+in separate stripes. Reading between texel pairs, the glow comes out soft
+(xbased compared it with the Xbox Series X's).
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
