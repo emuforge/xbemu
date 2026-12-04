@@ -152,6 +152,9 @@ typedef struct PbObj {
     uint64_t land_v, land_w;            /* its image's landing asked for: value, written then */
     uint32_t gpu_rows;                  /* rows from its start the GPU drew, cleared or copied into (land_rows);
                                            0: none that way */
+    uint32_t frees_head;                /* hle_barrier_frees over its first page when last named (obj_owns) */
+    bool rows_anew;                     /* that page freed since: a new block's, gpu_rows counted from its
+                                           next GPU write, and no landing of the image before it */
     uint64_t land_last;                 /* its latest landing's value (in flight till completed) */
     uint64_t shown_seq;                 /* g_coh.shows when it or a frame over it was last shown */
     uint64_t absorb_swap;               /* when a neighbour's writes on its edge pages were last
@@ -1144,9 +1147,27 @@ static uint32_t obj_bytes(const PbObj *o)
     return o->d.pitch ? o->d.pitch * o->d.h : fi ? o->d.w * o->d.h * (fi->bpp / 8) : 0;
 }
 
-/* o's memory is its own as of now (made, or named as the colour target) */
+/* o's memory is its own as of now (made, or named as the colour target).
+ * The start of its memory freed since, the memory is a new block's, which
+ * may be shorter: the rows the GPU draws are counted again from its next
+ * draw, clear or copy (obj_gpu_rows), and its image from before lands
+ * nowhere till then. Top Spin draws 480 rows into a display-wide target and
+ * later, at the same address, 240 into a block of 240 rows with its heap
+ * right after them; counted as 480, the image's other 240 rows landed over
+ * the heap (#486). Frees of other blocks inside the object (Tomb Raider:
+ * Legend's heap after its 448 rows) leave it as it is. */
 static void obj_owns(PbObj *o)
 {
+    const uint32_t head = hle_barrier_frees(o->d.pa, 1);
+    if (head != o->frees_head && o->gpu_rows) {
+        static unsigned s_logged;
+        if (s_logged++ < 4) {
+            hle_log("xbased-hle-pb", "target %u (%08x %ux%u): named again over a freed block: its rows drawn "
+                    "counted from its next draw", o->id, o->d.pa, o->d.w, o->d.h);
+        }
+        o->rows_anew = true;
+    }
+    o->frees_head = head;
     o->frees = hle_barrier_frees(o->d.pa, obj_bytes(o));
 }
 
@@ -1186,7 +1207,8 @@ static void obj_landing_queued(const PbObj *o)
 static void obj_gpu_rows(PbObj *o, uint64_t end)
 {
     const uint32_t r = (uint32_t)MIN(end, (uint64_t)o->d.h);
-    o->gpu_rows = MAX(o->gpu_rows, r);
+    o->gpu_rows = o->rows_anew ? r : MAX(o->gpu_rows, r);
+    o->rows_anew = false;
 }
 
 /* The bound colour target's rows a draw or clear can reach: the surface
@@ -6771,8 +6793,8 @@ static uint64_t coh_land(PbObj *o)
     if (coh_mem_newer(o)) {
         return 0;                           /* its memory is the newer */
     }
-    if (obj_freed(o)) {
-        return 0;                           /* its memory is the title's no longer */
+    if (obj_freed(o) || o->rows_anew) {
+        return 0;                           /* its memory is the title's no longer, or a new block's */
     }
     for (int tries = 0; !hle_tl_land_room(2) && tries < 4; tries++) {
         const uint64_t ov = tries < 3 ? hle_tl_land_oldest() : 0;
@@ -6838,8 +6860,17 @@ static uint64_t coh_land(PbObj *o)
         rb->pitch = lpitch;
         rb->view = !o->d.pitch;             /* a swizzled target's image as rows */
         rb->arena_off = HLE_RB_DIRECT;      /* rows: guest RAM, or landed from fb */
-        rb->rows = len / lpitch;
-        hle_res_rb_land(rb, fb, len, v);
+        /* of a linear target the rows the GPU drew (land_rows), as its
+         * writebacks land: Top Spin's heap right after its 240 (#486) */
+        const uint32_t clen = o->d.pitch ? MIN(len, o->d.pitch * land_rows(o)) : len;
+        static bool said;
+        if (!said && clen < len) {
+            said = true;
+            hle_log("xbased-hle-pb", "target %u (%08x %ux%u): its landings land the %u rows the GPU drew", o->id,
+                    o->d.pa, o->d.w, o->d.h, clen / lpitch);
+        }
+        rb->rows = clen / lpitch;
+        hle_res_rb_land(rb, fb, clen, v);
         hle_barrier_arm_keep(o->d.pa, len, v, true);
         hle_fe_commit();
         queued = hle_tl_land_note(v, coh_landed, token);

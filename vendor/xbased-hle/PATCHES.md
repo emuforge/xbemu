@@ -868,6 +868,22 @@ alpha, two readings of the frame a texel apart; above 2x those readings
 fell on the edges of each console pixel's block, and a grid of white
 dashes lay over the lit paper.
 
+### 1.2.29: only the rows the GPU drew go back to memory (Top Spin)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `PbObj.frees_head`, `rows_anew`: a target
+  named again after the start of its memory was freed counts its rows
+  drawn anew from its next draw, clear or copy (`obj_owns`,
+  `obj_gpu_rows`), and its older image does not land till then
+  (`coh_land`); a linear target's landing lands only the rows the GPU drew
+  (`land_rows`), as its writebacks do.
+- Fitted: `hle_barrier_arm_keep` has 1.2.12's fourth argument (`gpu`),
+  which 1.2.13 removed.
+
+Why: Top Spin draws into a target as wide as the screen but 240 rows tall,
+with its heap right after it, and each time that target went back to
+memory a whole screen of 480 rows went with it, over the heap: the game
+fell to its "disc cannot be read" screen or froze a few games into a set.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
