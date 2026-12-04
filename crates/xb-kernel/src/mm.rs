@@ -918,8 +918,18 @@ fn nt_free_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
 /// allocator, and the first mission's load died on a block it never made.
 fn nt_protect_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let mut base = k.gm.r32(a[0])?;
-    let end = align_up(base.wrapping_add(k.gm.r32(a[1])?), PAGE_SIZE);
+    let asked = k.gm.r32(a[1])?;
+    let end = align_up(base.wrapping_add(asked), PAGE_SIZE);
     k.gm.r32(a[3])?; // the old protection goes there, once the new one is set
+    // A range past the end of the title's space (past 4 GiB, above it) is
+    // refused and nothing changes, as the reference does, after the kernel's
+    // check of the size against the highest user address. Hummer Badlands
+    // protects pages of its heap now and then with a size of 0xFFFFF000, an
+    // end a page before the start, as it loads a race.
+    let limit = if base < USER_HI { u64::from(USER_HI) } else { 1 << 32 };
+    if u64::from(base) + u64::from(asked) > limit {
+        return ok(STATUS_INVALID_PARAMETER);
+    }
     base &= !(PAGE_SIZE - 1);
     let size = end.wrapping_sub(base);
     if size == 0 {
@@ -1509,6 +1519,17 @@ mod tests {
         // not committed, or nothing: refused
         assert_eq!(protect(&mut t, 0x3000_0000, 0x1000, PAGE_READONLY).0, STATUS_NOT_COMMITTED);
         assert_eq!(protect(&mut t, base, 0, PAGE_READONLY).0, STATUS_INVALID_PARAMETER);
+        // an end before the start (Hummer Badlands'), or past the title's
+        // space: refused, and nothing changes
+        let r = protect(&mut t, base + 0x1000, 0xFFFF_F000, PAGE_READONLY);
+        assert_eq!((r.0, r.1, r.2), (STATUS_INVALID_PARAMETER, base + 0x1000, 0xFFFF_F000));
+        assert!(
+            t.k.gm.space.allows(base + 0x1000, true) && t.k.gm.space.allows(base + 0x2000, true)
+        );
+        assert_eq!(
+            protect(&mut t, USER_HI - 0x1000, 0x2000, PAGE_READONLY).0,
+            STATUS_INVALID_PARAMETER
+        );
     }
 
     #[test]
