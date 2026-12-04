@@ -919,6 +919,25 @@ farther. Through the clip space that depth came back a last bit apart from
 triangle to triangle, and the sky showed bare panels, vertical streaks and
 a mesh pattern from the opening credits on.
 
+### Of the same releases, elsewhere or not taken
+
+- 1.2.23's raster line count for 720p and 1080i (Soulcalibur II) is in
+  xbemu's register front end, `crates/xb-gpu/src/nv2a.rs`.
+- 1.2.30's record of the pipelines built in the background while the
+  stand-ins drew (#537) is change 12 here, made earlier; its look in the
+  caches first in the hybrid mode is speed work, not taken.
+- 1.2.15's restart of the fog places after the guest saw the GPU idle: see
+  the Blade II entry above.
+- 1.2.17's memory past the console's RAM (`hle_ram_reserve`,
+  `hle_barrier_bound`): it serves the reference's kernel placing blocks
+  there, which xbemu's does not.
+- 1.2.13's cleanup, 1.2.14's joined draws, per-program constant uploads
+  and frame limits, 1.2.15's draws that read their own target without a
+  copy, 1.2.30's anisotropy changed while a title runs, and the shader
+  presets, video-signal looks, integer scaling, screenshots and the Xbox
+  Series build's code (`XBASED_DOZEN`, `XBASED_UWP`) of the releases in
+  between: speed work and features, not fixes.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
