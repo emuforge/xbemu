@@ -353,12 +353,66 @@ static inline const char *hle_push_glsl(void)
  * row as an earlier pass left them, and Splinter Cell Chaos Theory's bloom
  * blurred the blue its EMF vision had left there into a band along the
  * frame's left and top. Positions on a texel's centre move to its first
- * image pixel's: the texel is covered, or not, whole. */
+ * image pixel's: the texel is covered, or not, whole. The move, in image
+ * pixels, goes to the pixel stage (vSnap, the provoking vertex's: every
+ * vertex of a 2D quad moves alike), which reads the texture coordinates
+ * where they were before it (HLE_UNSNAP_GLSL): moved with the vertices,
+ * each texel's image ran 0.42 of a texel (at 6x) past where the NV2A's
+ * samples stop, and a font's quad sampled its neighbour's first column
+ * along its right and bottom edges, a second line beside every letter of
+ * Area 51's HUD and menus. The vertex stages declare HLE_SNAP_OUT_GLSL and
+ * clear vSnap first. */
 #define HLE_TEXEL_EDGE_FLAG 4096u
 #define HLE_TEXEL_EDGE_GLSL(v) \
     "  { uint rsc = (pc.flags >> 16) & 255u;\n" \
-    "    if (rsc > 1u && (pc.flags & 4096u) == 0u)\n" \
-    "      " v " -= vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc)); }\n"
+    "    if (rsc > 1u && (pc.flags & 4096u) == 0u) {\n" \
+    "      vec2 e = vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc));\n" \
+    "      vSnap.z = float(all(lessThan(abs(fract(" v " * 2.0 + 0.5) - 0.5), vec2(0.001))));\n" \
+    "      " v " -= e;\n" \
+    "      vSnap.xy = e * float(rsc); } }\n"
+/* vSnap: xy the move (image pixels), z 1 when the vertex is on the console's
+ * pixel grid (a centre or an edge, both ways: a 2D quad's) */
+#define HLE_SNAP_OUT_GLSL "layout(location = 22) flat out vec4 vSnap;\n"
+/* The pixel stage's side: t (an interpolated texture coordinate) where the
+ * vertices were before HLE_TEXEL_EDGE_GLSL moved them; unmoved, t as it is.
+ *
+ * snap2d (s: the stage, a 2D one; t unsnapped): over a 2D quad (its
+ * provoking vertex on the console's pixel grid, vSnap.z: SeaBlade's menus
+ * put their letters' edges on pixel edges, Area 51 on pixel centres), a
+ * texture of the console's resolution (HleFfPush.flags bit 4 + s clear: not
+ * a target at the resolution scale) that its pixels cross a texel or more of
+ * each (a font's, an icon's, 1:1) is read where the NV2A reads it, at the
+ * centre of the console pixel the image pixel lies in. Bilinear at every
+ * image pixel, the outer ones of each quad still took up to 42% of the texel
+ * past its edge, the next glyph's, a thin line beside each letter. A texture
+ * stretched over more pixels than texels keeps its smooth reading (its edge
+ * texels barely move), and a target at the scale keeps its own detail. Both
+ * before any discard (their derivatives), and only where they act: the
+ * draw's words and vSnap (flat: the primitive's, so the same in all of a
+ * quad's invocations, helpers too) keep the derivatives in control flow
+ * uniform over each quad. Taken at every pixel of every draw, their
+ * derivatives gave Midnight Club 3 at 5x 45% more GPU time a second than
+ * 1.2.18 (#482: 146 ms -> 212 ms; 167 ms like this), and it stuttered where
+ * the GPU had been enough: the 3D draws' vertices never move and their
+ * stages read t as it is. */
+#define HLE_UNSNAP_GLSL \
+    "layout(location = 22) flat in vec4 vSnap;\n" \
+    "vec4 unsnap(vec4 t) {\n" \
+    "  if (vSnap.x == 0.0 && vSnap.y == 0.0) return t;\n" \
+    "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
+    "  return t - (vSnap.x != 0.0 ? dx * vSnap.x : vec4(0.0)) - (vSnap.y != 0.0 ? dy * vSnap.y : vec4(0.0));\n" \
+    "}\n" \
+    "vec4 snap2d(uint s, vec4 t) {\n" \
+    "  uint rsc = (pc.flags >> 16) & 255u;\n" \
+    "  if (rsc <= 1u || vSnap.z == 0.0 || (pc.flags & (16u << s)) != 0u) return t;\n" \
+    "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
+    "  vec2 u = (pc.flags & (1u << s)) != 0u ? vec2(1.0) :\n" \
+    "      vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(pc.tex[s] & 0xFFFFu)], uSmp[0]), 0));\n" \
+    "  float r = float(rsc);\n" \
+    "  vec2 o = (floor(gl_FragCoord.xy / r) + 0.5) * r - gl_FragCoord.xy;\n" \
+    "  return t + (length(dx.xy * u) * r >= 0.75 ? dx * o.x : vec4(0.0)) +\n" \
+    "             (length(dy.xy * u) * r >= 0.75 ? dy * o.y : vec4(0.0));\n" \
+    "}\n"
 
 /* GLSL source into buf (NUL-terminated); returns its length, or 0 if it did
  * not fit. */

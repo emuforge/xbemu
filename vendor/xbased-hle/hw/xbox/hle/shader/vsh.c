@@ -220,12 +220,12 @@ static void head(Buf *bp, const HleVshKey *k)
             "layout(location = 5) out vec4 vTex3;\n"
             "layout(location = 6) out float vFog;\n"
             "layout(location = 7) %sout vec4 vBack0;\n"
-            "layout(location = 8) %sout vec4 vBack1;\n", interp, interp, interp, interp);
+            "layout(location = 8) %sout vec4 vBack1;\n" HLE_SNAP_OUT_GLSL, interp, interp, interp, interp);
     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
         put(&b, "layout(location = 9) out float vW;\n");
     }
     put(&b, "%s", k_lib);
-    put(&b, "void main() {\n");
+    put(&b, "void main() {\n  vSnap = vec4(0.0);\n");
     for (unsigned i = 0; i < 16; i++) {
         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
             /* fetched as two 16-bit halves: the dword is often only 2-byte aligned */

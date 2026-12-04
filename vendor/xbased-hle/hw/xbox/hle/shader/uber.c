@@ -144,6 +144,7 @@ static const char k_vs_head[] =
     "layout(location = 19) flat out vec4 vSpecularF;\n"
     "layout(location = 20) flat out vec4 vBack0F;\n"
     "layout(location = 21) flat out vec4 vBack1F;\n"
+    HLE_SNAP_OUT_GLSL
     "uint cw(uint i) { return u[i >> 2][i & 3u]; }\n"
     /* vsh.c's k_lib: the operations as the stand-ins do them */
     "vec4 mulz(vec4 a, vec4 b) {\n"
@@ -236,6 +237,7 @@ static const char k_vs_head[] =
 
 static const char k_vs_main[] =
     "void main() {\n"
+    "  vSnap = vec4(0.0);\n"
     "  uint inm = cw(0u), cmpm = cw(1u) >> 16, w1m = cw(2u) & 0xFFFFu;\n"
     "  uint fl = cw(4u);\n"
     "  for (int i = 0; i < 16; i++) {\n"
@@ -494,10 +496,10 @@ static const char k_fs_head[] =
     "layout(set = 0, binding = 3) uniform texture3D uTex3D[];\n"
     "layout(location = 0) in vec4 vDiffuse;\n"
     "layout(location = 1) in vec4 vSpecular;\n"
-    "layout(location = 2) in vec4 vTex0;\n"
-    "layout(location = 3) in vec4 vTex1;\n"
-    "layout(location = 4) in vec4 vTex2;\n"
-    "layout(location = 5) in vec4 vTex3;\n"
+    "layout(location = 2) in vec4 vTex0i;\n"
+    "layout(location = 3) in vec4 vTex1i;\n"
+    "layout(location = 4) in vec4 vTex2i;\n"
+    "layout(location = 5) in vec4 vTex3i;\n"
     "layout(location = 6) in float vFog;\n"
     "layout(location = 18) flat in vec4 vDiffuseF;\n"
     "layout(location = 19) flat in vec4 vSpecularF;\n"
@@ -508,6 +510,7 @@ static const char k_fs_head[] =
     "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
     HLE_NVPROJ_GLSL
     HLE_NVRECT_GLSL
+    HLE_UNSNAP_GLSL
     "uint gVb;\n"                       /* the key's vol (HLE_PSH_RECT, HLE_PSH_RECT4) */
     /* psh.c rect_code: a linear texture kept to its own size */
     "vec2 rect(uint s, vec2 uv) {\n"
@@ -721,8 +724,18 @@ static const char k_fs_head[] =
 
 static const char k_fs_main[] =
     "void main() {\n"
+    "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i), vTex3 = unsnap(vTex3i);\n"
     "  uint pf = cw(51u), cnt = cw(42u), tm = cw(43u), cmp = cw(46u), vb = pf >> 20, shw = cw(52u);\n"
     "  uint dm = cw(44u), itx = cw(45u), tsg = dm >> 16, sgm = 0u;\n"
+    /* the plain 2D stages over a 2D quad, read at the console pixel's centre
+     * (ff.h snap2d; uniform: the draw's words) */
+    "  for (uint s = 0u; s < 4u; s++) {\n"
+    "    if (((tm >> (5u * s)) & 31u) == 1u && ((vb >> s) & 1u) == 0u && ((cmp >> (16u + s)) & 1u) == 0u &&\n"
+    "        ((shw >> s) & 1u) == 0u) {\n"
+    "      if (s == 0u) vTex0 = snap2d(0u, vTex0); else if (s == 1u) vTex1 = snap2d(1u, vTex1);\n"
+    "      else if (s == 2u) vTex2 = snap2d(2u, vTex2); else vTex3 = snap2d(3u, vTex3);\n"
+    "    }\n"
+    "  }\n"
     "  gVb = vb;\n"
     "  bool fl = (pf & 0x800u) != 0u;\n"
     "  vec4 v0 = fl ? vDiffuseF : vDiffuse, v1 = fl ? vSpecularF : vSpecular;\n"

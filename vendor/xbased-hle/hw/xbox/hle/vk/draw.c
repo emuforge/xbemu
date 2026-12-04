@@ -3653,7 +3653,9 @@ static unsigned g_rt_told;
  * were multiplied by it: at 2x the whole target came in a quarter of the
  * area it was drawn over, the rest read past its edges as the stage
  * addresses them (reported for Sega GT 2002's car skins, twelve 64 x 64
- * targets a frame, read by texel). */
+ * targets a frame, read by texel). Bit 4 + st: a target at the resolution
+ * scale, whatever its layout (its detail is the image's, never read at the
+ * console pixel's centre: shader/ff.h snap2d). */
 static uint32_t stage_slot(const HleCmdDraw *c, unsigned st, uint32_t rt_id, uint32_t *flags)
 {
     HleVkTex *tx = tex_find(c->tex[st]);
@@ -3667,6 +3669,7 @@ static uint32_t stage_slot(const HleCmdDraw *c, unsigned st, uint32_t rt_id, uin
                (rt = hle_surf_get(rt_id)) != NULL) {
         slot = g_snap[g_snap_cur].slot;  /* the target, copied before the draw */
         *flags |= (c->tex_lin >> st & 1) ? (1u << st) | (rt->scale > 1 ? 256u << st : 0) : 0;
+        *flags |= rt->scale > 1 ? 16u << st : 0;
         return slot;
     } else if (ts && (ts->general || ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
         slot = surf_slot(ts, c->tex_ord >> 2 * st & 3);  /* RT as texture (identity) */
@@ -3674,6 +3677,7 @@ static uint32_t stage_slot(const HleCmdDraw *c, unsigned st, uint32_t rt_id, uin
          * (bit 8 + st) or at 1x (a small target, surf.c surf_scale: its
          * texels are its own, and the scale must not divide them) */
         *flags |= (c->tex_lin >> st & 1) ? (1u << st) | (ts->scale > 1 ? 256u << st : 0) : 0;
+        *flags |= ts->scale > 1 ? 16u << st : 0;
     }
     uint32_t id = c->tex[st];
     if (id && !tx && id < 8192 && g_rt_told < 64 && !(g_rt_seen[id >> 3] >> (id & 7) & 1)) {
@@ -5191,7 +5195,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         uint32_t lin = 0;
         /* fixed-function shadow buffers: not yet (white, as before) */
         uint32_t slot = shadow_fmt(c->tex[st]) ? 0 : stage_slot(c, st, rt_id, &lin);
-        pc.flags |= (lin >> st & 1) << ki | (lin >> (st + 8) & 1) << (ki + 8);
+        pc.flags |= (lin >> st & 1) << ki | (lin >> (st + 4) & 1) << (ki + 4) | (lin >> (st + 8) & 1) << (ki + 8);
         fs->texture = c->tex[st] != 0;
         fs->unset = c->tex_unset >> st & 1;
         fs->alpha_kill = fs->texture && t[TSS_ALPHAKILL] != 0;

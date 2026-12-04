@@ -455,15 +455,16 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(set = 0, binding = 3) uniform texture3D uTex3D[];\n"
             "layout(location = 0) %sin vec4 vDiffuse;\n"
             "layout(location = 1) %sin vec4 vSpecular;\n"
-            "layout(location = 2) in vec4 vTex0;\n"
-            "layout(location = 3) in vec4 vTex1;\n"
-            "layout(location = 4) in vec4 vTex2;\n"
+            "layout(location = 2) in vec4 vTex0i;\n"
+            "layout(location = 3) in vec4 vTex1i;\n"
+            "layout(location = 4) in vec4 vTex2i;\n"
             "layout(location = 5) in vec4 vTex3i;\n"
             "layout(location = 6) in float vFog;\n"
             "%s%s%s"
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
+            HLE_UNSNAP_GLSL
             "%s"
             /* Xbox linear (non-swizzled) textures use texel coordinates */
             "vec4 samp(uint s, vec2 uv) {\n"
@@ -509,6 +510,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "%s%s%s"
             "void main() {\n"
             "  vec4 v0 = vDiffuse, v1 = vSpecular;\n"
+            "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
             "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
         (k->fbfetch & ~HLE_FB_ZEQ) || k->sblend ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
@@ -544,7 +546,16 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
             "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
             "}\n" : "",
-        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : "vTex3i");
+        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : "unsnap(vTex3i)");
+    /* the plain 2D stages' coordinates over a 2D quad, read at the console
+     * pixel's centre (ff.h snap2d), before any stage can discard */
+    for (unsigned s = 0; s < 4; s++) {
+        if (((k->tex_modes >> (5 * s)) & 0x1F) == HLE_PST_PROJECT2D && !HLE_PSH_TKIND(k, s) &&
+            !((k->vol >> s) & 1) && !((k->shadow >> s) & 1) && !((k->fbfetch >> s) & 1) &&
+            !(s == 3 && k->point_sprite)) {
+            put(&b, "  vec4 vTex%uS = snap2d(%uu, vTex%u);\n", s, s, s);
+        }
+    }
     if (k->wbuf) {
         put(&b, HLE_WBUF_CALC_GLSL);
     }
@@ -628,8 +639,12 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                         "    t%u = sampc(%uu, normalize(vec3(1.0, p.y, -p.x))); }\n", s, s, s, s);
                 break;
             }
-            put(&b, (k->vol >> s) & 1 ? "  vec4 t%u = samp3(%uu, vec3(nvproj(vTex%u).xy, 0.0));\n"
-                                      : "  vec4 t%u = samp(%uu, nvproj(vTex%u).xy);\n", s, s, s);
+            if ((k->vol >> s) & 1) {
+                put(&b, "  vec4 t%u = samp3(%uu, vec3(nvproj(vTex%u).xy, 0.0));\n", s, s, s);
+            } else {
+                put(&b, "  vec4 t%u = samp(%uu, nvproj(vTex%u%s).xy);\n", s, s, s,
+                    s == 3 && k->point_sprite ? "" : "S");
+            }
             break;
         case HLE_PST_PROJECT3D:
             put(&b, "  vec4 t%u = samp3(%uu, nvproj(vTex%u));\n", s, s, s);

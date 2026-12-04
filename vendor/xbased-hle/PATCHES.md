@@ -578,6 +578,32 @@ Why: SeaBlade plays its menus' background as an overlay movie keyed on
 black, under the menu, and drawn over the whole frame it hid the menus'
 text.
 
+### 1.2.19 and 1.2.21: 2D pictures read at the console's pixels above 1x (Area 51's letters)
+
+- `hw/xbox/hle/shader/ff.h`: the vertex stages pass the texel-edge move
+  they make (`HLE_TEXEL_EDGE_GLSL`) to the pixel stage (`vSnap`, location
+  22, flat); `HLE_UNSNAP_GLSL`: `unsnap` reads the texture coordinates
+  where the vertices were before the move, and `snap2d` reads a plain 2D
+  stage over a 2D quad at the centre of the console pixel the image pixel
+  lies in, for a texture at the console's resolution that its pixels cross
+  a texel or more of each.
+- `shader/ff_gen.c`, `psh.c`, `psh.h`, `uber.c`, `vsh.c`: the stages
+  declare and clear `vSnap` and read their coordinates through `unsnap`
+  and `snap2d`.
+- `hw/xbox/hle/vk/draw.c`: push-block flag bit 4 + s, a stage that samples
+  a target at the resolution scale (never read at the console pixel's
+  centre), from `stage_slot`. 1.2.15's feedback-loop branch of
+  `stage_slot`, which sets it too, is not here (that release's speed work
+  was not taken).
+- 1.2.21: both functions take their derivatives only where they act, so
+  3D draws, whose vertices never move, cost what they did.
+
+Why: at internal resolutions above 1x letters and other 2D pictures had a
+thin second line beside them (Area 51's HUD and menus): each texel's image
+ran past where the NV2A's samples stop, and a font's quad sampled its
+neighbour's first column. Taken at every pixel of every draw (1.2.19), the
+derivatives cost Midnight Club 3 much GPU time, which 1.2.21 fixed.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
