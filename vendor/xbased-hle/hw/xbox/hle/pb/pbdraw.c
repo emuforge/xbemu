@@ -328,6 +328,9 @@ static void coh_serve(void);
 static void coh_shown(PbObj *o);
 static bool coh_display_over(uint32_t pa, uint32_t len);
 static bool coh_len(const PbObj *o, uint32_t *len);
+static void vb_drawn_mark(uint32_t pa, uint32_t len);
+static void vb_land(uint32_t pa, uint32_t len);
+static bool vb_drawn(uint32_t pa, uint32_t len);
 /* Presents (coh_shown: a swap, a display start), and how many ago a frame
  * buffer still counts as one (a flip chain's take turns) */
 static uint64_t g_coh_shows;
@@ -434,6 +437,7 @@ bool hle_pbd_start(void)
 
 #if defined(XBEMU_HOST)
 static void fogc_forget(void);
+static void vb_forget(void);
 #endif
 
 void hle_pbd_stop(void)
@@ -456,6 +460,7 @@ void hle_pbd_stop(void)
     g_pd.imm = NULL;
     g_pd.inl = NULL;
     fogc_forget();
+    vb_forget();
 #endif
 }
 
@@ -899,6 +904,7 @@ static void ds_written(void)
     }
     if (g_pd.ds_obj) {
         g_pd.ds_obj->written = ++g_pd.wseq;
+        vb_drawn_mark(g_pd.ds_obj->d.pa, g_pd.ds_obj->d.w * 4 * g_pd.ds_obj->d.h);
     }
 }
 static bool edge_dirty(uint32_t page);
@@ -4348,6 +4354,18 @@ void hle_pbd_run_break(void)
 static bool coh_pending(void);
 static bool recopied(uint32_t from, uint32_t len);
 
+/* A run's draw reads its vertices from [pa, pa + len): a target's newer
+ * image there lands first, as draw_arrays has it (vb_land); false if that
+ * put a record in the ring, which ends the run. */
+static bool run_vb_land(uint32_t pa, uint32_t len, uint16_t op)
+{
+    if (!vb_drawn(pa, len)) {
+        return true;
+    }
+    vb_land(pa, len);
+    return hle_fe_last_op() == op && hle_fe_last_value() == g_run.value && !coh_pending();
+}
+
 /* The draw gathered (g_run.first, n) sent as the head's with these vertices;
  * false: it is not the head's draw again. */
 static bool run_more(void)
@@ -4366,7 +4384,7 @@ static bool run_more(void)
         uint32_t from, len;
         const uint8_t *src = hle_vimm_span(g_run.base[0], st, lo, hi, g_run.end[0], hle_ram_size(), &from, &len) ?
                              hle_pa_ptr(from, len) : NULL;
-        if (!src) {
+        if (!src || !run_vb_land(from, len, op)) {
             g_run.fail[1]++;
             return false;
         }
@@ -4393,7 +4411,8 @@ static bool run_more(void)
         if (!g_run.stride[b]) {
             continue;                   /* one element, the head's */
         }
-        if (!hle_vimm_span(g_run.base[b], g_run.stride[b], lo, hi, g_run.end[b], hle_ram_size(), &from, &len)) {
+        if (!hle_vimm_span(g_run.base[b], g_run.stride[b], lo, hi, g_run.end[b], hle_ram_size(), &from, &len) ||
+            !run_vb_land(from, len, op)) {
             g_run.fail[1]++;
             return false;
         }
@@ -5165,6 +5184,7 @@ static void draw_arrays(void)
             skip(SK_DRAW_ARRAYS_SPAN);      /* not memory, or a stride no host draws with */
             return;
         }
+        vb_land(from, len);                 /* a target's newer image there lands first */
         coh_pend_wait(from, len);           /* a copy queued into it lands first */
         const uint8_t *src = hle_pa_ptr(from, len);
         if (src && hle_quirk(HLE_QUIRK_VB_ALIGN) && vb_misaligned(&d, b, base[b])) {
@@ -6413,6 +6433,7 @@ static void coh_drawn(PbObj *o)
     if (!coh_managed(o, &len)) {
         return;
     }
+    vb_drawn_mark(o->d.pa, len);
     if (o->land_v) {                        /* its last landing: did the guest take it? */
         uint64_t v;
         const bool untaken = hle_barrier_guard_state(o->d.pa, len, &v) == HLE_GUARD_LANDING &&
@@ -6505,6 +6526,127 @@ static void coh_land_over(const PbObj *o, uint32_t len)
     for (unsigned i = 0; i < WB_NOTES; i++) {
         if (g_wbn[i].v > done && g_wbn[i].pa < o->d.pa + len && o->d.pa < g_wbn[i].pa + g_wbn[i].len) {
             v = MAX(v, g_wbn[i].v);
+        }
+    }
+    if (v) {
+        coh_wait(v);
+        coh_adopt();
+    }
+}
+
+/* The 64 KiB blocks of memory a target the coherence keeps was drawn into
+ * (coh_drawn), never cleared: vb_land looks further only there. 256 MiB
+ * covered (a debug kit's 128 and the hidden memory). */
+#define VB_BLOCKS 4096u
+static uint8_t g_vb_drawn[VB_BLOCKS / 8];
+
+static void vb_drawn_mark(uint32_t pa, uint32_t len)
+{
+    for (uint32_t b = pa >> 16; b <= (pa + len - 1) >> 16 && b < VB_BLOCKS; b++) {
+        g_vb_drawn[b >> 3] |= (uint8_t)(1u << (b & 7));
+    }
+}
+
+/* A D24S8 depth target's words, as the NV2A's memory holds them, landed
+ * into its memory for vertex arrays read there: its image converted to
+ * them (zread, a 32-bit linear colour image over the same memory) and that
+ * read back, once per write of the depth buffer; the landing's value (0:
+ * none needed or possible). */
+static struct {
+    uint32_t id;
+    uint64_t written;
+} g_vb_z[8];
+static unsigned g_vb_z_next;
+
+static uint64_t vb_land_depth(const PbObj *x)
+{
+    if ((x->d.xfmt != HLE_XFMT_D24S8 && x->d.xfmt != HLE_XFMT_LIN_D24S8) || x == g_pd.ds_obj || obj_freed(x)) {
+        return 0;
+    }
+    unsigned k = 0;
+    while (k < ARRAY_SIZE(g_vb_z) && g_vb_z[k].id != x->id) {
+        k++;
+    }
+    if (k < ARRAY_SIZE(g_vb_z) && g_vb_z[k].written == x->written) {
+        return 0;                           /* this write landed already */
+    }
+    uint8_t map[4];
+    if (!hle_res_zread_map(HLE_XFMT_LIN_A8R8G8B8, map)) {
+        return 0;
+    }
+    const uint32_t zid = zread(x->d.pa, x->d.w, x->d.h, map, HLE_XFMT_LIN_A8R8G8B8);
+    if (!zid) {
+        return 0;                           /* a colour target there is the memory's last writer */
+    }
+    const uint32_t pitch = x->d.w * 4, len = pitch * x->d.h;
+    const uint32_t fb = hle_res_rb_fb(len);
+    if (!fb) {
+        coh_pend_wait_inplace(x->d.pa, len);
+    }
+    const uint64_t v = hle_fe_last_value() + 1;  /* the next submission */
+    HleCmdReadback *rb = begin(HLE_OP_READBACK, sizeof(*rb));
+    memset(rb, 0, sizeof(*rb));
+    rb->surf = zid;
+    rb->pa = x->d.pa;
+    rb->pitch = pitch;
+    rb->arena_off = HLE_RB_DIRECT;
+    rb->rows = x->d.h;
+    hle_res_rb_land(rb, fb, len, v);
+    hle_barrier_arm_landing(x->d.pa, len, v);   /* (as coh_land's: 1.2.12's landing) */
+    hle_fe_commit();
+    wb_note(x->d.pa, len, v);
+    if (k == ARRAY_SIZE(g_vb_z)) {
+        k = g_vb_z_next++ % ARRAY_SIZE(g_vb_z);
+        g_vb_z[k].id = x->id;
+    }
+    g_vb_z[k].written = x->written;
+    return v;
+}
+
+#if defined(XBEMU_HOST)
+/* xbemu: the memory drawn into and the depth landings go with the title
+ * (hle_pbd_stop) */
+static void vb_forget(void)
+{
+    memset(g_vb_drawn, 0, sizeof(g_vb_drawn));
+    memset(g_vb_z, 0, sizeof(g_vb_z));
+    g_vb_z_next = 0;
+}
+#endif
+
+/* Vertex arrays read from [pa, pa + len): the newer image of a target over
+ * that memory lands there first, waited for, as the NV2A fetches vertices
+ * from the memory its draws wrote: a colour target the coherence keeps
+ * (coh_land), a depth buffer as its words (vb_land_depth). Splashdown
+ * renders its water's grid into 96 x 512 targets each frame, each point's
+ * distance into the depth buffer of those passes and its height, normal and
+ * alpha into two colour targets, and draws the water with those bytes as
+ * three of its attributes: read from memory that never got the images,
+ * every vertex of it fell on one point and there was no water (#460). The
+ * targets the draw renders into are left out (its draw is open). */
+static bool vb_drawn(uint32_t pa, uint32_t len)
+{
+    bool any = false;
+    for (uint32_t b = pa >> 16; b <= (pa + len - 1) >> 16 && b < VB_BLOCKS && !any; b++) {
+        any = (g_vb_drawn[b >> 3] >> (b & 7)) & 1;
+    }
+    return any;
+}
+
+static void vb_land(uint32_t pa, uint32_t len)
+{
+    if (!vb_drawn(pa, len)) {
+        return;
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        PbObj *x = &g_pd.objs[i];
+        uint32_t xl;
+        if (x != g_pd.rt_obj && coh_managed(x, &xl) && x->d.pa < pa + len && x->d.pa + xl > pa &&
+            x->written > x->synced) {
+            v = MAX(v, coh_land(x));
+        } else if (!coh_len(x, &xl) && x->d.pa < pa + len && x->d.pa + x->d.w * 4 * x->d.h > pa) {
+            v = MAX(v, vb_land_depth(x));
         }
     }
     if (v) {

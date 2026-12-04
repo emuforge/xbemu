@@ -519,6 +519,30 @@ ball and the bottles and windows came out white (Juiced's building glass
 and headlights the same). Sega GT 2002 makes new cubes for each race and
 menu, and after a few races none were left room: the cars came out white.
 
+### 1.2.18: vertices read from memory a target was drawn into (Splashdown)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `vb_drawn_mark` (the 64 KiB blocks a kept
+  target or a depth buffer was drawn into), `vb_land` (called by
+  `draw_arrays` for each binding's span: a colour target's newer image
+  there lands first, a D24S8 depth buffer's words through `vb_land_depth`,
+  and the decoder waits for them).
+
+Why: Splashdown builds its water on the GPU each frame, into targets and a
+depth buffer, and draws it with those bytes as vertex attributes. Read
+from memory that never got the images, there was no water.
+
+Fitted:
+
+- Change 14: a run's draw (`run_more`) reads its vertices without
+  `draw_arrays`, so it lands them the same way (`run_vb_land`), and ends
+  the run if that put a landing in the ring. Where no target was ever drawn
+  into the span's blocks, which is one bit test, runs go on as before.
+- `vb_land_depth` arms its landing with `hle_barrier_arm_landing`, as
+  1.2.12's other landings into guest RAM do (1.2.13 removed it; it cleans
+  the CPU's cache lines where the GPU writes guest RAM in place).
+- Under `XBEMU_HOST`, `hle_pbd_stop` clears the blocks and the depth
+  landings (`vb_forget`).
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
