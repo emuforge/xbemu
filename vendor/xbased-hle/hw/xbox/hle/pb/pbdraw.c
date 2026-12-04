@@ -2244,6 +2244,39 @@ void hle_pbd_gamma(const uint8_t rgb[3][256])
     }
 }
 
+/* The overlay's colour key (NV_PVIDEO_FORMAT_DISPLAY, bit 20): the CRTC
+ * shows the overlay only where the frame buffer's pixel is NV_PVIDEO_COLOR_KEY,
+ * a value in the frame's own format (its alpha left out, as xemu does: the
+ * pixels have none to match). SeaBlade plays its menus' background as an
+ * overlay movie under the menu, keyed on black: drawn over the whole frame,
+ * the movie hid the menu's text (#456). */
+static void overlay_key(HleCmdOverlay *c, const HleSurfDesc *sd)
+{
+    const uint32_t fmt = hle_host_gpu_reg(0x008958), k = hle_host_gpu_reg(0x008B00);
+    c->ckey = (fmt >> 20) & 1;
+    if (!c->ckey) {
+        return;
+    }
+    const HleFmtInfo *fi = sd ? hle_fmt_info(sd->xfmt) : NULL;
+    unsigned bits[3] = { 8, 8, 8 }, shift[3] = { 16, 8, 0 };
+    if (fi && fi->bpp == 16) {
+        const bool r565 = sd->xfmt == 0x05 || sd->xfmt == 0x11;
+        bits[0] = 5, bits[1] = r565 ? 6 : 5, bits[2] = 5;
+        shift[0] = r565 ? 11 : 10, shift[1] = 5, shift[2] = 0;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        const float top = (float)((1u << bits[i]) - 1);
+        c->key[i] = (float)((k >> shift[i]) & ((1u << bits[i]) - 1)) / top;
+        c->tol[i] = 0.5f / top;
+    }
+    static uint32_t s_logged = UINT32_MAX;
+    if (s_logged != k) {
+        s_logged = k;
+        hle_log("xbased-hle-pb", "overlay: colour key %08x (%u bits a pixel): shown only over the frame's "
+                "pixels of it", k, fi ? fi->bpp : 32);
+    }
+}
+
 void hle_pbd_overlay(bool show)
 {
     if (!g_pd.on || !g_pd.device) {
@@ -2318,6 +2351,9 @@ void hle_pbd_overlay(bool show)
     const HleSurfDesc *sd = g_pd.shown_id ? object_desc(g_pd.shown_id) : NULL;
     c->fb_w = sd ? sd->w : 640;
     c->fb_h = sd ? sd->h : 480;
+    if (on) {
+        overlay_key(c, sd);
+    }
     hle_fe_commit();
     g_pd.overlay_on = on;
     g_pd.overlays++;

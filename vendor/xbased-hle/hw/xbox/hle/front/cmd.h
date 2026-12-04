@@ -59,11 +59,14 @@ typedef struct HleCmdZWrite {
 /* The video overlay (UpdateOverlay / EnableOverlay): on = 0 turns it off;
  * else w x h B8G8R8A8 texels at arena_off become the overlay image, its src
  * rectangle drawn over each presented frame at dst, in back-buffer pixels
- * of a fb_w x fb_h frame. */
+ * of a fb_w x fb_h frame. ckey: only over the frame's pixels of the colour
+ * key, each channel within tol of key (0 to 1, the frame's own precision). */
 typedef struct HleCmdOverlay {
     uint32_t on, arena_off, w, h;
     int32_t src[4], dst[4];     /* left, top, right, bottom */
     uint32_t fb_w, fb_h;
+    uint32_t ckey;
+    float key[3], tol[3];       /* r, g, b */
 } HleCmdOverlay;
 
 /* SetGammaRamp: D3DGAMMARAMP (red, green, blue [256] bytes); applied from

@@ -562,6 +562,22 @@ Why: Area 51 copies its scene into the frame buffer, draws its HUD and
 menus over it there, then binds its scene target again before the
 Present, and the scene went on screen without the HUD or the pause menu.
 
+### 1.2.19: the video overlay's colour key (SeaBlade)
+
+- `hw/xbox/hle/front/cmd.h`: `HleCmdOverlay.ckey`, `key`, `tol`.
+- `hw/xbox/hle/pb/pbdraw.c`: `overlay_key` reads `NV_PVIDEO_FORMAT`'s
+  display bit and `NV_PVIDEO_COLOR_KEY` (through `hle_host_gpu_reg`) into
+  the overlay command, as a value in the frame's own format.
+- `hw/xbox/hle/vk/gamma.c`, `back_int.h`: `hle_overlay_key_pass`, a pass
+  that draws the overlay over the display image only where the frame's
+  pixel is the key; `make_pipe`, the gamma pass's pipeline code shared with
+  it. `hw/xbox/hle/vk/back.c`: the overlay image gets a sampled view, and
+  `overlay_blit` takes that pass when the key is on.
+
+Why: SeaBlade plays its menus' background as an overlay movie keyed on
+black, under the menu, and drawn over the whole frame it hid the menus'
+text.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

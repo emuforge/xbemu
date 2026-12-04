@@ -102,6 +102,13 @@ void hle_surf_level_dst(VkCommandBuffer cb, HleVkSurf *s, uint32_t level);
  * pixels; false = not done (blit) */
 bool hle_gamma_pass(VkCommandBuffer cb, unsigned slot, const uint8_t ramp[3][256],
                     HleVkSurf *src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh);
+/* gamma.c: the video overlay (view ov, SHADER_READ_ONLY), its texels s
+ * (left, top, right, bottom) over display pixels d of dst (dw x dh, holding
+ * frame's top left sw x sh, SHADER_READ_ONLY before and after), only where
+ * frame's pixel is key within tol (HleCmdOverlay.ckey); false = not done */
+bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, uint32_t sw, uint32_t sh,
+                          VkImageView ov, const int32_t s[4], const int32_t d[4], const float key[3],
+                          const float tol[3], VkImage dst, uint32_t dw, uint32_t dh);
 /* zread.c: depth-stencil surface src into colour surface dst as its 32-bit
  * words (HleCmdZRead), outside a pass; slot: the frame's command buffer.
  * NULL = done, else why not. */

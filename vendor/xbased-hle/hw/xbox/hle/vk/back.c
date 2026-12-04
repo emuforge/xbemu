@@ -1781,6 +1781,7 @@ static void cmd_gamma(const HleCmdGamma *c)
 static HleCmdOverlay g_ovl;
 static struct {
     VkImage img;
+    VkImageView view;           /* sampled: the colour key's pass (gamma.c) */
     VkDeviceMemory mem;
     uint32_t w, h;
 } g_ovl_img;
@@ -1794,6 +1795,10 @@ static void cmd_overlay(const HleCmdOverlay *c)
     }
     if (g_ovl_img.img && (g_ovl_img.w != c->w || g_ovl_img.h != c->h)) {
         flush_idle();
+        if (g_ovl_img.view) {
+            T.vkDestroyImageView(g_hvk.dev, g_ovl_img.view, NULL);
+            g_ovl_img.view = VK_NULL_HANDLE;
+        }
         T.vkDestroyImage(g_hvk.dev, g_ovl_img.img, NULL);
         T.vkFreeMemory(g_hvk.dev, g_ovl_img.mem, NULL);
         g_ovl_img.img = VK_NULL_HANDLE;
@@ -1805,7 +1810,8 @@ static void cmd_overlay(const HleCmdOverlay *c)
             .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = { c->w, c->h, 1 }, .mipLevels = 1,
             .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
         VkMemoryRequirements req;
         if (T.vkCreateImage(g_hvk.dev, &ici, NULL, &g_ovl_img.img) != VK_SUCCESS) {
@@ -1822,6 +1828,13 @@ static void cmd_overlay(const HleCmdOverlay *c)
             return;
         }
         T.vkBindImageMemory(g_hvk.dev, g_ovl_img.img, g_ovl_img.mem, 0);
+        VkImageViewCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_ovl_img.img,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        if (T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g_ovl_img.view) != VK_SUCCESS) {
+            g_ovl_img.view = VK_NULL_HANDLE;    /* the colour key then can't be applied */
+        }
         g_ovl_img.w = c->w;
         g_ovl_img.h = c->h;
         old = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1839,7 +1852,11 @@ static void cmd_overlay(const HleCmdOverlay *c)
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 }
 
-static void overlay_blit(VkCommandBuffer cb, VkImage dst, uint32_t dw, uint32_t dh)
+/* The overlay over display image dst (dw x dh), which holds frame's top
+ * left sw x sh: blitted, or with its colour key only over the frame's pixels
+ * of the key */
+static void overlay_blit(VkCommandBuffer cb, HleVkSurf *frame, uint32_t sw, uint32_t sh, VkImage dst,
+                         uint32_t dw, uint32_t dh)
 {
     VkImage img = g_ovl_img.img;
     uint32_t tw = g_ovl_img.w, th = g_ovl_img.h;
@@ -1855,6 +1872,24 @@ static void overlay_blit(VkCommandBuffer cb, VkImage dst, uint32_t dw, uint32_t 
     d0y = MIN(MAX(d0y, 0), (int32_t)dh); d1y = MIN(MAX(d1y, 0), (int32_t)dh);
     if (s1x <= s0x || s1y <= s0y || d1x <= d0x || d0y == d1y) {
         return;
+    }
+    if (g_ovl.ckey && g_ovl_img.view) {
+        const int32_t s[4] = { s0x, s0y, s1x, s1y }, d[4] = { d0x, d0y, d1x, d1y };
+        hle_img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const bool keyed = hle_overlay_key_pass(cb, g_back.cur, frame, sw, sh, g_ovl_img.view, s, d, g_ovl.key,
+                                                g_ovl.tol, dst, dw, dh);
+        hle_img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (keyed) {
+            static bool s_keyed;
+            if (!s_keyed) {
+                s_keyed = true;
+                hle_log("xbased-hle-back", "overlay: %ux%u drawn at %d,%d-%d,%d over the colour key", tw, th,
+                        d0x, d0y, d1x, d1y);
+            }
+            return;
+        }
     }
     hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2105,7 +2140,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
         const uint32_t sh = c->src_h ? MIN(src->h, c->src_h * src->scale) : src->h;
         if (!g_gamma.identity && !g_gamma.off && !hle_disp_gamma_consumer() &&
             hle_gamma_pass(cb, g_back.cur, g_gamma.rgb, src, sw, sh, dst, dw, dh)) {
-            overlay_blit(cb, dst, dw, dh);
+            overlay_blit(cb, src, sw, sh, dst, dw, dh);
             fh_copy(cb, dst, dw, dh);
             submit(c->value);           /* through the ramp instead of the blit */
             g_back.st.swaps++;
@@ -2129,7 +2164,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
         hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        overlay_blit(cb, dst, dw, dh);
+        overlay_blit(cb, src, sw, sh, dst, dw, dh);
         fh_copy(cb, dst, dw, dh);
     }
     submit(c->value);
