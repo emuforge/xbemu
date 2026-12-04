@@ -323,6 +323,10 @@ typedef struct HleCmdDraw {
                                    diffuse register's current value (float4), 0 = none */
     float wscale;               /* untransformed FF draws: 1 / the projection's W-buffer
                                    far w (W-buffering stores w / wfar); 0 = keep z */
+    uint32_t fog_carry_on;      /* a program draw: fog_carry holds what its vertices find */
+    float fog_carry[6];         /* the fog (oFog.x) the draw's vertex i finds left for it, at
+                                   i mod 6 (the vertex 6 before it, pb/pbdraw.c g_fogc), for
+                                   a program writing no oFog; NaN: nothing left yet */
 } HleCmdDraw;
 
 /* The HLE_OP_DRAW (or HLE_OP_DRAW_MORE) record just before it in the ring,

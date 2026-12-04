@@ -111,6 +111,10 @@ bool hle_pbd_vis_report(uint32_t pa);
 /* Decode thread: the push buffer is consumed up to PUT (or stalled): reports
  * still unsubmitted go to the GPU now, kept memory goes back (hle_pbd_keep). */
 void hle_pbd_idle(void);
+/* Any thread: the guest saw the GPU idle (NV_PGRAPH_STATUS read, the FIFO
+ * consumed to PUT): the next program vertex takes the first of the places
+ * its fog is left in (pbdraw.c g_fogc). */
+void hle_pbd_idle_seen(void);
 /* Ends a run of joined draws (pbdraw.c g_run): before anything but the 3D object's methods. */
 void hle_pbd_run_break(void);
 /* The decoder stalled (on a flip, a trap or a closed FIFO): the memory a title

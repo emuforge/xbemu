@@ -467,6 +467,41 @@ of what the GPU drew. The decoder waits only when the GPU has not finished
 the frame before by the time the next is shown: a GPU that keeps up is not
 waited for.
 
+### 1.2.15: the fog a program's vertices find left (Blade II's shadows)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `g_fogc`. From the first draw of a program
+  that writes no `oFog` with fog on, the decoder keeps the fog the last six
+  program vertices left (the last six vertices of each program draw that
+  writes it, run on the CPU through nv2a_vsh_cpu), and gives a draw that
+  writes none what its vertices find (`fogc_emit`, `fogc_after`).
+- `hw/xbox/hle/front/cmd.h`: `HleCmdDraw.fog_carry_on`, `fog_carry`.
+- `hw/xbox/hle/vk/draw.c`: the six values go in the push block's `mvp`,
+  which a program's shaders do not read; `hw/xbox/hle/shader/vsh.c` and
+  `uber.c`: such a program's vertex reads its value by `gl_VertexIndex`
+  mod 6. Where nothing was left, the value is change 22's (factor 1 for
+  vertex fog, distance 0 for a table mode).
+
+Why: when a vertex program writes no fog, the NV2A uses the fog the vertex
+six before it left. Blade II draws its characters' shadows through such a
+program with fog on, and given no fog its city haze turned them pale pink
+streaks on the street.
+
+Fitted:
+
+- Change 14: while the fog left is kept, a program draw heads no run
+  (`fogc_counted`): each of its vertices takes a place and it reads the
+  places from its first, which a run's draws would not. Fixed-function
+  draws, and every title before its first such draw, run as before.
+- Under `XBEMU_HOST`, `hle_pbd_stop` forgets the fog left and frees the
+  programs parsed for it (`fogc_forget`), as change 21 does the rest.
+- Not taken: xbased restarts the places at the first after the guest has
+  seen the GPU idle (a read of `NV_PGRAPH_STATUS` with the FIFO consumed
+  calls `hle_pbd_idle_seen`). In xbemu that register's page is read by the
+  guest without an exit, as titles read it constantly, so the read is not
+  seen: `hle_pbd_idle_seen` is here but nothing calls it, and the places
+  keep turning across an idle. A draw then finds the same six values in
+  another order than on the console.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)
