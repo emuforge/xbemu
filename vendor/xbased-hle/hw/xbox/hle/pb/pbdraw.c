@@ -5086,17 +5086,23 @@ static void emit(HleCmdDraw *d)
         d->tex_rect[s] = lin ? R(NV097_SET_TEXTURE_IMAGE_RECT + 64 * s) : 0;
         d->tex_ord |= tex_order(s, d->tex[s]) << 2 * s;
     }
-    /* a filter's pass: one quad into a target no larger than what it taps */
+    /* a filter's pass: one quad into a target no larger than what it taps;
+     * a source that stays at the scale (the frame) is read by its taps from
+     * a copy at guest resolution where the target is at it (vk/draw.c) */
+    d->taps = 0;
     for (unsigned s = 0; s < 3 && d->count <= 6 && g_pd.rt_obj; s++) {
         const PbObj *src = obj_of(d->tex[s]);
-        if (!src || (uint64_t)g_pd.rt_obj->d.w * g_pd.rt_obj->d.h > (uint64_t)src->d.w * src->d.h) {
+        if (!src || (d->taps >> s & 1) ||
+            (uint64_t)g_pd.rt_obj->d.w * g_pd.rt_obj->d.h > (uint64_t)src->d.w * src->d.h) {
             continue;
         }
+        uint32_t m = 1u << s;
         for (unsigned t = s + 1; t < 4; t++) {
-            if (d->tex[t] == d->tex[s]) {
-                obj_native(d->tex[s]);      /* its taps (#412) */
-                break;
-            }
+            m |= d->tex[t] == d->tex[s] ? 1u << t : 0;
+        }
+        if (m != 1u << s) {
+            obj_native(d->tex[s]);          /* its taps (#412) */
+            d->taps |= m;
         }
     }
     state();

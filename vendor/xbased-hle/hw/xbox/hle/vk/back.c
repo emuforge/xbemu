@@ -2763,7 +2763,8 @@ static void dispatch(const HleCmdHdr *h)
         }
         if (hle_draw_tex_needs_prep(p, g_back.rt)) {
             close_pass_why(PE_PREP);             /* sampled render targets change layout */
-            hle_draw_tex_prep(p, g_back.rt, cb_get());
+            VkCommandBuffer pcb = cb_get();
+            hle_draw_tex_prep(p, g_back.rt, pcb, g_back.cur);
         }
         /* combiner stages reading the target at their own coordinates: a
          * copy of it, made outside the pass */

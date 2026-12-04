@@ -120,6 +120,11 @@ bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, u
 const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst);
 const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
                            const uint8_t map[4]);
+/* zread.c: colour surface src (SHADER_READ_ONLY after) at guest resolution
+ * into dst (a w x h view of format fmt, COLOR_ATTACHMENT_OPTIMAL), each texel
+ * the mean of src's scale x scale pixels for it; outside a pass. NULL = done. */
+const char *hle_box_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, VkImageView dst, VkFormat fmt,
+                         uint32_t w, uint32_t h);
 /* Depth buffer s's depth-aspect view (VK_NULL_HANDLE: none). */
 VkImageView hle_zread_depth_view(HleVkSurf *s);
 bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id);
@@ -236,7 +241,7 @@ void hle_draw_psframe_poll(uint64_t swap);
 void hle_draw_devcap_swap(uint64_t swap);
 #endif
 void hle_draw_cmd_vsh(const HleCmdVsh *c);
-void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb);
+void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb, unsigned slot);
 
 /* display.c (here, not display.h, so that header has no Vulkan types) */
 VkImage hle_disp_image(int slot);

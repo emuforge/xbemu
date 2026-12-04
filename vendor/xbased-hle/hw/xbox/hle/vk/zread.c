@@ -5,6 +5,10 @@
  * writes the word's bytes as the texture format's channels into the colour
  * image the texture samples, or for a 16-bit texture twice as wide the
  * words' halves (HLE_ZREAD_HALVES).
+ *
+ * The same pass makes the guest-resolution copies of scaled colour targets a
+ * filter's taps read (hle_box_pass, vk/draw.c guest copies): each texel the
+ * mean of the scale x scale pixels the target's image has for it.
  */
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
@@ -13,7 +17,7 @@
 
 #define T (g_hvk.t)
 #define ZR_SLOTS    HLE_FRAMES          /* one per command buffer in flight */
-#define ZR_PER_SLOT 16                  /* conversions a recording */
+#define ZR_PER_SLOT 32                  /* conversions a recording */
 
 static const char k_vs[] =
     "#version 450\n"
@@ -70,6 +74,22 @@ static const char k_fs_zw[] =
     "  gl_FragDepth = float(d) / 16777215.0;\n"
     "}\n";
 
+/* hle_box_pass: map.x the source's scale */
+static const char k_fs_box[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D ct;\n"
+    "layout(push_constant) uniform P { uvec4 map; } pc;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "  int s = int(pc.map.x);\n"
+    "  ivec2 b = ivec2(gl_FragCoord.xy) * s, e = textureSize(ct, 0) - 1;\n"
+    "  vec4 a = vec4(0.0);\n"
+    "  for (int y = 0; y < s; y++)\n"
+    "    for (int x = 0; x < s; x++)\n"
+    "      a += texelFetch(ct, min(b + ivec2(x, y), e), 0);\n"
+    "  o = a / float(s * s);\n"
+    "}\n";
+
 static const char k_fs_zws[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D ct;\n"
@@ -86,9 +106,9 @@ static struct {
     VkSampler smp;
     VkDescriptorPool pool;
     VkDescriptorSet set[ZR_SLOTS][ZR_PER_SLOT];
-    VkShaderModule vs, fs, fs_zw, fs_zws;
+    VkShaderModule vs, fs, fs_zw, fs_zws, fs_box;
     struct { VkFormat f; bool bits; VkPipeline p; } zw[4];
-    struct { VkFormat f; VkPipeline p; } pipe[4];
+    struct { VkFormat f; VkShaderModule fs; VkPipeline p; } pipe[8];
     unsigned npipe, nzw;
     unsigned slot, used;
     uint64_t rec;                       /* submit count when slot's recording began */
@@ -156,8 +176,9 @@ static bool init(void)
     g_zr.fs = module(HLE_SHADER_FRAGMENT, k_fs);
     g_zr.fs_zw = module(HLE_SHADER_FRAGMENT, k_fs_zw);
     g_zr.fs_zws = module(HLE_SHADER_FRAGMENT, k_fs_zws);
+    g_zr.fs_box = module(HLE_SHADER_FRAGMENT, k_fs_box);
     if (T.vkAllocateDescriptorSets(g_hvk.dev, &dai, &g_zr.set[0][0]) != VK_SUCCESS ||
-        !g_zr.vs || !g_zr.fs || !g_zr.fs_zw || !g_zr.fs_zws) {
+        !g_zr.vs || !g_zr.fs || !g_zr.fs_zw || !g_zr.fs_zws || !g_zr.fs_box) {
         hle_log("xbased-hle-back", "zread: shaders failed (depth buffers not read as colour)");
         return false;
     }
@@ -167,11 +188,11 @@ static bool init(void)
     return true;
 }
 
-/* The pipeline writing colour format f, made on first use. */
-static VkPipeline pipe_for(VkFormat f)
+/* The pipeline of fragment shader fs writing colour format f, made on first use. */
+static VkPipeline pipe_for(VkFormat f, VkShaderModule fs)
 {
     for (unsigned i = 0; i < g_zr.npipe; i++) {
-        if (g_zr.pipe[i].f == f) {
+        if (g_zr.pipe[i].f == f && g_zr.pipe[i].fs == fs) {
             return g_zr.pipe[i].p;
         }
     }
@@ -182,7 +203,7 @@ static VkPipeline pipe_for(VkFormat f)
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = g_zr.vs, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = g_zr.fs, .pName = "main" },
+          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
     };
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
@@ -219,6 +240,7 @@ static VkPipeline pipe_for(VkFormat f)
         return VK_NULL_HANDLE;
     }
     g_zr.pipe[g_zr.npipe].f = f;
+    g_zr.pipe[g_zr.npipe].fs = fs;
     g_zr.pipe[g_zr.npipe++].p = p;
     return p;
 }
@@ -410,7 +432,7 @@ const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, Hl
     if (!init()) {
         return "setup failed";
     }
-    VkPipeline p = pipe_for(dst->fmt);
+    VkPipeline p = pipe_for(dst->fmt, g_zr.fs);
     if (!p) {
         return "no pipeline";
     }
@@ -455,5 +477,52 @@ const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, Hl
     T.vkCmdDraw(cb, 3, 1, 0, 0);
     T.vkCmdEndRendering(cb);
     hle_surf_transition(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return NULL;
+}
+
+const char *hle_box_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, VkImageView dst, VkFormat fmt,
+                         uint32_t w, uint32_t h)
+{
+    if (!init()) {
+        return "setup failed";
+    }
+    VkPipeline p = pipe_for(fmt, g_zr.fs_box);
+    if (!p) {
+        return "no pipeline";
+    }
+    VkDescriptorSet set = slot_set(slot);
+    if (!set) {
+        return "too many this recording";
+    }
+    hle_surf_transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkDescriptorImageInfo ii[2] = { { g_zr.smp, src->view, src->layout },
+                                    { g_zr.smp, src->view, src->layout } };
+    VkWriteDescriptorSet wd[2];
+    for (unsigned i = 0; i < 2; i++) {
+        wd[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &ii[i] };
+    }
+    T.vkUpdateDescriptorSets(g_hvk.dev, 2, wd, 0, NULL);
+    VkRenderingAttachmentInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                           .renderArea = { { 0, 0 }, { w, h } }, .layerCount = 1,
+                           .colorAttachmentCount = 1, .pColorAttachments = &ca };
+    T.vkCmdBeginRendering(cb, &ri);
+    VkViewport vp = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { w, h } };
+    uint32_t pc[4] = { MAX(src->scale, 1u), 0, 0, 0 };
+    T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    hle_draw_state_lost();
+    T.vkCmdSetViewport(cb, 0, 1, &vp);
+    T.vkCmdSetScissor(cb, 0, 1, &sc);
+    T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_zr.pl, 0, 1, &set, 0, NULL);
+    T.vkCmdPushConstants(cb, g_zr.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+    T.vkCmdDraw(cb, 3, 1, 0, 0);
+    T.vkCmdEndRendering(cb);
     return NULL;
 }

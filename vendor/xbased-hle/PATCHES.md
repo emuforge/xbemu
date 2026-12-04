@@ -698,6 +698,26 @@ Why: Fable: The Lost Chapters' title screen is made of tiles whose edges
 meet a tiny fraction of a pixel apart; one edge moved and the next did
 not, and above 1x a thin black line ran across the screen.
 
+### 1.2.24: a filter's taps read the frame at the console's resolution (Splinter Cell Pandora Tomorrow's night vision)
+
+- `hw/xbox/hle/pb/pbdraw.c`, `emit`, and `front/cmd.h`: `HleCmdDraw.taps`,
+  the stages of a filter's quad that read one colour target.
+- `hw/xbox/hle/vk/draw.c`: `g_gc`, the guest-resolution copies: such a
+  stage, reading a target kept at the resolution scale while drawing into
+  one at the console's resolution, reads a copy at the console's
+  resolution, each texel the mean of the scaled pixels for it, made again
+  when the target was written since (`hle_draw_tex_prep`, which now takes
+  the frame's slot; `stage_slot`); `sample_swz`, `swz_components`, shared
+  with the snapshots.
+- `hw/xbox/hle/vk/zread.c`, `back_int.h`: `hle_box_pass`, which makes the
+  copy; `pipe_for` keyed by the fragment shader too; 32 conversions a
+  recording (16).
+
+Why: above 1x Splinter Cell Pandora Tomorrow's night vision came out
+streaky, with copies of the scene beside every edge: its blur reads the
+picture at the console's resolution, and each tap caught one pixel of the
+upscaled picture instead of the average the console gets.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

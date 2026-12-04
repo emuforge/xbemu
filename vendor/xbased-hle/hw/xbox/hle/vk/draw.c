@@ -1185,8 +1185,11 @@ static uint32_t surf_slot(HleVkSurf *s, uint32_t ord)
 
 /* A surface object goes: its slots (one per byte order it was sampled in)
  * are reused once recordings that may sample it complete. */
+static void gc_forget(uint32_t id);
+
 void hle_draw_forget_surf(uint32_t id)
 {
+    gc_forget(id);
     for (uint32_t i = 0; i < g_dr.nsslot;) {
         if (g_dr.sslot[i].id != id) {
             i++;
@@ -1499,6 +1502,217 @@ void hle_draw_fb_bind(VkCommandBuffer cb, HleVkSurf *rt, HleVkSurf *ds, VkImageV
     g_dr.emits[EM_FB]++;
 }
 
+/* The swizzle a target's sampled view has (hle_surf_sample_views): 1 B8, 2
+ * X8 (alpha one), 3 G8B8; 0 none. */
+static uint32_t sample_swz(const HleVkSurf *s)
+{
+    return s->fmt == VK_FORMAT_R8_UNORM ? 1 : hle_surf_x_alpha(s) ? 2 :
+           s->fmt == VK_FORMAT_R8G8_UNORM ? 3 : 0;
+}
+
+static VkComponentMapping swz_components(uint32_t swz)
+{
+    switch (swz) {
+    case 1:  return (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                                          VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE };
+    case 2:  return (VkComponentMapping){ .a = VK_COMPONENT_SWIZZLE_ONE };
+    case 3:  return (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                          VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G };
+    default: return (VkComponentMapping){ 0 };
+    }
+}
+
+/*
+ * Guest-resolution copies: a filter's taps (HleCmdDraw taps) reading a colour
+ * target that stays at the resolution scale (the frame, pb/pbdraw.c
+ * obj_native) into one at guest resolution. Scaled, each tap's bilinear read
+ * takes the host texels at one spot of its guest texel's block, and the
+ * kernel comes apart into copies of what it blurs. Splinter Cell Pandora
+ * Tomorrow's night vision brings its 640 x 480 frame into a 512 x 512 target
+ * with four taps, blurs that again, and lays it over the frame: at 4x the
+ * vision showed the scene doubled, a ghost beside every edge, where 1x has a
+ * soft glow (#500). Those stages read a copy of the target at guest
+ * resolution, each texel the mean of the pixels the scaled image has for it
+ * (zread.c hle_box_pass), made again when the target was written since
+ * (wgen). The target they draw is at guest resolution: nothing finer than a
+ * guest texel could be kept there.
+ */
+#define GCOPY_MAX 4
+static struct {
+    uint32_t src;                       /* the surface copied; 0 = none */
+    uint64_t gen;                       /* its wgen copied (0: no copy) */
+    uint64_t used;                      /* hle_back_submits() + 1 when last sampled */
+    VkFormat fmt;
+    uint32_t w, h, swz;
+    VkImage img;
+    VkDeviceMemory mem;
+    VkImageView view, sview;            /* rendered (identity), sampled (swz) */
+    VkImageLayout layout;
+    uint32_t slot;
+} g_gc[GCOPY_MAX];
+static unsigned g_gc_told;
+
+static void gc_forget(uint32_t id)
+{
+    for (unsigned i = 0; i < GCOPY_MAX; i++) {
+        if (g_gc[i].src == id) {
+            g_gc[i].src = 0;
+            g_gc[i].gen = 0;
+        }
+    }
+}
+
+/* Stage st's source when its taps read a guest-resolution copy (NULL: as it is). */
+static HleVkSurf *tap_source(const HleCmdDraw *c, unsigned st, uint32_t rt_id)
+{
+    if (!(c->taps >> st & 1) || (c->tex_ord >> 2 * st & 3)) {
+        return NULL;
+    }
+    HleVkSurf *ts = tex_surface(c->tex[st], rt_id), *rt;
+    if (!ts || ts->scale <= 1 || ts->general || ts->nlevels > 1 ||
+        !(ts->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || ts->w < ts->scale || ts->h < ts->scale ||
+        !(rt = hle_surf_get(rt_id)) || rt->scale != 1) {
+        return NULL;
+    }
+    return ts;
+}
+
+static int gc_find(const HleVkSurf *ts)
+{
+    for (unsigned i = 0; i < GCOPY_MAX; i++) {
+        if (g_gc[i].src == ts->id && g_gc[i].img && g_gc[i].fmt == ts->fmt &&
+            g_gc[i].w == ts->w / ts->scale && g_gc[i].h == ts->h / ts->scale &&
+            g_gc[i].swz == sample_swz(ts)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* The copy of stage st's source made for this draw (-1: none, the source sampled). */
+static int gc_cur(const HleCmdDraw *c, unsigned st, uint32_t rt_id)
+{
+    HleVkSurf *ts = tap_source(c, st, rt_id);
+    int i = ts ? gc_find(ts) : -1;
+    return i >= 0 && g_gc[i].gen == ts->wgen ? i : -1;
+}
+
+/* An entry for ts: its own, an unused one of its kind, a free one, else the
+ * one sampled longest ago (its image let go once the GPU is past it). */
+static int gc_entry(const HleVkSurf *ts)
+{
+    int i = gc_find(ts);
+    if (i >= 0) {
+        return i;
+    }
+    const uint32_t w = ts->w / ts->scale, h = ts->h / ts->scale, swz = sample_swz(ts);
+    int pick = -1;
+    for (unsigned j = 0; j < GCOPY_MAX && pick < 0; j++) {
+        if (!g_gc[j].src && g_gc[j].img && g_gc[j].fmt == ts->fmt && g_gc[j].w == w && g_gc[j].h == h &&
+            g_gc[j].swz == swz) {
+            pick = (int)j;
+        }
+    }
+    for (unsigned j = 0; j < GCOPY_MAX && pick < 0; j++) {
+        pick = g_gc[j].img ? -1 : (int)j;
+    }
+    if (pick < 0) {
+        pick = 0;
+        for (unsigned j = 1; j < GCOPY_MAX; j++) {
+            pick = g_gc[j].used < g_gc[pick].used ? (int)j : pick;
+        }
+    }
+    typeof(g_gc[0]) *g = &g_gc[pick];
+    if (g->img && (g->fmt != ts->fmt || g->w != w || g->h != h || g->swz != swz)) {
+        retire(g->img, g->view, g->sview != g->view ? g->sview : VK_NULL_HANDLE, g->mem, g->slot);
+        memset(g, 0, sizeof(*g));
+    }
+    g->src = ts->id;
+    g->gen = 0;
+    if (g->img) {
+        return pick;
+    }
+    uint32_t slot = take_slot();
+    if (!slot) {
+        g->src = 0;
+        return -1;
+    }
+    *g = (typeof(g_gc[0])){ .src = ts->id, .fmt = ts->fmt, .w = w, .h = h, .swz = swz,
+                            .layout = VK_IMAGE_LAYOUT_UNDEFINED, .slot = slot };
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = ts->fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+    VkMemoryRequirements req;
+    int mt = -1;
+    if (T.vkCreateImage(g_hvk.dev, &ici, NULL, &g->img) == VK_SUCCESS) {
+        T.vkGetImageMemoryRequirements(g_hvk.dev, g->img, &req);
+        mt = hle_vk_memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    } else {
+        g->img = VK_NULL_HANDLE;
+    }
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                 .allocationSize = mt >= 0 ? req.size : 0,
+                                 .memoryTypeIndex = (uint32_t)mt };
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g->img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ts->fmt,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    bool ok = mt >= 0 && T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &g->mem) == VK_SUCCESS &&
+              T.vkBindImageMemory(g_hvk.dev, g->img, g->mem, 0) == VK_SUCCESS &&
+              T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g->view) == VK_SUCCESS;
+    g->sview = g->view;
+    if (ok && swz) {
+        vci.components = swz_components(swz);
+        ok = T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g->sview) == VK_SUCCESS;
+    }
+    if (!ok) {
+        hle_log("xbased-hle-back", "guest copy %ux%u fmt %d: no image", w, h, (int)ts->fmt);
+        if (g->sview && g->sview != g->view) {
+            T.vkDestroyImageView(g_hvk.dev, g->sview, NULL);
+        }
+        if (g->view) {
+            T.vkDestroyImageView(g_hvk.dev, g->view, NULL);
+        }
+        if (g->mem) {
+            T.vkFreeMemory(g_hvk.dev, g->mem, NULL);
+        }
+        if (g->img) {
+            T.vkDestroyImage(g_hvk.dev, g->img, NULL);
+        }
+        memset(g, 0, sizeof(*g));
+        g_free_slot[g_nfree_slot++] = slot;
+        return -1;
+    }
+    write_image(slot, g->sview);
+    return pick;
+}
+
+/* ts's copy made again where it was written since (outside a pass). */
+static void gc_make(VkCommandBuffer cb, unsigned slot, HleVkSurf *ts)
+{
+    int i = gc_entry(ts);
+    if (i < 0 || g_gc[i].gen == ts->wgen) {
+        return;
+    }
+    typeof(g_gc[0]) *g = &g_gc[i];
+    hle_img_barrier(cb, g->img, VK_IMAGE_ASPECT_COLOR_BIT, g->layout,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const char *why = hle_box_pass(cb, slot, ts, g->view, g->fmt, g->w, g->h);
+    hle_img_barrier(cb, g->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    g->gen = why ? 0 : ts->wgen;
+    if (g_gc_told < 16 && (why || g->used == 0)) {
+        g_gc_told++;
+        hle_log("xbased-hle-back", "guest copy %d of surface %u (%ux%u at %ux, fmt %d): %s", i, ts->id,
+                g->w, g->h, ts->scale, (int)ts->fmt, why ? why : "a filter's taps read it");
+    }
+    g->used = hle_back_submits() + 1;
+}
+
 bool hle_draw_tex_needs_prep(const HleCmdDraw *c, uint32_t rt_id)
 {
     for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
@@ -1507,14 +1721,24 @@ bool hle_draw_tex_needs_prep(const HleCmdDraw *c, uint32_t rt_id)
                              : s->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
             return true;
         }
+        if (s && (c->taps >> st & 1) && tap_source(c, st, rt_id) && gc_cur(c, st, rt_id) < 0) {
+            return true;                /* its guest-resolution copy, made again */
+        }
     }
     return false;
 }
 
 /* Outside a pass: sampled surfaces go to SHADER_READ_ONLY (open_pass turns
- * them back into attachments when they are rendered to again). */
-void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb)
+ * them back into attachments when they are rendered to again), and a
+ * filter's taps get their guest-resolution copies. */
+void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb, unsigned slot)
 {
+    for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
+        HleVkSurf *ts = tap_source(c, st, rt_id);
+        if (ts && ts->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            gc_make(cb, slot, ts);
+        }
+    }
     for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
         HleVkSurf *s = tex_surface(c->tex[st], rt_id);
         if (s) {
@@ -1588,8 +1812,7 @@ bool hle_draw_snap_needed(const HleCmdDraw *c, uint32_t rt_id)
 
 static int snap_get(const HleVkSurf *rt)
 {
-    uint32_t swz = rt->fmt == VK_FORMAT_R8_UNORM ? 1 : hle_surf_x_alpha(rt) ? 2 :
-                   rt->fmt == VK_FORMAT_R8G8_UNORM ? 3 : 0;
+    uint32_t swz = sample_swz(rt);
     for (unsigned i = 0; i < g_nsnap; i++) {
         if (g_snap[i].fmt == rt->fmt && g_snap[i].w == rt->w && g_snap[i].h == rt->h &&
             g_snap[i].swz == swz) {
@@ -1622,15 +1845,7 @@ static int snap_get(const HleVkSurf *rt)
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s->img,
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = rt->fmt,
         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-    if (swz == 1) {
-        vci.components = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
-                                               VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE };
-    } else if (swz == 2) {
-        vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
-    } else if (swz == 3) {
-        vci.components = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
-                                               VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G };
-    }
+    vci.components = swz_components(swz);
     if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &s->mem) != VK_SUCCESS ||
         T.vkBindImageMemory(g_hvk.dev, s->img, s->mem, 0) != VK_SUCCESS ||
         T.vkCreateImageView(g_hvk.dev, &vci, NULL, &s->view) != VK_SUCCESS) {
@@ -3662,6 +3877,7 @@ static uint32_t stage_slot(const HleCmdDraw *c, unsigned st, uint32_t rt_id, uin
     HleVkSurf *ts = tx ? NULL : tex_surface(c->tex[st], rt_id);
     uint32_t slot = 0;
     HleVkSurf *rt;
+    int g;
     if (tx) {
         slot = tx->slot;
         *flags |= tx->linear ? 1u << st : 0;
@@ -3671,6 +3887,10 @@ static uint32_t stage_slot(const HleCmdDraw *c, unsigned st, uint32_t rt_id, uin
         *flags |= (c->tex_lin >> st & 1) ? (1u << st) | (rt->scale > 1 ? 256u << st : 0) : 0;
         *flags |= rt->scale > 1 ? 16u << st : 0;
         return slot;
+    } else if (ts && (c->taps >> st & 1) && (g = gc_cur(c, st, rt_id)) >= 0) {
+        slot = g_gc[g].slot;            /* its copy at guest resolution (a filter's taps) */
+        *flags |= (c->tex_lin >> st & 1) ? 1u << st : 0;
+        g_gc[g].used = hle_back_submits() + 1;
     } else if (ts && (ts->general || ts->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
         slot = surf_slot(ts, c->tex_ord >> 2 * st & 3);  /* RT as texture (identity) */
         /* linear format: texel coords, of an image at the resolution scale
