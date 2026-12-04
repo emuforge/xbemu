@@ -343,6 +343,16 @@ fn title_pal50(title_id: u32) -> bool {
     title_id == 0x4D53_0004 // Halo: Combat Evolved
 }
 
+/// Titles whose own 16:9 mode shows less than their 4:3 one: the console's
+/// widescreen setting is off for them, and they draw their whole picture.
+/// Crash Tag Team Racing, told widescreen, draws everything 4/3 taller in
+/// the same 640 x 480, the width kept: a sixth of the picture goes off the
+/// top and the bottom, the menus' button prompts are cut in half and the race
+/// is zoomed in, with nothing gained at the sides.
+fn title_no_widescreen(title_id: u32) -> bool {
+    title_id == 0x5655_0041 // Crash Tag Team Racing
+}
+
 /// The video standard of a console the running title is for (the EEPROM's
 /// word: XGetVideoStandard reads its second byte): PAL-I for a PAL disc,
 /// NTSC-J for a disc for Japan alone, NTSC-M else; 60 Hz but PAL.
@@ -532,7 +542,11 @@ impl Kernel {
         // to offer or take 60 Hz. No other console has it.
         let want_pal60 = cfg.video_flags & video::PAL60 != 0;
         let pal60 = pal && want_pal60 && !title_pal50(self.title.title_id);
-        let flags = (cfg.video_flags & !video::PAL60) | if pal60 { video::PAL60 } else { 0 };
+        let mut flags = (cfg.video_flags & !video::PAL60) | if pal60 { video::PAL60 } else { 0 };
+        if flags & video::WIDESCREEN != 0 && title_no_widescreen(self.title.title_id) {
+            flags &= !video::WIDESCREEN;
+            log::info!(target: "kernel", "widescreen off for this title: its own 16:9 shows less of its picture");
+        }
         wr32(&mut self.ex.eeprom, 0x94, flags);
         if pal && want_pal60 && !pal60 {
             log::debug!(target: "kernel", "ex: PAL-60 off for {:08x}: it stays at 50 Hz and paces itself by the flag",
@@ -1970,6 +1984,16 @@ mod tests {
         t.k.title.game_region = 4;
         t.k.title.title_id = 0x4D53_0004;
         assert_eq!(rd32(&image(&mut t), 0x94), video::HD_480P);
+
+        // Crash Tag Team Racing is told 4:3, with the rest as set
+        let wide = video::HD_480P | video::WIDESCREEN;
+        let mut t = kernel_with(|c| c.console.video_flags = wide);
+        t.k.title.title_id = 0x5655_0041;
+        assert_eq!(rd32(&image(&mut t), 0x94), video::HD_480P);
+        assert_eq!(rd32(&t.k.ex.eeprom_disk, 0x94), wide, "the stored image keeps the console's");
+        let mut t = kernel_with(|c| c.console.video_flags = wide);
+        t.k.title.title_id = 0x5655_0042;
+        assert_eq!(rd32(&image(&mut t), 0x94), wide);
     }
 
     #[test]
