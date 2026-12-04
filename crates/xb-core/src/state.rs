@@ -267,9 +267,9 @@ impl Machine {
         // Of another XBE only the kernel's part can be compared before that
         // one is booted. A state without it is of the disc's first XBE.
         let same = if info.kernel_layout == 0 {
-            !same_xbe(&self.hw.first_xbe, &self.xbe) || info.layout == self.kernel.state_layout()
+            !same_xbe(&self.hw.first_xbe, &self.xbe) || self.kernel.state_layout_loads(info.layout)
         } else {
-            info.kernel_layout == self.kernel.state_kernel_layout()
+            self.kernel.state_kernel_layout_loads(info.kernel_layout)
         };
         if !same {
             return Err(OTHER_LAYOUT.into());
@@ -291,7 +291,7 @@ impl Machine {
         store: Option<&std::path::Path>,
     ) -> Result<Vec<String>, String> {
         let t0 = std::time::Instant::now();
-        if info.layout != self.kernel.state_layout() {
+        if !self.kernel.state_layout_loads(info.layout) {
             return Err(OTHER_LAYOUT.into());
         }
         let gpu = self.hw.shared.gpu;

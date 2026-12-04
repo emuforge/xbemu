@@ -23,8 +23,17 @@ use crate::kernel::Kernel;
 /// differently in a way [`Kernel::state_layout`] cannot see (what the
 /// loader patches into a title's code, the stacks' placement rule, a
 /// structure the kernel keeps in guest memory changing shape). A state of
-/// another number is refused.
-pub const STATE_LAYOUT: u32 = 1;
+/// another number is refused, but for those in [`STATE_LAYOUTS_LOADED`].
+///
+/// 2: the kernel pool's later chunks are pages at addresses of their own
+/// (from `0xE800_0000`), not RAM in the contiguous window.
+pub const STATE_LAYOUT: u32 = 2;
+
+/// The older numbers whose states this build still loads, as their layout
+/// is a part of this one's. A state of layout 1 has its pool's chunks in
+/// the contiguous window, which this build reads as it did; a build of
+/// layout 1 refuses a state of 2, whose chunks it would not find.
+pub const STATE_LAYOUTS_LOADED: [u32; 1] = [1];
 
 /// The interrupt lines, for the hub's part.
 const LINES: [Irq; 7] = [Irq::Timer, Irq::Usb0, Irq::Gpu, Irq::Nic, Irq::Apu, Irq::Aci, Irq::Usb1];
@@ -46,18 +55,39 @@ impl Kernel {
     /// running them into the ground.
     #[must_use]
     pub fn state_layout(&self) -> u64 {
-        layout_hash(self.kernel_words().chain([self.title.base, self.title.image_size]))
+        self.layout_of(STATE_LAYOUT)
     }
 
     /// The part of [`Kernel::state_layout`] that is the same whichever XBE
     /// runs: whether a state could load here once its XBE was booted.
     #[must_use]
     pub fn state_kernel_layout(&self) -> u64 {
-        layout_hash(self.kernel_words())
+        layout_hash(self.kernel_words(STATE_LAYOUT))
     }
 
-    fn kernel_words(&self) -> impl Iterator<Item = u32> + '_ {
-        [STATE_LAYOUT, self.kpcr_va, self.gdt_va, self.tss_va]
+    /// Whether a state of this layout loads here: this build's, or one of
+    /// [`STATE_LAYOUTS_LOADED`] on the same machine.
+    #[must_use]
+    pub fn state_layout_loads(&self, layout: u64) -> bool {
+        std::iter::once(STATE_LAYOUT)
+            .chain(STATE_LAYOUTS_LOADED)
+            .any(|n| self.layout_of(n) == layout)
+    }
+
+    /// As [`Kernel::state_layout_loads`], for [`Kernel::state_kernel_layout`].
+    #[must_use]
+    pub fn state_kernel_layout_loads(&self, layout: u64) -> bool {
+        std::iter::once(STATE_LAYOUT)
+            .chain(STATE_LAYOUTS_LOADED)
+            .any(|n| layout_hash(self.kernel_words(n)) == layout)
+    }
+
+    pub(crate) fn layout_of(&self, number: u32) -> u64 {
+        layout_hash(self.kernel_words(number).chain([self.title.base, self.title.image_size]))
+    }
+
+    fn kernel_words(&self, number: u32) -> impl Iterator<Item = u32> + '_ {
+        [number, self.kpcr_va, self.gdt_va, self.tss_va]
             .into_iter()
             .chain(self.tramp_va.iter().copied())
             .chain(self.data_va.iter().copied())

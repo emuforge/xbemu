@@ -1719,3 +1719,16 @@ fn a_thread_held_in_a_wait_loop_still_runs_now_and_then() {
     assert!(!t.k.in_wait_loop(&mut t.p, &mut || None));
     assert_eq!(t.k.spin.run_at, None);
 }
+
+#[test]
+fn a_state_of_the_older_layout_loads_and_one_of_another_does_not() {
+    let t = testing::kernel();
+    assert!(t.k.state_layout_loads(t.k.state_layout()));
+    assert!(t.k.state_kernel_layout_loads(t.k.state_kernel_layout()));
+    // layout 1: the pool's chunks in the contiguous window
+    let one = t.k.layout_of(1);
+    assert_ne!(one, t.k.state_layout(), "layout 2's states are not layout 1's");
+    assert!(t.k.state_layout_loads(one));
+    assert!(!t.k.state_layout_loads(t.k.layout_of(3)));
+    assert!(!t.k.state_layout_loads(0));
+}
