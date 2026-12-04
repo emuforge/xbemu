@@ -884,6 +884,23 @@ with its heap right after it, and each time that target went back to
 memory a whole screen of 480 rows went with it, over the heap: the game
 fell to its "disc cannot be read" screen or froze a few games into a set.
 
+### 1.2.29: a frame the CPU writes between the GPU's passes gets each pass's picture (Advent Rising)
+
+- `hw/xbox/hle/pb/pbdraw.c`: `PbObj.gpu_drawn`, `cpu_mid`,
+  `cpu_between`, `g_pd.show_wseq`: a target whose rows drawn in the frame
+  the CPU writes over (`rt_cpu_upload`), and that the GPU draws into again
+  in the same frame (`emit`), is marked; while the CPU keeps writing it, at
+  the end of each decoder pass (`hle_pbd_idle`) its image goes back to
+  memory with the guest's reads waiting for it (`writeback_reads`, the
+  1.2.27 change above). `cpu_used_expire` and a target named again over a
+  freed block (`obj_owns`) clear the mark; `coh_shown` notes the frame.
+
+Why: Advent Rising's cutscene pause menu draws the movie, its bar and each
+option's icon, and writes each option's name into the frame with the CPU
+between those passes, into memory that held none of what the GPU drew:
+the menu showed the names over the movie, without the bar or the icons,
+and the cutscenes' subtitles sat on a dark strip of an older frame.
+
 ## Not patches, but worth knowing
 
 - On macOS `hle_host_vk_loader` (`crates/xb-gpu/src/ffi.rs`, `src/os.rs`)

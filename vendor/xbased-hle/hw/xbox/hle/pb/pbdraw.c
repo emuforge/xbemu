@@ -142,6 +142,11 @@ typedef struct PbObj {
     bool cpu_used;                      /* the CPU wrote its memory lately (writeback,
                                            cpu_used_expire) */
     uint64_t cpu_frame;                 /* ... the frame it last did (pd_frames) */
+    uint64_t gpu_drawn;                 /* g_pd.wseq at its last draw (not a clear) */
+    uint64_t cpu_mid;                   /* g_pd.wseq when the CPU's writes over rows drawn in the
+                                           frame went into it */
+    bool cpu_between;                   /* ... and the GPU drew again in that frame (seen once): its
+                                           image lands at each pass's end while cpu_used */
     bool with_ds;                       /* bound with a depth buffer (never at guest resolution alone,
                                            obj_native) */
     uint64_t mem_seq;                   /* g_pd.wseq when a texture took its memory as the
@@ -270,6 +275,7 @@ static struct {
      * flipped_pa, a flip there: the swap that comes is one flipped */
     uint32_t ahead_pa, flipped_pa;
     uint64_t swap_wseq;                 /* wseq at the last swap */
+    uint64_t show_wseq;                 /* ... at the last frame shown (coh_shown: a swap, a display start) */
     HleVshUse vuse;                     /* what the last program() reads (hle_vsh_uses) */
     bool vuse_ok;
     uint64_t flipped_presents;
@@ -1166,6 +1172,8 @@ static void obj_owns(PbObj *o)
                     "counted from its next draw", o->id, o->d.pa, o->d.w, o->d.h);
         }
         o->rows_anew = true;
+        o->cpu_between = false;
+        o->cpu_mid = 0;
     }
     o->frees_head = head;
     o->frees = hle_barrier_frees(o->d.pa, obj_bytes(o));
@@ -1340,6 +1348,11 @@ static bool rt_cpu_upload(uint32_t id, bool used)
         return false;
     }
     if (rows) {
+        /* rows the GPU drew in this frame, written over memory without them
+         * (a pass between the GPU's: emit) */
+        if (used && o->gpu_drawn > g_pd.show_wseq && y0 < land_rows(o)) {
+            o->cpu_mid = g_pd.wseq;
+        }
         rt_upload_rows(o, id, used, y0, y1);
     } else {
         rt_upload(o, id, used);
@@ -4581,6 +4594,19 @@ void hle_pbd_idle(void)
         g_pd.vis_kicks++;
         kick();
     }
+    /* A target the CPU writes between the GPU's passes (cpu_between) gets
+     * the passes' image in its memory before the CPU's next access, as the
+     * NV2A draws in memory. Advent Rising's cutscene menu draws the movie,
+     * its bar and each option's icon, and writes each option's name into the
+     * back buffer with the CPU between those passes: written over memory the
+     * GPU never drew, the names' rows went into the image over the bar and
+     * the icons, and the menu showed the names over the movie alone (#536).
+     * Only a linear target with its pages to itself (hle_pbd_fence_target). */
+    PbObj *bo = g_pd.on ? g_pd.rt_obj : NULL;
+    if (bo && bo->cpu_between && bo->cpu_used && bo->written > bo->wb_written && bo->d.pitch &&
+        !(bo->d.pa & 4095u) && !(((uint64_t)bo->d.pitch * bo->d.h) & 4095u)) {
+        writeback_reads(g_pd.rt, true);
+    }
     g_pd.rt_fresh = true;                   /* the CPU may write the target now (rt_first_write) */
     hle_pbd_fence();                        /* the guest may read the targets now */
     keep_serve();
@@ -5506,7 +5532,18 @@ static void emit(HleCmdDraw *d)
     }
     rt_first_write(false);
     if (g_pd.rt_obj) {
-        g_pd.rt_obj->written = ++g_pd.wseq;
+        PbObj *ro = g_pd.rt_obj;
+        /* a draw after the CPU wrote over rows drawn in the frame: the CPU
+         * writes between the GPU's passes (hle_pbd_idle) */
+        if (!ro->cpu_between && ro->cpu_mid > g_pd.show_wseq) {
+            ro->cpu_between = true;
+            static unsigned s_logged;
+            if (s_logged++ < 4) {
+                hle_log("xbased-hle-pb", "target %u (%08x %ux%u): the CPU writes rows the GPU drew between its passes: "
+                        "its image lands at each pass's end", ro->id, ro->d.pa, ro->d.w, ro->d.h);
+            }
+        }
+        ro->written = ro->gpu_drawn = ++g_pd.wseq;
         g_pd.rt_obj->mem_pitch = g_pd.rt_view_pitch;
         rt_gpu_rows(g_pd.rt_obj);
         coh_drawn(g_pd.rt_obj);
@@ -7525,6 +7562,8 @@ static void cpu_used_expire(void)
         }
         const bool uploaded = rt_cpu_upload(x->id, false);     /* its last rows, the old path's */
         x->cpu_used = false;
+        x->cpu_between = false;             /* (seen again before it lands at pass ends again) */
+        x->cpu_mid = 0;
         if (!coh_managed(x, &xl)) {
             continue;                       /* a frame buffer shown lately, a small target */
         }
@@ -7550,6 +7589,7 @@ static void coh_shown(PbObj *o)
     if (!o) {
         return;
     }
+    g_pd.show_wseq = g_pd.wseq;
     cpu_used_expire();
     /* a frame buffer no longer shown lately leaves the front buffer's path:
      * kept again from its memory as it is now (its image the newer for what
