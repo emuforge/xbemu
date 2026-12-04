@@ -32,7 +32,8 @@ The app is forge-app's (`apps/xbemu/README.md`), and so is its command line:
 ```
 xbemu <disc image> [--data-dir DIR] [--fullscreen] [--volume N] [--log LEVEL]
       [--cpu auto|kvm|translator] [--state STATE] [--frames N]
-      [--screenshot-at N] [--screenshot-dir DIR]
+      [--screenshot-at N] [--screenshot-dir DIR] [--control[=PATH]]
+xbemu --core [--data-dir DIR] [--log LEVEL] [--cpu ...]
 ```
 
 - F1, Escape or a gamepad's Guide button opens and closes the menu. F11,

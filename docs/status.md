@@ -22,6 +22,7 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | App | forge-app's, as in every emuforge emulator: window, menu, keys, gamepads, sound, slots and screenshots (`apps/xbemu/README.md`). Pictures are shared with its OpenGL without a copy where both are on one GPU and driver, and go through memory otherwise |
 | Input | up to four gamepads through `gilrs`, with pressure for the analog buttons and both rumble motors; the keyboard plays port 1. The mapping is changed on the menu's Controls page |
 | Menu | Guide button, F1 or Escape; stops the title; settings are saved |
+| Programs and front ends | forge-app's `--control` (a Unix socket for scripts, beside the window and the menu) and `--core` (a front end loads titles and controls them on standard input and output, with no menu). The calls xbemu answers and those it refuses are in `apps/xbemu/README.md` |
 | Savestates | ten slots a title, with pictures; the hard disk files they need are kept once beside them. A title can start from one (`--state`). The old app's settings and slots are read into forge-app's files once (`apps/xbemu/src/migrate.rs`) |
 | Restarts | a title restarts into another of its executables, or its own, in the same process (`XLaunchNewImage`), with its launch data, the memory it keeps and what else it left in RAM |
 | Disc speed | console speed or fast loading, switchable while a title runs. A read that goes to a drive makes its thread wait at either speed: fast loading leaves out the transfer's time |
@@ -93,8 +94,11 @@ Known problems with titles:
 ## Not supported yet
 
 - Platforms other than Linux x86-64 (`ROADMAP.md`).
-- Modes other than standalone: `--core`, a library with the C API, and
-  libretro (see below).
+- A library with the C API, and libretro (below). `--core` keeps the
+  picture and the sound in the program's own window and sound device: a front
+  end cannot take them yet.
+- Memory by name for tools (`read_memory` and `write_memory` on the control
+  channel).
 - On macOS: the GameController framework for gamepads (some, such as an Xbox
   pad on USB, cannot be read otherwise), Core Haptics for their rumble, and an
   Open panel when the app is started without a disc. The app before forge-app
@@ -102,6 +106,24 @@ Known problems with titles:
 - A choice of GPU in the menu. `XBASED_GPU` (`development.md`) chooses one.
 - CHD and extracted-folder images.
 - Networking, memory units, the Communicator headset.
+
+### Why xbemu is not a libretro core yet
+
+libretro's interface steps a core: the front end calls `retro_run`, the core
+runs one frame and returns, and it hands over that frame as plain pixels or
+draws it into an OpenGL or Vulkan context that the front end gives it. xbemu
+does not work that way. The Xbox runs by itself, on threads of its own (the
+guest CPU, the GPU's vertical blank, the APU) at the console's own pace, and its
+renderer draws with a Vulkan instance and device of its own, which the C
+renderer makes itself. A frame cannot be asked for, and the picture is on a GPU
+that libretro did not give it. forge's libretro adapter therefore refuses a
+console that runs by itself, and the C API does too. To become a libretro core,
+xbemu needs: its renderer to draw with the Vulkan device that libretro's front
+end gives, and hand it each image; a way to give libretro the newest frame at
+each `retro_run`, or "the same as before", with the sound setting the pace and
+no thread of the front end's held; and forge's adapter to take a live core in
+that way. Rewind, run-ahead and netplay would still not be offered, as the
+console does not give the same output for the same input.
 
 ## Extras
 
@@ -120,11 +142,11 @@ that are known: the rest of the list has not been checked point by point.
 | | Missing |
 |---|---|
 | 1. The interface | `xb-core` has an interface of its own, in Rust only. emuforge's is a draft |
-| 2. One binary | the published binary has only standalone mode, and cannot be loaded as a library. Its entry point and packaging are its own, as forge has no standard wrapping yet. It is built with `panic = "abort"`, and a library has to unwind |
-| 3. Steps aside | there is no mode with the menu off and a front end in charge |
+| 2. One binary | the published binary is standalone and `--core`, and cannot be loaded as a library. Its entry point and packaging are its own, as forge has no standard wrapping yet. It is built with `panic = "abort"`, and a library has to unwind |
+| 3. Steps aside | `--core` has the menu off and the front end in charge of the settings, but keeps its own window and sound. There is no library mode (the C API) and no libretro |
 | 5. The base and settings | the base is xbemu's own features. Its settings are a list of data in the app (`apps/xbemu/src/main.rs`), not in the core, so another front end cannot read them. Widescreen applies when the console is turned on again |
 | 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
 | 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |
-| 9. Tested in every mode | there is only one mode to test |
+| 9. Tested in every mode | CI does not run the program: `--core` and `--control` were tested by hand on a hidden screen, as no workflow has a disc |
 | 10. Rust | the renderer and the APU are vendored C |

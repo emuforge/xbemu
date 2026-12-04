@@ -159,8 +159,9 @@ front end gives `Core::boot` the disc, the folders of the console's hard disk
 and of the renderer's caches, the settings, the controller ports that are
 plugged in and an audio sink. The core keeps no settings file, slots,
 screenshots, menu or window: those are the front end's. The standalone app is
-forge-app with a thin layer (`apps/xbemu`), and the only mode there is today.
-`ROADMAP.md` has the planned ones.
+forge-app with a thin layer (`apps/xbemu`). The same program is a core for a
+front end with `--core`, and scripts can control it with `--control`, both
+forge-app's (`apps/xbemu/README.md`). `ROADMAP.md` has the modes still to come.
 
 The console runs by itself, on its own threads. The front end:
 

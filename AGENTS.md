@@ -51,8 +51,8 @@ Set by the project's owner; these outrank convenience.
 - **The menu is forge-app's,** as for every emuforge emulator: the standalone
   app (`apps/xbemu`) is forge-app with a thin layer over `xb-core`, and the core
   has no menu, window, slots or settings file. When a front end is in charge
-  (`--core`, the C API or libretro; none is built yet), it controls the
-  settings.
+  (`--core` today; the C API and libretro are not offered yet), it controls
+  the settings.
 - **emuforge's own interface is the standard.** libretro is a shared adapter on
   it, and no crate here has code for libretro.
 - **One binary for each platform.** How it is started decides the mode, and no

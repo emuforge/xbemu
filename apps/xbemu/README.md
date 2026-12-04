@@ -33,6 +33,11 @@ first part. `xbemu --help` lists the options, which are forge-app's:
 | `--frames N` | End after N pictures of the title (automated runs). |
 | `--screenshot-at N` | Save a screenshot after N pictures (automated runs). |
 | `--screenshot-dir DIR` | Where screenshots go. Default: `screenshots/` in the data folder. |
+| `--env NAME=VALUE` | Sets an environment variable for this run, such as a developer switch (`docs/development.md`). |
+| `--control[=PATH]` | Lets programs control the running title through a Unix socket (below). |
+| `--core` | A core for a front end, which loads titles and controls them with JSON on standard input and output (below). |
+| `--install-desktop` | Adds the app to the desktop's menu, with its icon, in `~/.local/share`. |
+| `--install-libretro DIR` | forge-app's, for every emulator. xbemu has no libretro core yet (`docs/status.md`), so it says that there is nothing to install. |
 | `--version`, `--help` | |
 
 An option's value can also be written `--name=value`.
@@ -41,6 +46,47 @@ The status at the end is 0, 1 when the title did not boot, 2 when the command
 line is wrong, or 3 when the title stopped with an error. A title that ends by
 itself (it went back to the dashboard, or did nothing but restart) stops the
 same way: the menu opens with the reason, and Reset game boots it again.
+
+## Programs and front ends: `--control` and `--core`
+
+Both are forge-app's, the same as in every emuforge emulator, with the
+messages of the harness's
+[`guides/frontends.md`](https://github.com/emuforge/harness/blob/main/guides/frontends.md):
+one JSON object on each line, a call with an `id`, its answer, and events that
+say what happened (`game_started`, `paused`, `state_saved`, `reset`,
+`game_ended` and so on). `hello` gives the controller's buttons, every setting
+with its values, and the calls.
+
+- **`--control`** keeps the app as it is, with its window, menu and keys, and
+  also opens a Unix socket (the user's only, never a network port) at `PATH`,
+  or in `$XDG_RUNTIME_DIR/emuforge`; the log says where. A script connects,
+  sends calls and hears the events, and more than one can be connected.
+- **`--core`** starts with no title and no menu: the front end is in charge.
+  The program says `hello` on standard output, the front end sets the settings
+  it wants and sends `load` with a disc image's path. The title plays in a
+  window of the program's own, with its own sound. The app's keys do nothing,
+  and no `settings.txt` or `controls.txt` is read or written. `unload` turns
+  the console off, and a `load` after it boots the same disc or another in the
+  same process. When standard input closes, the console is turned off and the
+  program ends. Logs go to standard error.
+
+What xbemu answers, as tested on a hidden screen with three discs (KVM, the
+renderer on the host's GPU, the window's OpenGL in software):
+
+| Call | xbemu |
+|---|---|
+| `hello`, `info`, `settings`, `set`, `controls`, `default_controls`, `paths`, `slots` | answered. `set` says `waits: true` for Widescreen and CPU backend, which are used at the next reset |
+| `save_state`, `load_state` | answered, to a slot (with its hard disk files kept once beside the slots) or to a file that has all of the state. A state of another title is refused, and an empty slot is `empty_slot` |
+| `pause`, `resume` | answered: the title stops as it does for the menu, and no frames are counted while it is held |
+| `reset` | answered, always as `power`: the Xbox has no reset button, so the console is turned off and booted again, in the same process |
+| `screenshot` | answered, with the picture that is shown |
+| `quit` | answered; the app ends with status 0 |
+| `memory`, `read_memory`, `write_memory` | `memory` is an empty list, and the other two are refused with `not_supported`: xbemu does not name its memory for tools yet. The guest's RAM is written by the console's own threads while it runs, so a read would need the title held first |
+| `load`, `unload` | only with `--core` |
+
+The console runs by itself, on its own threads, so there is no call that steps
+it a frame at a time. `--core` does not hand pictures or sound to the front
+end yet: they stay in the program's window and on its sound device.
 
 ## Controls
 
