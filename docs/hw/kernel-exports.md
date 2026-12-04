@@ -48,11 +48,12 @@ functions not implemented here: ...`).
 | Range | What |
 |---|---|
 | `0x0001_0000 .. 0x7FFE_0000` | the title: its XBE image at `0x0001_0000`, and `NtAllocateVirtualMemory` regions (64 KiB grain, bottom-up or top-down) |
-| `0x8000_0000 + pa` | all of RAM, contiguous. `MmAllocateContiguousMemory`, `MmAllocateSystemMemory`, the kernel pool and kernel objects are addresses here |
+| `0x8000_0000 + pa` | all of RAM, contiguous. `MmAllocateContiguousMemory`, `MmAllocateSystemMemory`, the kernel pool's first chunk and its blocks of a page or more are addresses here |
 | `0x8001_0000 .. 0x8003_0000` | the kernel's area (below) |
-| `0x8005_0000 .. 0x8006_0000` | the kernel pool's first chunk (physical `0x50000`); later chunks come from the top of RAM |
+| `0x8005_0000 .. 0x8006_0000` | the kernel pool's first chunk (physical `0x50000`); later chunks are at `0xE800_0000` |
 | `0x8FF0_0000 .. 0x8FF0_1000` | the trap range (`TRAP_VA`); nothing is ever mapped here |
-| `0xD000_0000 .. 0xF000_0000` | kernel stacks (threads, `MmCreateKernelStack`): 64 KiB slots, each stack above an unmapped 64 KiB guard, 16 KiB of zeroed pages over a thread's stack top |
+| `0xD000_0000 .. 0xE800_0000` | kernel stacks (threads, `MmCreateKernelStack`): 64 KiB slots, each stack above an unmapped 64 KiB guard, 16 KiB over a thread's stack top, the same pages for every thread |
+| `0xE800_0000 .. 0xF000_0000` | the kernel pool's later chunks, 64 KiB each, pages mapped as virtual memory's are: they move out of a contiguous block's way, and a page with nothing in it goes back to RAM when a contiguous block finds no room |
 | `0xF000_0000 + pa` | the NV2A's view of RAM. It has room for 128 MiB: with 64 MiB of RAM, the rest is RAM again, to be read only |
 | `0xFD00_0000` and up | device registers, mapped by the machine (`Kernel::map_device`) |
 | `0xFFFE_0000 .. 0xFFFE_3000` | the KVM backend's own pages; the kernel never maps there |
