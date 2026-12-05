@@ -215,6 +215,61 @@ fn device_registers_are_read_and_written_in_every_operand_size() {
 }
 
 #[test]
+fn a_device_access_that_repeats_is_made_at_its_site_without_a_fault() {
+    const MMIO: u32 = 0xFD00_0000;
+    const PASSES: u32 = 6;
+    let (mut cpu, ram) = machine();
+    cpu.map_mmio(MMIO, MMIO, 0x1000);
+    let s = asm32(|c| {
+        let mut top = c.create_label();
+        c.mov(esi, MMIO)?;
+        c.mov(ecx, PASSES)?;
+        c.xor(ebx, ebx)?;
+        c.set_label(&mut top)?;
+        c.mov(eax, dword_ptr(esi + 4))?;
+        c.mov(ah, byte_ptr(esi + 1))?;
+        c.movzx(edi, byte_ptr(esi + 8))?;
+        c.mov(byte_ptr(esi + 0x10), 0x12)?;
+        c.mov(word_ptr(esi + 0x12), cx)?;
+        c.mov(dword_ptr(esi + 0x14), 0xDEAD_BEEFu32)?;
+        c.test(dword_ptr(esi + 0x1C), 0x80)?;
+        c.setnz(dl)?;
+        c.add(bl, dl)?;
+        c.cmp(byte_ptr(esi + 0x20), 0xBB)?;
+        c.sete(dl)?;
+        c.add(bh, dl)?;
+        c.mov(ebp, dword_ptr(0xFD00_0024u32))?; // moffs
+        c.dec(ecx)?;
+        c.jnz(top)
+    });
+    let mut bus = RecBus { read_value: 0x8899_AABB, ..RecBus::default() };
+    let ctx = s.run(&mut cpu, ram.bytes(), &mut bus).unwrap();
+    let v = 0x8899_AABB;
+    assert_eq!(ctx.regs.gpr[reg::EAX], (v & !0xFF00) | 0xBB00);
+    assert_eq!(ctx.regs.gpr[reg::EDI], 0xBB);
+    assert_eq!(ctx.regs.gpr[reg::EBX], PASSES << 8 | PASSES, "every TEST and CMP set the flags");
+    assert_eq!(ctx.regs.gpr[reg::EBP], v);
+    let pass = |n: u32| {
+        vec![
+            ('r', MMIO + 4, 4, 0),
+            ('r', MMIO + 1, 1, 0),
+            ('r', MMIO + 8, 1, 0),
+            ('w', MMIO + 0x10, 1, 0x12),
+            ('w', MMIO + 0x12, 2, n),
+            ('w', MMIO + 0x14, 4, 0xDEAD_BEEF),
+            ('r', MMIO + 0x1C, 4, 0),
+            ('r', MMIO + 0x20, 1, 0),
+            ('r', MMIO + 0x24, 4, 0),
+        ]
+    };
+    let all: Vec<_> = (1..=PASSES).rev().flat_map(pass).collect();
+    assert_eq!(bus.log, all, "the same accesses in every pass");
+    let st = cpu.stats();
+    assert_eq!(st.mmio, u64::from(9 * PASSES));
+    assert_eq!(st.mmio_sites, u64::from(9 * (PASSES - 1)), "after the first pass, at the sites");
+}
+
+#[test]
 fn port_io_rdtsc_and_cpuid_go_through_the_bus() {
     let (mut cpu, ram) = machine();
     let s = asm32(|c| {

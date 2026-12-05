@@ -37,6 +37,8 @@ mod host;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod mem;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod sites;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod stubs;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod translate;

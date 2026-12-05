@@ -45,6 +45,7 @@ use crate::emulate::{Adjust, adjust};
 use crate::frame::{Frame, FrameCell, reason};
 use crate::host::{self, CpuRegistration, ShadowStack};
 use crate::mem::Memory;
+use crate::sites::{self, Sites};
 use crate::translate::{
     Env, FLAG_AC, FLAG_IF, GUEST_FLAGS, Mode, decode, effective_address, translate,
 };
@@ -93,6 +94,8 @@ pub struct Stats {
     pub faults: u64,
     /// Device register accesses emulated.
     pub mmio: u64,
+    /// Of those, the ones made at a site, without a host fault (`sites.rs`).
+    pub mmio_sites: u64,
     /// Writes to pages holding translated code.
     pub code_writes: u64,
 }
@@ -117,7 +120,10 @@ pub struct X64Cpu {
     enters: u64,
     faults: u64,
     mmio: u64,
+    mmio_sites: u64,
     code_writes: u64,
+    /// Instructions that touch device registers (`sites.rs`).
+    sites: Sites,
 }
 
 /// The host's MXCSR mask (which bits FXRSTOR accepts).
@@ -195,7 +201,9 @@ impl X64Cpu {
             enters: 0,
             faults: 0,
             mmio: 0,
+            mmio_sites: 0,
             code_writes: 0,
+            sites: Sites::default(),
         })
     }
 
@@ -209,6 +217,7 @@ impl X64Cpu {
             enters: self.enters,
             faults: self.faults,
             mmio: self.mmio,
+            mmio_sites: self.mmio_sites,
             code_writes: self.code_writes,
         }
     }
@@ -257,7 +266,13 @@ impl X64Cpu {
         }
         let host = self.cache.next_block_addr(&self.mem);
         let stubs = *self.cache.stubs();
-        let env = Env { stubs: &stubs, mem: &self.mem, trap: self.trap, tables: self.tables };
+        let env = Env {
+            stubs: &stubs,
+            mem: &self.mem,
+            trap: self.trap,
+            tables: self.tables,
+            sites: self.sites.active(),
+        };
         let t = translate(&env, eip, host, Mode::Block).map_err(Exit::Fatal)?;
         if !t.probe {
             return Ok(self.cache.insert(eip, t, &self.mem));
@@ -273,7 +288,13 @@ impl X64Cpu {
     /// Translates the instruction at `eip` alone into the scratch area.
     fn step(&mut self, eip: u32, device: Option<u64>) -> Next {
         let stubs = *self.cache.stubs();
-        let env = Env { stubs: &stubs, mem: &self.mem, trap: self.trap, tables: self.tables };
+        let env = Env {
+            stubs: &stubs,
+            mem: &self.mem,
+            trap: self.trap,
+            tables: self.tables,
+            sites: self.sites.active(),
+        };
         match translate(&env, eip, self.cache.scratch_addr(), Mode::Step(device)) {
             Ok(t) => match self.cache.set_scratch(&t) {
                 Some(entry) => Next::At(entry),
@@ -465,8 +486,10 @@ impl X64Cpu {
         again(self)
     }
 
-    /// A guest instruction touched a device page: run it against a buffer.
+    /// A guest instruction touched a device page: run it against a buffer,
+    /// and it is to become a site (`sites.rs`).
     fn device_access(&mut self, eip: u32, va: u32, bus: &mut dyn Bus) -> Next {
+        self.sites.note(eip);
         let (i, _) = decode(&self.mem, eip);
         if i.is_invalid() {
             return self.fatal("device access by bytes that do not decode");
@@ -607,6 +630,9 @@ impl X64Cpu {
 
     fn sysop(&mut self, bus: &mut dyn Bus) -> Next {
         let eip = self.f().eip;
+        if self.sites.is_site(eip) {
+            return self.site_access(eip, bus);
+        }
         let (i, _) = decode(&self.mem, eip);
         if i.is_invalid() {
             return Next::Leave(Exit::Exception { vector: 6, error_code: 0, address: 0 });
@@ -621,6 +647,47 @@ impl X64Cpu {
                 Next::Leave(exit)
             }
         }
+    }
+
+    /// A site's instruction (`sites.rs`): the move or compare against the
+    /// device. One that is neither, or that touches something else this
+    /// time, stops being a site and runs as translated.
+    fn site_access(&mut self, eip: u32, bus: &mut dyn Bus) -> Next {
+        let mut p = [0u8; 15];
+        self.mem.read(eip, &mut p);
+        let (gregs, fs_base, eflags) = {
+            let f = self.f();
+            (f.gregs.map(|g| g as u32), f.fs_base as u32, f.eflags as u32)
+        };
+        let op = sites::decode(&gregs, fs_base, &p)
+            .filter(|op| self.mem.pte(op.addr).is_mmio() && (op.addr & 0xFFF) + op.bytes <= 0x1000);
+        let Some(op) = op else {
+            if self.sites.drop_site(eip) {
+                self.cache.invalidate_virtual(eip, 1, &self.mem);
+            }
+            return self.step(eip, None);
+        };
+        let pa = self.mem.pte(op.addr).pa() | (op.addr & 0xFFF);
+        let reg = op.reg.unwrap_or(EAX);
+        self.mmio += 1;
+        self.mmio_sites += 1;
+        if op.store {
+            let v = if op.imm { op.immv } else { sites::get_reg(&gregs, reg, op.bytes) };
+            bus.mmio_write(pa, op.bytes as u8, v);
+        } else {
+            let v = bus.mmio_read(pa, op.bytes as u8);
+            let v = if op.bytes == 4 { v } else { v & ((1 << (8 * op.bytes)) - 1) };
+            if let Some(kind) = op.cmp {
+                let fl = sites::cmp_flags(eflags, kind, v, op.immv, op.bytes);
+                self.f().eflags = u64::from(fl);
+            } else {
+                let (r, nv) =
+                    if op.zx { (reg, v) } else { sites::set_reg(&gregs, reg, op.bytes, v) };
+                self.f().gregs[r] = u64::from(nv);
+            }
+        }
+        self.f().eip = eip.wrapping_add(op.len);
+        Next::Lookup
     }
 
     /// Runs one system instruction. `Ok(None)`: done, `frame.eip` is where
@@ -951,6 +1018,12 @@ impl Cpu for X64Cpu {
                 Next::Leave(exit) => break exit,
                 Next::At(code) => code,
                 Next::Lookup => {
+                    if self.sites.has_pending() {
+                        for site in self.sites.take_pending() {
+                            // Its blocks are made again with the exit before it.
+                            self.cache.invalidate_virtual(site, 1, &self.mem);
+                        }
+                    }
                     let eip = self.f().eip;
                     match self.code_for(eip) {
                         Ok(code) => code,

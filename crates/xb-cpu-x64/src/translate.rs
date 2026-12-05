@@ -55,6 +55,9 @@ pub(crate) struct Env<'a> {
     /// `[start, end)` of the trap range.
     pub(crate) trap: (u32, u32),
     pub(crate) tables: xb_cpu::SystemTables,
+    /// Instructions that touch device registers (`sites.rs`): a block leaves
+    /// to `run` before each.
+    pub(crate) sites: &'a std::collections::HashSet<u32>,
 }
 
 /// Where a host offset in a translation belongs in guest code.
@@ -1325,6 +1328,11 @@ pub(crate) fn translate(
         let start = t.a.len();
         let (nx, ni) = (t.exits.len(), t.if_checks.len());
         t.map.push(InsnMap { host_off: start as u32, eip: at, borrow: 0 });
+        if block && env.sites.contains(&at) {
+            // `run` does it against the device (`sites.rs`).
+            t.a.exit(reason::SYSOP, at, stubs.exit)?;
+            break;
+        }
         match t.insn(&i, at) {
             Ok(flow) => {
                 n += 1;

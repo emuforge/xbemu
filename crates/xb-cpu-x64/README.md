@@ -1,8 +1,8 @@
 # xb-cpu-x64
 
 The guest CPU backend that translates the title's x86-32 code to x86-64 host
-code and runs it in-process (`X64Cpu`, implementing `xb_cpu::Cpu`). Fallback
-for hosts without KVM. Linux x86-64 only so far; on other targets the crate is
+code and runs it in-process (`X64Cpu`, implementing `xb_cpu::Cpu`). The
+backend on x86-64 Linux. Linux x86-64 only so far; on other targets the crate is
 empty.
 
 Design: `docs/hw/cpu-x64.md`.
