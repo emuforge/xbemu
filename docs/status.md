@@ -13,8 +13,8 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | Area | State |
 |---|---|
 | Disc images | CCI (single files and split sets), XISO and raw images; XDVDFS; XBE executables |
-| CPU: KVM backend | working; used when the host has `/dev/kvm` |
-| CPU: x86-64 translator | working; always available, less tested than KVM |
+| CPU: x86-64 translator | working; the backend on x86-64 Linux. A device register an instruction keeps using is reached without a host fault after its first access |
+| CPU: KVM backend | working; a developer option (`XBEMU_CPU=kvm`). Its savestates do not load on the translator |
 | CPU: interpreter | working; the backend of hosts without the other two (macOS on Apple silicon), where hot blocks are compiled to AArch64 code. Slower than the other backends: a title's heavier scenes do not reach full speed |
 | Kernel (HLE) | 219 exports implemented, 36 stand-ins, 82 unimplemented, which stop the guest with a clear message (`docs/hw/kernel-exports.md`) |
 | GPU | the vendored C renderer on Vulkan, behind a Rust register front end; render scale up to 4x. On macOS through MoltenVK, which lacks point-mode polygons, sampler LOD bias and wide lines |
@@ -60,8 +60,8 @@ Known problems with titles:
 ## Limitations
 
 - Pad input is read while the window is unfocused.
-- Widescreen and the CPU backend apply when the console is turned on again
-  (the menu's Reset game); the other settings apply while a title runs.
+- Widescreen applies when the console is turned on again (the menu's Reset
+  game); the other settings apply while a title runs.
 - A title that does nothing but restart is ended: after eight restarts in a
   row that each come within three seconds and without a picture, the next one
   ends the session. One that shows pictures is left to go on.

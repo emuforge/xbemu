@@ -4,6 +4,15 @@
 virtual machine with one vCPU. This page says how the guest environment is
 built and why.
 
+It is a developer option (`XBEMU_CPU=kvm`, `../development.md`); the
+translator (`cpu-x64.md`) is the backend on x86-64 Linux. Guest code runs at
+the processor's own speed here, but every kernel call, device access and
+write-tracked page leaves the VM, and that is where xbemu's time goes in
+titles that poll: on Fuzion Frenzy's intro movie the guest thread took
+13.0 s of 30 under KVM and 11.8 s on the translator, and in its gameplay
+2.7 s and 2.8 s (two savestates, not the same moment). Its savestates do not
+load on the translator, nor the translator's here.
+
 ## What the VM contains
 
 | Piece | Choice | Why |

@@ -73,8 +73,8 @@ process and outlive a boot.
 2. Opens the disc, and claims the process (`process::claim`): RAM of
    `xb_kernel::ram_size_for` bytes, new for the first boot and the
    process's own after that.
-3. On the guest-CPU thread: the CPU backend (`Settings::cpu`; Auto takes KVM when `KvmCpu::probe` and
-   `KvmCpu::new` succeed, else the translator, and logs which and why); the
+3. On the guest-CPU thread: the CPU backend (`Settings::cpu`, or `XBEMU_CPU` for a run; Auto is the
+   translator, KVM a developer option); the
    process's parts (`process::for_boot`: made the first time, made ready
    for another title after that), with write tracking over the backend's
    `protector()`; the kernel's handles and `Shared`, which the renderer's
@@ -210,7 +210,7 @@ calls in `machine.rs`. macOS has its own thread clock and class calls.
 
 ## Logs
 
-Target `core`, INFO: the translator in place of KVM and why, saved states and
+Target `core`, INFO: KVM when a developer chose it, saved states and
 pictures, restarts, and why the title ended. DEBUG: the data directory, the
 disc, the boot, the first frame shown, pause and resume with
 the guest's time, settings changes, a statistics line every five seconds, the

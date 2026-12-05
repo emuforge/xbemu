@@ -64,8 +64,7 @@ pub(crate) mod setting {
     pub const FXAA: usize = 2;
     pub const ANISOTROPY: usize = 3;
     pub const DISC_SPEED: usize = 4;
-    pub const CPU: usize = 5;
-    pub const PERFORMANCE: usize = 6;
+    pub const PERFORMANCE: usize = 5;
 }
 
 /// The anisotropic filter's values, by the setting's.
@@ -82,9 +81,9 @@ const fn own(
 }
 
 /// **The console's settings.** The render scale is shown first (forge-app's `FIRST`). The
-/// widescreen flag is read by a title when it starts, and the CPU is chosen when the console is
-/// turned on: both wait for a reset. The others change at once.
-pub static SETTINGS: [Setting; 7] = [
+/// widescreen flag is read by a title when it starts: it waits for a reset. The others change at
+/// once.
+pub static SETTINGS: [Setting; 6] = [
     own("render_scale", "Render scale", Values::Range(1, 4, 1, "x"), 1, false),
     own("widescreen", "Widescreen", Values::Toggle, 0, true),
     own("fxaa", "FXAA", Values::Toggle, 0, false),
@@ -96,7 +95,6 @@ pub static SETTINGS: [Setting; 7] = [
         false,
     ),
     own("fast_disc", "Disc speed", Values::Choice(&["Console", "Fast"]), 1, false),
-    own("cpu", "CPU backend", Values::Choice(&["Auto", "KVM", "Translator"]), 0, true),
     own("host_performance", "Performance profile", Values::Toggle, 1, false),
 ];
 
@@ -108,8 +106,7 @@ Gamepad: as an Xbox controller is, by position. A, B, X, Y, Black, White and the
       triggers say how far they are pressed. The controller's two motors rumble.
 The console's hard disk and its saved games are in the data folder (hdd/), for
 all titles. Widescreen tells titles that the console is set to 16:9; a title
-reads it when it starts. The CPU backend is KVM where the host has it, or the
-translator; --cpu chooses one for a run.";
+reads it when it starts.";
 
 /// What forge-app runs.
 pub static EMULATOR: Emulator = Emulator {

@@ -48,8 +48,8 @@ Where xbemu is going. `docs/status.md` says where it is.
 
 | Platform | CPU back end | State |
 |---|---|---|
-| Linux x86-64 (glibc) | KVM, translator | supported; AppImage and tarball from CI |
-| Linux x86-64 (musl) | KVM, translator | planned: its own build, for musl distributions |
+| Linux x86-64 (glibc) | translator (KVM a developer option) | supported; AppImage and tarball from CI |
+| Linux x86-64 (musl) | translator | planned: its own build, for musl distributions |
 | Windows x86-64 | translator (a hypervisor back end later) | planned |
 | Linux arm64 | a recompiler, not written | later |
 | Android arm64 | a recompiler, not written | later |

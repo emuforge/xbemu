@@ -19,10 +19,10 @@ pub enum Aspect {
 /// Which CPU backend runs the guest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CpuBackend {
-    /// Hardware virtualization when the host offers it, else the translator.
+    /// The translator on x86-64 Linux, the interpreter (with its code generator) elsewhere.
     #[default]
     Auto,
-    /// Hardware virtualization (KVM); booting fails if it is unavailable.
+    /// Hardware virtualization (KVM), a developer option; booting fails if it is unavailable.
     Kvm,
     /// The x86-32 to host translator.
     Translator,

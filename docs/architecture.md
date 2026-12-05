@@ -74,19 +74,22 @@ Guest physical `0xE000_0000` to `0xE040_5000` is reserved by the KVM backend
 
 `xb-cpu` defines the `Cpu` trait. Three backends implement it:
 
-- **`xb-cpu-kvm`** runs the guest in a hardware VM. It is used when `/dev/kvm`
-  can be opened read-write and offers what the backend needs; the check is made
-  at boot, like choosing a GPU. Guest code runs natively, so x87, SSE and
-  self-modifying code need no emulation.
 - **`xb-cpu-x64`** translates guest x86-32 code to x86-64 host code. It needs
-  nothing from the host OS and is the fallback on x86-64 hosts.
+  nothing from the host OS and is the backend on x86-64 Linux.
+- **`xb-cpu-kvm`** runs the guest in a hardware VM, a developer option
+  (`XBEMU_CPU=kvm`, `development.md`). Guest code runs natively, so x87, SSE
+  and self-modifying code need no emulation; but every kernel call, device
+  access and write-tracked page is a VM exit, and on the games measured it
+  used as much of the CPU as the translator or more (Fuzion Frenzy's intro
+  movie: 13.0 s of the guest thread in 30 s, the translator 11.8 s).
 - **`xb-cpu-interp`** interprets guest code in portable Rust, with the
   guest's page table in software, so it runs on any host, whatever its
   architecture or page size. On AArch64 (macOS, Linux and Android) it
   compiles hot blocks to host code. It is the backend of every host the other two do not run on.
 
-`Settings::cpu` chooses: `auto` prefers KVM and falls back to the translator.
-On a host with neither, `auto` and `translator` both mean the interpreter.
+`Settings::cpu` chooses: `auto` is the translator on x86-64 Linux; `kvm` is
+the developer option, which `XBEMU_CPU` also chooses for a run. On a host
+without the translator, `auto` and `translator` both mean the interpreter.
 The front end gives the settings at boot, so a run can use another backend
 without changing what it saves (the standalone app's `--cpu`).
 

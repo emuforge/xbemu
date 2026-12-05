@@ -42,8 +42,10 @@ Set by the project's owner; these outrank convenience.
   or release notes, and no remarks on another project's performance. Other
   projects are named to credit them and to say where a behavior comes
   from.
-- **KVM is first class** where the host offers it, detected at boot like a
-  GPU. The translator is always available.
+- **The translator is the CPU backend on x86-64 Linux**, the interpreter with
+  its code generator elsewhere. KVM is a developer option (`XBEMU_CPU=kvm`):
+  measured on the same games it did no better, and every kernel call and
+  device access leaves its virtual machine, which the translator can avoid.
 - **emuforge's
   [ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md)**
   say what every core has to have. `docs/status.md` lists those xbemu does not

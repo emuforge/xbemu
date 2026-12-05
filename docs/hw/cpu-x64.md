@@ -2,7 +2,7 @@
 
 `X64Cpu` runs the title's x86-32 code by translating it, block by block, into
 x86-64 code that executes in the emulator's own process. It is the CPU backend
-used when KVM is not available. The approach is the reference
+on x86-64 Linux (KVM is a developer option, `cpu-kvm.md`). The approach is the reference
 implementation's: the guest and the host are the same architecture family,
 so an instruction is not interpreted or lowered to an intermediate form. It
 is decoded as 32-bit code and encoded again for 64-bit mode

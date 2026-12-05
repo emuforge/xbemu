@@ -105,14 +105,6 @@ fn convert(text: &str) -> Option<String> {
             "fast_disc" => {
                 format!("fast_disc = {}", if flag(value) == 1 { "Fast" } else { "Console" })
             }
-            "cpu" => {
-                let cpu = match value {
-                    "kvm" => "KVM",
-                    "translator" => "Translator",
-                    _ => "Auto",
-                };
-                format!("cpu = {cpu}")
-            }
             // forge-app's mapping does what the menu's combination did
             _ => continue,
         };
@@ -178,8 +170,7 @@ mod tests {
         assert_eq!(
             new,
             "render_scale = 2\naspect = 16:9\nwidescreen = 1\nfxaa = 0\nanisotropy = 8x\nvsync = 1\n\
-             show_fps = 0\nfullscreen = 1\nfast_disc = Console\nhost_performance = 1\nvolume = 40\n\
-             cpu = KVM\n"
+             show_fps = 0\nfullscreen = 1\nfast_disc = Console\nhost_performance = 1\nvolume = 40\n"
         );
         assert_eq!(convert(&new), None, "a new file is left alone");
     }

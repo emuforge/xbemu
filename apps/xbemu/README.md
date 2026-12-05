@@ -27,7 +27,6 @@ first part. `xbemu --help` lists the options, which are forge-app's:
 | `--data-dir DIR` | Where the console's hard disk, the caches, states, screenshots and the settings are. Default: `$XDG_DATA_HOME/xbemu`, or `~/.local/share/xbemu`. |
 | `--fullscreen` | Start in fullscreen, and keep the setting. |
 | `--volume N` | 0 to 100, for this run. |
-| `--cpu auto\|kvm\|translator` | The CPU backend for this run. The saved setting does not change. |
 | `--state STATE` | Start from a savestate: a slot's number (0 to 9) or a file. |
 | `--log LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`, `trace`. |
 | `--frames N` | End after N pictures of the title (automated runs). |

@@ -7,8 +7,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use xb_core::{
-    AudioSink, Core, CoreConfig, CoreState, CpuBackend, DrainSignal, PORTS, PadState, Settings,
-    StreamSpec,
+    AudioSink, Core, CoreConfig, CoreState, DrainSignal, PORTS, PadState, Settings, StreamSpec,
 };
 
 use crate::{ANALOG, ANISOTROPY, AXES, migrate, setting};
@@ -99,11 +98,6 @@ fn core_settings(own: &[i32]) -> Settings {
         fxaa: at(setting::FXAA) != 0,
         anisotropy: ANISOTROPY.get(at(setting::ANISOTROPY) as usize).copied().unwrap_or(0),
         fast_disc: at(setting::DISC_SPEED) != 0,
-        cpu: match at(setting::CPU) {
-            1 => CpuBackend::Kvm,
-            2 => CpuBackend::Translator,
-            _ => CpuBackend::Auto,
-        },
         host_performance: at(setting::PERFORMANCE) != 0,
         ..Settings::default()
     }
@@ -371,11 +365,6 @@ impl Console for Game {
             i32::from(now.fxaa),
             ANISOTROPY.iter().position(|&a| a == now.anisotropy).unwrap_or(0) as i32,
             i32::from(now.fast_disc),
-            match now.cpu {
-                CpuBackend::Auto => 0,
-                CpuBackend::Kvm => 1,
-                CpuBackend::Translator => 2,
-            },
             i32::from(now.host_performance),
         ]);
         if let Some(at) = own.get_mut(setting) {

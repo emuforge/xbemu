@@ -55,33 +55,33 @@ pub(crate) struct Booted {
     pub(crate) cpu_backend: &'static str,
 }
 
-/// Creates the CPU backend the settings ask for.
+/// Creates the CPU backend the settings ask for, or `XBEMU_CPU` (`kvm` or `translator`), a
+/// developer's choice for a run (`docs/development.md`).
 fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
+    let choice = match std::env::var("XBEMU_CPU").as_deref() {
+        Ok("kvm") => CpuBackend::Kvm,
+        Ok("translator") => CpuBackend::Translator,
+        _ => choice,
+    };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use xb_cpu_kvm::KvmCpu;
         use xb_cpu_x64::X64Cpu;
-        let kvm = || KvmCpu::new(ram.fd(), ram.size()).map(|c| Box::new(c) as Box<dyn Cpu>);
-        let x64 = || X64Cpu::new(ram.fd(), ram.size()).map(|c| Box::new(c) as Box<dyn Cpu>);
         match choice {
+            // A developer option: it does no better than the translator, and every kernel call
+            // and device access leaves the virtual machine (`docs/hw/cpu-kvm.md`).
             CpuBackend::Kvm => {
-                log::debug!(target: "core", "cpu: KVM (chosen in the settings)");
-                kvm().map_err(|e| format!("KVM was asked for but cannot be used: {e}"))
+                log::info!(target: "core", "cpu: KVM (a developer's choice)");
+                KvmCpu::new(ram.fd(), ram.size())
+                    .map(|c| Box::new(c) as Box<dyn Cpu>)
+                    .map_err(|e| format!("KVM was asked for but cannot be used: {e}"))
             }
-            CpuBackend::Translator => {
-                log::debug!(target: "core", "cpu: the x86-64 translator (chosen in the settings)");
-                x64().map_err(|e| format!("the translator cannot start: {e}"))
+            CpuBackend::Auto | CpuBackend::Translator => {
+                log::debug!(target: "core", "cpu: the x86-64 translator");
+                X64Cpu::new(ram.fd(), ram.size())
+                    .map(|c| Box::new(c) as Box<dyn Cpu>)
+                    .map_err(|e| format!("the translator cannot start: {e}"))
             }
-            CpuBackend::Auto => match KvmCpu::probe().and_then(|()| kvm()) {
-                Ok(cpu) => {
-                    log::debug!(target: "core", "cpu: KVM (/dev/kvm is usable)");
-                    Ok(cpu)
-                }
-                Err(why) => {
-                    log::info!(target: "core", "cpu: the x86-64 translator (KVM is not usable: {why})");
-                    x64().map_err(|e| format!("no CPU backend: KVM: {why}; translator: {e}"))
-                }
-            },
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
