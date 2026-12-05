@@ -124,6 +124,36 @@ pub struct X64Cpu {
     code_writes: u64,
     /// Instructions that touch device registers (`sites.rs`).
     sites: Sites,
+    /// This translator's number ([`FPU_OWNER`]).
+    id: u64,
+    /// The x87 part of the guest's state as `run` last saved it ([`X87`]):
+    /// while the context it is given holds the same and the processor is
+    /// still this translator's, the x87 and MMX registers are not loaded
+    /// again.
+    fx_x87: [u8; X87_LEN],
+}
+
+/// The x87 part of an `FXSAVE` image: the control, status and tag words,
+/// the last instruction and operand (bytes 0 to 24) and the eight registers
+/// (32 to 160). MXCSR and the XMM registers are the stubs' (`stubs.rs`).
+const X87: [std::ops::Range<usize>; 2] = [0..24, 32..160];
+const X87_LEN: usize = 24 + 128;
+
+thread_local! {
+    /// The translator whose guest's x87 and MMX registers this thread's
+    /// processor holds, by [`X64Cpu::id`]; 0 for none.
+    static FPU_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A number for each translator ([`FPU_OWNER`]).
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The x87 part of an `FXSAVE` image ([`X87`]).
+fn x87_of(fx: &[u8; 512]) -> [u8; X87_LEN] {
+    let mut out = [0; X87_LEN];
+    out[..24].copy_from_slice(&fx[X87[0].clone()]);
+    out[24..].copy_from_slice(&fx[X87[1].clone()]);
+    out
 }
 
 /// The host's MXCSR mask (which bits FXRSTOR accepts).
@@ -204,6 +234,8 @@ impl X64Cpu {
             mmio_sites: 0,
             code_writes: 0,
             sites: Sites::default(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            fx_x87: [0; X87_LEN],
         })
     }
 
@@ -626,6 +658,21 @@ impl X64Cpu {
         Ok(())
     }
 
+    /// The processor's x87 and MMX registers into `fx` ([`X87`]), and noted
+    /// as this translator's.
+    fn save_x87(&mut self, fx: &mut [u8; 512]) {
+        #[repr(C, align(16))]
+        struct Image([u8; 512]);
+        let mut img = Image([0; 512]);
+        // SAFETY: FXSAVE writes the 512-byte, 16-byte aligned buffer.
+        unsafe { core::arch::x86_64::_fxsave(img.0.as_mut_ptr()) };
+        for r in X87 {
+            fx[r.clone()].copy_from_slice(&img.0[r]);
+        }
+        self.fx_x87 = x87_of(fx);
+        FPU_OWNER.set(self.id);
+    }
+
     // ---- instructions run in Rust ----
 
     fn sysop(&mut self, bus: &mut dyn Bus) -> Next {
@@ -1006,6 +1053,11 @@ impl Cpu for X64Cpu {
             f.fs_base = u64::from(ctx.regs.fs_base);
             f.fx_ptr = fx;
         }
+        // The processor's x87 and MMX registers are the guest's when this
+        // translator left them there and nothing gave the context others
+        // since (a thread switch, a savestate, a new thread).
+        let warm = FPU_OWNER.get() == self.id && x87_of(&ctx.fx.0) == self.fx_x87;
+        self.f().fx_load = u32::from(!warm);
         self.pending_write = None;
         self.spurious = (0, 0, 0);
         let enter = self.cache.stubs().enter;
@@ -1064,6 +1116,11 @@ impl Cpu for X64Cpu {
                 other => self.fatal(&format!("translated code left with unknown reason {other}")),
             };
         };
+        if self.f().fx_load == 0 {
+            // Translated code ran: the x87 and MMX registers go to the
+            // context (the stubs wrote the rest), and stay in the processor.
+            self.save_x87(&mut ctx.fx.0);
+        }
         let f = self.f();
         for (d, s) in ctx.regs.gpr.iter_mut().zip(f.gregs) {
             *d = s as u32;

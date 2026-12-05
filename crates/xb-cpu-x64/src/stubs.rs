@@ -48,6 +48,12 @@ pub(crate) struct Stubs {
     pub(crate) ret_reset: u64,
 }
 
+/// Offsets in the `FXSAVE` image: MXCSR and `XMM0`.
+const FX_MXCSR: i64 = 24;
+const FX_XMM: i64 = 160;
+/// The guest's vector registers (it has eight).
+const XMM: [AsmRegisterXmm; 8] = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
+
 fn ierr(e: IcedError) -> String {
     format!("assembling the stubs: {e}")
 }
@@ -68,6 +74,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
     let mut ret_reset = a.create_label();
     let mut hit0 = a.create_label();
     let mut hit1 = a.create_label();
+    let mut warm = a.create_label();
 
     (|| -> Result<(), IcedError> {
         // enter(frame)
@@ -84,7 +91,18 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
             a.wrgsbase(r8)?;
         }
         a.mov(rax, qword_ptr(f(Frame::FX_PTR)))?;
+        // The x87 and MMX registers stay the guest's across exits (host code
+        // on this thread does not use them); the whole state is loaded only
+        // when `run` says the processor's is not this context's.
+        a.cmp(dword_ptr(f(Frame::FX_LOAD)), 0)?;
+        a.je(warm)?;
         a.fxrstor(ptr(rax))?;
+        a.mov(dword_ptr(f(Frame::FX_LOAD)), 0)?;
+        a.set_label(&mut warm)?;
+        for (i, x) in XMM.into_iter().enumerate() {
+            a.movdqa(x, xmmword_ptr(rax + FX_XMM + 16 * i as i64))?;
+        }
+        a.ldmxcsr(dword_ptr(rax + FX_MXCSR))?;
         a.mov(r14, qword_ptr(f(Frame::FS_BASE)))?;
         for (i, r) in guest.into_iter().enumerate() {
             a.mov(r, qword_ptr(f(Frame::GREGS + 8 * i as i64)))?;
@@ -143,9 +161,13 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         }
         a.pushfq()?;
         a.pop(qword_ptr(f(Frame::EFLAGS)))?;
+        // What host code may change: XMM0-XMM7 and MXCSR. The x87 and MMX
+        // registers are saved by `run` when it returns.
         a.mov(rax, qword_ptr(f(Frame::FX_PTR)))?;
-        a.fxsave(ptr(rax))?;
-        a.fninit()?;
+        for (i, x) in XMM.into_iter().enumerate() {
+            a.movdqa(xmmword_ptr(rax + FX_XMM + 16 * i as i64), x)?;
+        }
+        a.stmxcsr(dword_ptr(rax + FX_MXCSR))?;
         a.ldmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
         a.cld()?;
         a.mov(rsp, qword_ptr(f(Frame::HOST_RSP)))?;

@@ -416,7 +416,9 @@ impl Slot {
     }
 }
 
-const SLOTS: usize = 16;
+/// Translators alive at once. A process runs one; the tests run many in
+/// parallel threads, and sixteen were too few for them.
+const SLOTS: usize = 64;
 static REGISTRY: [Slot; SLOTS] = [const { Slot::new() }; SLOTS];
 /// Guards slot allocation (never taken by the handler).
 static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

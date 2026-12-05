@@ -270,6 +270,57 @@ fn a_device_access_that_repeats_is_made_at_its_site_without_a_fault() {
 }
 
 #[test]
+fn each_context_keeps_its_own_x87_stack_across_runs() {
+    // Two guest threads take turns, as the kernel switches them: each pushes
+    // a value on its x87 stack, leaves for the kernel, and pops it later. The
+    // processor keeps the running context's x87 registers between runs, so a
+    // switch has to load the other's.
+    let (mut cpu, ram) = machine();
+    let push = t::CODE;
+    let pop = t::CODE + 0x40;
+    let jmp_end = |at: u32| {
+        let mut b = vec![0xE9];
+        b.extend(t::END.wrapping_sub(at + 5).to_le_bytes());
+        b
+    };
+    let mut code = vec![0xDB, 0x03]; // fild dword [ebx]
+    code.extend(jmp_end(push + 2));
+    let at = push as usize;
+    ram.bytes()[at..at + code.len()].copy_from_slice(&code);
+    let mut code = vec![0xDB, 0x1E]; // fistp dword [esi]
+    code.extend(jmp_end(pop + 2));
+    let at = pop as usize;
+    ram.bytes()[at..at + code.len()].copy_from_slice(&code);
+    cpu.invalidate_code(t::CODE, t::CODE_LEN);
+    let (a_in, b_in, a_out, b_out) = (t::DATA, t::DATA + 4, t::DATA + 8, t::DATA + 12);
+    ram.bytes()[a_in as usize..a_in as usize + 4].copy_from_slice(&11u32.to_le_bytes());
+    ram.bytes()[b_in as usize..b_in as usize + 4].copy_from_slice(&22u32.to_le_bytes());
+    let context = |src: u32, dst: u32| {
+        let mut ctx = Context::default();
+        ctx.regs.eip = push;
+        ctx.regs.eflags = 0x202;
+        ctx.regs.fs_base = t::FS_BASE;
+        ctx.regs.gpr[reg::EBX] = src;
+        ctx.regs.gpr[reg::ESI] = dst;
+        ctx
+    };
+    let (mut a, mut b) = (context(a_in, a_out), context(b_in, b_out));
+    let mut run = |ctx: &mut Context| {
+        let exit = cpu.run(ctx, &mut NoBus, RunFlags::default());
+        assert_eq!((exit, ctx.regs.eip), (Exit::Trap, t::END));
+    };
+    run(&mut a);
+    run(&mut b);
+    a.regs.eip = pop;
+    run(&mut a);
+    b.regs.eip = pop;
+    run(&mut b);
+    let word =
+        |va: u32| u32::from_le_bytes(ram.bytes()[va as usize..va as usize + 4].try_into().unwrap());
+    assert_eq!((word(a_out), word(b_out)), (11, 22), "each popped its own value");
+}
+
+#[test]
 fn port_io_rdtsc_and_cpuid_go_through_the_bus() {
     let (mut cpu, ram) = machine();
     let s = asm32(|c| {

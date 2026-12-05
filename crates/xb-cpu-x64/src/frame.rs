@@ -55,7 +55,11 @@ pub(crate) struct Frame {
     pub(crate) kick: AtomicU32,
     /// The host's MXCSR, restored on the way out.
     pub(crate) host_mxcsr: u32,
-    _pad: u32,
+    /// Nonzero: the enter stub loads the whole x87, MMX and SSE state from
+    /// `fx_ptr` (`FXRSTOR`) and clears this. Otherwise the processor's x87
+    /// and MMX registers are the guest's already, and only `XMM0`-`XMM7` and
+    /// MXCSR are loaded.
+    pub(crate) fx_load: u32,
     /// The host's stack pointer inside the enter stub.
     pub(crate) host_rsp: u64,
     /// The stack pointer of an empty shadow stack.
@@ -91,6 +95,7 @@ impl Frame {
     pub(crate) const EXIT_IF: i64 = offset_of!(Frame, exit_if) as i64;
     pub(crate) const KICK: i64 = offset_of!(Frame, kick) as i64;
     pub(crate) const HOST_MXCSR: i64 = offset_of!(Frame, host_mxcsr) as i64;
+    pub(crate) const FX_LOAD: i64 = offset_of!(Frame, fx_load) as i64;
     pub(crate) const HOST_RSP: i64 = offset_of!(Frame, host_rsp) as i64;
     pub(crate) const SHADOW_TOP: i64 = offset_of!(Frame, shadow_top) as i64;
     pub(crate) const NEXT_CODE: i64 = offset_of!(Frame, next_code) as i64;
