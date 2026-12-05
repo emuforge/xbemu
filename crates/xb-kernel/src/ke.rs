@@ -137,7 +137,12 @@ impl Kernel {
 
     /// Refreshes KeTickCount, KeInterruptTime and KeSystemTime.
     pub(crate) fn update_time(&mut self) {
-        let t = self.since_boot_100ns().max(self.ke.times_t);
+        self.update_time_at(self.now());
+    }
+
+    /// [`Kernel::update_time`] for guest time `now`.
+    pub(crate) fn update_time_at(&mut self, now: u64) {
+        let t = (now.saturating_sub(self.ke.boot_ns) / 100).max(self.ke.times_t);
         self.ke.times_t = t;
         self.gm.kw32(self.data_addr_tick(), (t / 10000) as u32);
         self.wr_ksystem_time(self.data_va[crate::ordinals::KE_INTERRUPT_TIME], t);

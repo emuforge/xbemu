@@ -1023,7 +1023,11 @@ impl Kernel {
     /// and reschedule if one of those outranks the running thread. Then the
     /// running thread's slice (`clock_tick`).
     pub(crate) fn clock_tick(&mut self, p: &mut dyn Platform) {
-        let now = self.now();
+        self.clock_tick_at(p, self.now());
+    }
+
+    /// [`Kernel::clock_tick`] for guest time `now`.
+    pub(crate) fn clock_tick_at(&mut self, p: &mut dyn Platform, now: u64) {
         self.device_tick(p, now);
         let timer_due = self.timer.due.is_some_and(|d| now >= d);
         let wait_due = self.ke.wait_due.is_some_and(|d| now >= d);
@@ -1073,8 +1077,11 @@ impl Kernel {
     }
 
     pub(crate) fn kcall(&mut self, p: &mut dyn Platform, ordinal: u32) {
-        self.tick_time();
-        self.clock_tick(p);
+        // One reading of the clock for both (a kernel call is made hundreds
+        // of thousands of times a second).
+        let now = self.now();
+        self.update_time_at(now);
+        self.clock_tick_at(p, now);
         self.paging_refresh();
         let esp = self.esp();
         match ordinal {
