@@ -30,6 +30,8 @@ Set by the project's owner; these outrank convenience.
 
 - **Games and homebrew, not the console.** No BIOS, no dashboard, no
   full-system emulation.
+  The console's own firmware is locked (encrypted), so it is not watched either
+  ([where that stops](https://github.com/emuforge/harness/blob/main/guides/firmware.md#why-this-is-allowed-and-where-it-stops)).
 - **Pure Rust is the goal**, here and for every emuforge emulator. The
   vendored C (the GPU renderer and the APU) is what is left to port. When
   work touches vendored C, take the chance to move that piece into Rust if it
