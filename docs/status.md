@@ -96,9 +96,10 @@ Known problems with titles:
 ## Not supported yet
 
 - Platforms other than Linux x86-64 (`ROADMAP.md`).
-- A library with the C API, and libretro (below). `--core` keeps the
-  picture and the sound in the program's own window and sound device: a front
-  end cannot take them yet.
+- A library with the C API, libretro (below), and WebAssembly (live core with
+  vendored C Vulkan renderer, threads and native x86-64/KVM CPU backends).
+  `--core` keeps the picture and the sound in the program's own window and sound
+  device: a front end cannot take them yet.
 - Memory by name for tools (`read_memory` and `write_memory` on the control
   channel).
 - On macOS: the GameController framework for gamepads (some, such as an Xbox
