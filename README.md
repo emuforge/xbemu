@@ -13,12 +13,15 @@ xbemu is an original Xbox emulator core written in Rust. It runs games and
 homebrew straight from a disc image: there is no BIOS to supply and no
 dashboard to boot, because the console's kernel is reimplemented on the host.
 
-It is early. Linux x86-64 is the only platform so far; `docs/status.md` says
-what works today.
+It is early. Pre-release builds are published for Linux x86-64, macOS (Apple
+silicon), and Android (arm64); `docs/status.md` says what works today.
 
 - **Documentation:** <https://emuforge.org/emulators/xbemu/docs/>
 - **Builds:** every commit to `main` publishes a pre-release on the
-  [releases page](https://github.com/emuforge/xbemu/releases).
+  [releases page](https://github.com/emuforge/xbemu/releases), for Linux x86-64
+  (AppImage and tarball), macOS (Apple silicon `.app` in a `.zip`, with
+  MoltenVK bundled), and Android (arm64 APK). Running with no arguments opens a
+  file picker to choose a disc image.
 - **Building from source:** [`docs/development.md`](docs/development.md)
 
 ## Credits and license

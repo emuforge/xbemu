@@ -190,7 +190,7 @@ jobs:
           cd pre-release
           # Every kind of file, so a build that uploaded nothing fails here
           # rather than publishing a pre-release without it
-          for want in '*-x86_64-linux-glibc.tar.gz' '*-x86_64-linux-glibc.AppImage' '*-arm64-macos.dmg' '*-arm64-android.apk'; do
+          for want in '*-x86_64-linux-glibc.tar.gz' '*-x86_64-linux-glibc.AppImage' '*-arm64-macos.zip' '*-arm64-android.apk'; do
             # shellcheck disable=SC2086  # want is the glob expanded here
             ls ${want} > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done

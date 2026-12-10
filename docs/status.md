@@ -95,17 +95,18 @@ Known problems with titles:
 
 ## Not supported yet
 
-- Platforms other than Linux x86-64 (`ROADMAP.md`).
+- Platforms other than Linux x86-64, macOS (Apple silicon), and Android arm64 (`ROADMAP.md`). Intel macOS is deferred until it has a fast CPU backend.
 - A library with the C API, libretro (below), and WebAssembly (live core with
   vendored C Vulkan renderer, threads and native x86-64/KVM CPU backends).
   `--core` keeps the picture and the sound in the program's own window and sound
   device: a front end cannot take them yet.
 - Memory by name for tools (`read_memory` and `write_memory` on the control
   channel).
-- On macOS: the GameController framework for gamepads (some, such as an Xbox
-  pad on USB, cannot be read otherwise), Core Haptics for their rumble, and an
-  Open panel when the app is started without a disc. The app before forge-app
-  had them; forge-app does not have them yet.
+- On macOS: the GameController framework for full gamepad input (some, such as
+  an Xbox pad on USB, cannot be read by `gilrs` alone) and Core Haptics for
+  their rumble. (forge-app already uses GameController to claim the gamepad's
+  home button for the menu, and opens a native file picker when started without
+  a disc.)
 - A choice of GPU in the menu. `XBASED_GPU` (`development.md`) chooses one.
 - CHD and extracted-folder images.
 - Networking, memory units, the Communicator headset.

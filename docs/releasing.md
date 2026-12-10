@@ -12,7 +12,8 @@ commit's message, and then the CI report. Its files:
 |---|---|
 | `xbemu-<commit>-x86_64-linux-glibc.AppImage` | the standalone app as one file: make it executable and run it |
 | `xbemu-<commit>-x86_64-linux-glibc.tar.gz` | the same binary in a folder, with the licenses |
-| `xbemu-<commit>-arm64-macos.dmg` | the macOS app for Apple silicon: open it and drag `xbemu.app` to Applications |
+| `xbemu-<commit>-arm64-macos.zip` | the macOS app for Apple silicon: unpack and move `xbemu.app` to Applications |
+| `xbemu-<commit>-arm64-android.apk` | the Android app for arm64 devices |
 | `SHA256SUMS` | the checksums of the above |
 | `ci-report.json` | what CI did: each job, its result and its time. It is added after the build, so it is not in `SHA256SUMS` and has no attestation |
 
@@ -48,17 +49,20 @@ the build supports, so that nothing newer can be linked by accident;
 `xbemu.app` runs on Apple silicon with macOS 12 or newer. It carries
 MoltenVK (Vulkan on Metal) in `Contents/Frameworks`, so nothing else needs
 installing; the renderer finds it there before any Vulkan loader on the
-system. The app is forge-app's, which has no Open panel yet: started from the
-Finder or the Dock without a disc it does not ask for one. From a terminal it
-takes the same arguments as on Linux (`xbemu.app/Contents/MacOS/xbemu game.iso`, or `open -a xbemu
---args game.iso`).
+system. The app is forge-app's: its window draws with Metal, starting it from
+the Finder or the Dock without a disc opens a file picker, and it declares
+Game Mode (`LSSupportsGameMode`) so a gamepad's home button opens the app's
+menu. From a terminal it also takes the same arguments as on Linux
+(`xbemu.app/Contents/MacOS/xbemu game.iso`, or `open -a xbemu --args game.iso`).
 
 The build runs on a macOS runner, not in a container: Homebrew's
-`molten-vk`, the release build with `MACOSX_DEPLOYMENT_TARGET` 12.0, then
-`tools/package-macos.sh`, which writes into the app the newer of the binary's
-and MoltenVK's minimum macOS versions, refuses a MoltenVK that needs
-anything but the system, and makes the disk image. The same script makes a
-disk image locally from any release binary.
+`molten-vk` and `ninja`, `tools/fetch-deps.sh`, then forge's
+`release/build-macos.sh` with `ARCHS=arm64` and `MOLTENVK=brew`. It builds
+with `MACOSX_DEPLOYMENT_TARGET` 12.0, writes the newer of the binary's and
+MoltenVK's minimum macOS versions into `Info.plist`, refuses a MoltenVK that
+needs anything but the system, and packages `xbemu.app` into a `.zip`. The
+same command makes the archive locally from a checkout
+(`ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .`).
 
 A pre-release is signed ad hoc, not by a developer: macOS keeps a copy
 downloaded from the web from opening until it is allowed once, in System
@@ -74,7 +78,7 @@ code.
 |---|---|---|
 | `ci.yaml` | pull requests, pushes to `main` | formatting, clippy, the tests, the check of `docs/`, licenses and advisories, the Linux and macOS builds; on `main`, the pre-release |
 | `build-linux.yaml` | called by `ci.yaml` | one Linux target's build and packages, as an artifact; checked by starting it on a bare system at the glibc floor |
-| `build-macos.yaml` | called by `ci.yaml` | the macOS build and disk image on a macOS runner, as an artifact; checked by starting the app from the disk image |
+| `build-macos.yaml` | called by `ci.yaml` | the macOS build and `.app` `.zip` on a macOS runner via forge's `release/build-macos.sh`, as an artifact; checked by unpacking and starting the app |
 | `report.yaml` | the end of each `ci.yaml` run | for a push to `main` or a version's tag, puts the run's report on its release (in the notes, and as `ci-report.json`) and sends a message to Discord, also when the build failed. **Nightly** on xbemu's page on emuforge.org goes to the newest pre-release after the site's next build, which is on a timer |
 
 The checks and the build run inside the toolchain container

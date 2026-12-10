@@ -41,11 +41,13 @@ impl SharedMem {
         let name =
             CString::new(format!("/xbemu.{}.{n}", std::process::id())).map_err(io::Error::other)?;
         // SAFETY: `name` is a NUL-terminated string that outlives the call;
-        // the mode is passed as the variadic `mode_t` argument.
+        // the mode is passed as the variadic `mode_t` argument. macOS's
+        // `shm_open` rejects `O_CLOEXEC` with EINVAL, so `FD_CLOEXEC` is set
+        // with `fcntl` immediately after.
         let fd = unsafe {
             libc::shm_open(
                 name.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
                 0o600 as libc::c_uint,
             )
         };
@@ -56,6 +58,10 @@ impl SharedMem {
         let file = unsafe { File::from_raw_fd(fd) };
         // SAFETY: `name` is still a valid NUL-terminated string.
         if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `file` owns a valid file descriptor; `F_SETFD` takes an `int`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());
         }
         file.set_len(len as u64)?;

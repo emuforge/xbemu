@@ -1,6 +1,7 @@
 # Development
 
-How to build, run and debug xbemu. Linux x86-64 is the only host so far.
+How to build, run and debug xbemu. Linux x86-64 is the primary host; macOS on
+Apple silicon also builds and runs locally.
 
 ## Building
 

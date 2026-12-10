@@ -14,4 +14,4 @@ workspace = true
 
 [dependencies]
 # GPL-3.0-or-later. How every emuforge emulator saves states, at one commit.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "3bd2e617c51ff1e406669d71e4860d791d8362d8" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "c5c3e692f86ed296192149c6f87dc42a9046df1e" }

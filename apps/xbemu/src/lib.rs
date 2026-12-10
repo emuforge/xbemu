@@ -115,6 +115,7 @@ pub static EMULATOR: Emulator = Emulator {
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
     files: &["cci", "iso", "xiso"],
     buttons: &BUTTONS,
+    own_screen: false,
     settings: &SETTINGS,
     help: HELP,
     // Never called: a disc image is opened by its path

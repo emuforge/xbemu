@@ -52,8 +52,9 @@ Where xbemu is going. `docs/status.md` says where it is.
 | Linux x86-64 (musl) | translator | planned: its own build, for musl distributions |
 | Windows x86-64 | translator (a hypervisor back end later) | planned |
 | Linux arm64 | a recompiler, not written | later |
-| Android arm64 | a recompiler, not written | later |
-| macOS (arm64, x86-64) | a recompiler; 16 KiB pages and MoltenVK to solve | later |
+| Android arm64 | interpreter with AArch64 JIT | pre-release APK from CI |
+| macOS arm64 | interpreter with AArch64 JIT + MoltenVK | pre-release `.app` `.zip` from CI; heavier scenes not at full speed yet |
+| macOS x86-64 | translator or x86-64 JIT, not ported yet | later |
 
 Host-specific code sits behind `cfg` in named modules so each of these is an
 addition, not a restructuring.
