@@ -90,13 +90,29 @@ impl Default for ConsoleConfig {
 
 impl ConsoleConfig {
     /// The defaults with what the user's settings say about the console
-    /// (widescreen).
+    /// (widescreen, PAL-60, AV pack, and region).
     #[must_use]
     pub fn from_settings(s: &Settings) -> Self {
         let mut c = Self::default();
         if s.widescreen {
             c.video_flags |= video::WIDESCREEN;
         }
+        if s.pal60 {
+            c.video_flags |= video::PAL60;
+        }
+        c.av_pack = match s.av_pack {
+            xb_types::settings::AvPack::Hdtv => AvPack::Hdtv,
+            xb_types::settings::AvPack::Standard => AvPack::Standard,
+            xb_types::settings::AvPack::SVideo => AvPack::SVideo,
+            xb_types::settings::AvPack::Scart => AvPack::Scart,
+            xb_types::settings::AvPack::Vga => AvPack::Vga,
+        };
+        c.region = match s.region {
+            xb_types::settings::GameRegion::Auto => None,
+            xb_types::settings::GameRegion::NorthAmerica => Some(1),
+            xb_types::settings::GameRegion::Japan => Some(2),
+            xb_types::settings::GameRegion::RestOfWorld => Some(4),
+        };
         c
     }
 }

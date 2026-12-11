@@ -57,14 +57,27 @@ pub static AXES: [Axis; 4] = [
 /// The emulator's name, which is also the name of its data folder.
 pub(crate) const NAME: &str = "xbemu";
 
+const HAS_AA: usize = if cfg!(feature = "aa") { 1 } else { 0 };
+
 /// The console's own settings, by their places in [`SETTINGS`].
 pub(crate) mod setting {
+    use super::HAS_AA;
+
     pub const RENDER_SCALE: usize = 0;
     pub const WIDESCREEN: usize = 1;
+    #[cfg(feature = "aa")]
     pub const FXAA: usize = 2;
-    pub const ANISOTROPY: usize = 3;
-    pub const DISC_SPEED: usize = 4;
-    pub const PERFORMANCE: usize = 5;
+    pub const ANISOTROPY: usize = 2 + HAS_AA;
+    pub const DISC_SPEED: usize = 3 + HAS_AA;
+    pub const HRTF: usize = 4 + HAS_AA;
+    pub const AV_PACK: usize = 5 + HAS_AA;
+    pub const REGION: usize = 6 + HAS_AA;
+    pub const PAL60: usize = 7 + HAS_AA;
+    pub const AUDIO_DSP: usize = 8 + HAS_AA;
+    pub const CACHE_SHADERS: usize = 9 + HAS_AA;
+    pub const PERFORMANCE: usize = 10 + HAS_AA;
+    pub const CPU: usize = 11 + HAS_AA;
+    pub const COUNT: usize = 12 + HAS_AA;
 }
 
 /// The anisotropic filter's values, by the setting's.
@@ -77,26 +90,80 @@ const fn own(
     default: i32,
     at_reset: bool,
 ) -> Setting {
-    Setting { name, label, values, default, at_reset, on_controls: false, excludes: "" }
+    Setting {
+        name,
+        label,
+        values,
+        default,
+        at_reset,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    }
 }
 
-/// **The console's settings.** The render scale is shown first (forge-app's `FIRST`). The
-/// widescreen flag is read by a title when it starts: it waits for a reset. The others change at
-/// once.
-pub static SETTINGS: [Setting; 6] = [
-    own("render_scale", "Render scale", Values::Range(1, 4, 1, "x"), 1, false),
-    own("widescreen", "Widescreen", Values::Toggle, 0, true),
-    own("fxaa", "FXAA", Values::Toggle, 0, false),
-    own(
+const fn build_settings() -> [Setting; setting::COUNT] {
+    let placeholder = own("", "", Values::Toggle, 0, false);
+    let mut out = [placeholder; setting::COUNT];
+    let mut i = 0;
+
+    out[i] = own("render_scale", "Render scale", Values::Range(1, 4, 1, "x"), 1, false);
+    i += 1;
+    out[i] = own("widescreen", "Widescreen", Values::Toggle, 0, true);
+    i += 1;
+    #[cfg(feature = "aa")]
+    {
+        out[i] = own("fxaa", "FXAA", Values::Toggle, 0, false);
+        i += 1;
+    }
+    out[i] = own(
         "anisotropy",
         "Anisotropic filter",
         Values::Choice(&["Game", "2x", "4x", "8x", "16x"]),
         0,
         false,
-    ),
-    own("fast_disc", "Disc speed", Values::Choice(&["Console", "Fast"]), 1, false),
-    own("host_performance", "Performance profile", Values::Toggle, 1, false),
-];
+    );
+    i += 1;
+    out[i] = own("fast_disc", "Disc speed", Values::Choice(&["Console", "Fast"]), 1, false);
+    i += 1;
+    out[i] = own("hrtf", "3D audio (HRTF)", Values::Toggle, 1, false);
+    i += 1;
+    out[i] = own(
+        "av_pack",
+        "AV cable",
+        Values::Choice(&["Component (HDTV)", "Composite", "S-Video", "SCART (RGB)", "VGA"]),
+        0,
+        true,
+    );
+    i += 1;
+    out[i] = own(
+        "region",
+        "Region",
+        Values::Choice(&["Auto", "North America", "Japan", "Rest of World"]),
+        0,
+        true,
+    );
+    i += 1;
+    out[i] = own("pal60", "PAL-60", Values::Toggle, 0, true);
+    i += 1;
+    out[i] = own("audio_dsp", "Audio DSP", Values::Choice(&["Standard", "Full DSP"]), 0, true);
+    i += 1;
+    out[i] = own("cache_shaders", "Prebuild shaders", Values::Toggle, 1, true);
+    i += 1;
+    out[i] = own("host_performance", "Performance profile", Values::Toggle, 1, false);
+    i += 1;
+    out[i] = own("cpu", "CPU backend", Values::Choice(&["Auto", "KVM", "Translator"]), 0, true);
+    i += 1;
+
+    let _ = i;
+    out
+}
+
+/// **The console's settings,** ordered from most-used player settings to system/developer options.
+/// Render scale is shown first; `at_reset` settings take effect on the next boot/reset, and
+/// live settings (render scale, FXAA, anisotropy, disc speed, HRTF, performance profile) change
+/// immediately.
+pub static SETTINGS: [Setting; setting::COUNT] = build_settings();
 
 const HELP: &str = "\
 Keys: W A S D and I J K L (the sticks), arrows (D-pad), Z X C V (A B X Y),

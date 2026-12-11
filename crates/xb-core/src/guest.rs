@@ -341,7 +341,12 @@ impl Hardware {
     fn devices(&self) -> Result<(MachineBus, MachinePlatform), String> {
         let shared = &self.shared;
         let (ram, hub) = (&shared.ram, &shared.hub);
-        let options = ApuOptions { volume: shared.volume(), ..ApuOptions::default() };
+        let (hrtf, full_dsp) = {
+            let s = lock(&shared.settings);
+            (s.hrtf, s.full_dsp)
+        };
+        let options =
+            ApuOptions { volume: shared.volume(), hrtf, full_dsp, ..ApuOptions::default() };
         // SAFETY: the pointer is the RAM mapping's, valid for `size` bytes and
         // page aligned; `shared` holds a `Ram` handle for as long as the APU
         // (which `Core::shutdown` drops before it lets go of `shared`, and
@@ -352,8 +357,9 @@ impl Hardware {
                 .map_err(|e| format!("the APU: {e}"))?,
         );
         *lock(&shared.apu) = Some(apu.clone());
-        // The volume changed since it was read.
+        // The volume or HRTF may have changed since they were read.
         apu.set_volume(shared.volume());
+        apu.set_hrtf(lock(&shared.settings).hrtf);
         // At a pause (a savestate of another XBE) it stays held until the
         // front end's thread resumes it.
         if lock(&shared.run).phase == Phase::Paused && !apu.pause() {

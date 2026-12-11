@@ -7,7 +7,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use xb_core::{
-    AudioSink, Core, CoreConfig, CoreState, DrainSignal, PORTS, PadState, Settings, StreamSpec,
+    AudioSink, AvPack, Core, CoreConfig, CoreState, CpuBackend, DrainSignal, GameRegion, PORTS,
+    PadState, Settings, StreamSpec,
 };
 
 use crate::{ANALOG, ANISOTROPY, AXES, migrate, setting};
@@ -90,17 +91,87 @@ pub struct Game {
 }
 
 /// The core's settings from forge-app's values of the console's own.
-fn core_settings(own: &[i32]) -> Settings {
+pub(crate) fn core_settings(own: &[i32]) -> Settings {
     let at = |i: usize| own.get(i).copied().unwrap_or_default();
+    #[cfg(feature = "aa")]
+    let fxaa = forge_extra_aa::AaMode::from_post_index(at(setting::FXAA).max(0) as usize).is_fxaa();
+    #[cfg(not(feature = "aa"))]
+    let fxaa = false;
+
+    let av_pack = match at(setting::AV_PACK) {
+        1 => AvPack::Standard,
+        2 => AvPack::SVideo,
+        3 => AvPack::Scart,
+        4 => AvPack::Vga,
+        _ => AvPack::Hdtv,
+    };
+    let region = match at(setting::REGION) {
+        1 => GameRegion::NorthAmerica,
+        2 => GameRegion::Japan,
+        3 => GameRegion::RestOfWorld,
+        _ => GameRegion::Auto,
+    };
+    let cpu = match at(setting::CPU) {
+        1 => CpuBackend::Kvm,
+        2 => CpuBackend::Translator,
+        _ => CpuBackend::Auto,
+    };
     Settings {
         render_scale: at(setting::RENDER_SCALE).clamp(1, 4) as u8,
         widescreen: at(setting::WIDESCREEN) != 0,
-        fxaa: at(setting::FXAA) != 0,
+        fxaa,
         anisotropy: ANISOTROPY.get(at(setting::ANISOTROPY) as usize).copied().unwrap_or(0),
         fast_disc: at(setting::DISC_SPEED) != 0,
-        host_performance: at(setting::PERFORMANCE) != 0,
+        hrtf: own.get(setting::HRTF).copied().unwrap_or(1) != 0,
+        av_pack,
+        region,
+        pal60: at(setting::PAL60) != 0,
+        full_dsp: at(setting::AUDIO_DSP) != 0,
+        prebuild_shaders: own.get(setting::CACHE_SHADERS).copied().unwrap_or(1) != 0,
+        host_performance: own.get(setting::PERFORMANCE).copied().unwrap_or(1) != 0,
+        cpu,
         ..Settings::default()
     }
+}
+
+/// Reverse mapping from [`Settings`] into forge-app's flat console setting array.
+pub(crate) fn settings_to_own(now: &Settings) -> Vec<i32> {
+    let mut own = vec![0i32; setting::COUNT];
+    own[setting::RENDER_SCALE] = i32::from(now.render_scale);
+    own[setting::WIDESCREEN] = i32::from(now.widescreen);
+    #[cfg(feature = "aa")]
+    {
+        let mode =
+            if now.fxaa { forge_extra_aa::AaMode::Fxaa } else { forge_extra_aa::AaMode::Off };
+        own[setting::FXAA] = mode.to_index() as i32;
+    }
+    own[setting::ANISOTROPY] =
+        ANISOTROPY.iter().position(|&a| a == now.anisotropy).unwrap_or(0) as i32;
+    own[setting::DISC_SPEED] = i32::from(now.fast_disc);
+    own[setting::HRTF] = i32::from(now.hrtf);
+    own[setting::AV_PACK] = match now.av_pack {
+        AvPack::Hdtv => 0,
+        AvPack::Standard => 1,
+        AvPack::SVideo => 2,
+        AvPack::Scart => 3,
+        AvPack::Vga => 4,
+    };
+    own[setting::REGION] = match now.region {
+        GameRegion::Auto => 0,
+        GameRegion::NorthAmerica => 1,
+        GameRegion::Japan => 2,
+        GameRegion::RestOfWorld => 3,
+    };
+    own[setting::PAL60] = i32::from(now.pal60);
+    own[setting::AUDIO_DSP] = i32::from(now.full_dsp);
+    own[setting::CACHE_SHADERS] = i32::from(now.prebuild_shaders);
+    own[setting::PERFORMANCE] = i32::from(now.host_performance);
+    own[setting::CPU] = match now.cpu {
+        CpuBackend::Auto => 0,
+        CpuBackend::Kvm => 1,
+        CpuBackend::Translator => 2,
+    };
+    own
 }
 
 /// What a player holds, as the Xbox's controller reports it.
@@ -357,16 +428,7 @@ impl Console for Game {
     }
 
     fn set(&mut self, setting: usize, value: i32) {
-        let mut own: Vec<i32> = Vec::new();
-        let now = &self.settings;
-        own.extend([
-            i32::from(now.render_scale),
-            i32::from(now.widescreen),
-            i32::from(now.fxaa),
-            ANISOTROPY.iter().position(|&a| a == now.anisotropy).unwrap_or(0) as i32,
-            i32::from(now.fast_disc),
-            i32::from(now.host_performance),
-        ]);
+        let mut own = settings_to_own(&self.settings);
         if let Some(at) = own.get_mut(setting) {
             *at = value;
         }
@@ -405,5 +467,70 @@ impl Console for Game {
 impl Drop for Game {
     fn drop(&mut self) {
         self.turn_off();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SETTINGS;
+
+    #[test]
+    fn defaults_map_to_stock_core_settings() {
+        let defaults: Vec<i32> = SETTINGS.iter().map(|s| s.default).collect();
+        let mapped = core_settings(&defaults);
+        let expected = Settings::default();
+        assert_eq!(mapped.render_scale, expected.render_scale);
+        assert_eq!(mapped.widescreen, expected.widescreen);
+        assert_eq!(mapped.fxaa, expected.fxaa);
+        assert_eq!(mapped.anisotropy, expected.anisotropy);
+        assert_eq!(mapped.fast_disc, expected.fast_disc);
+        assert_eq!(mapped.hrtf, expected.hrtf);
+        assert_eq!(mapped.av_pack, expected.av_pack);
+        assert_eq!(mapped.region, expected.region);
+        assert_eq!(mapped.pal60, expected.pal60);
+        assert_eq!(mapped.full_dsp, expected.full_dsp);
+        assert_eq!(mapped.prebuild_shaders, expected.prebuild_shaders);
+        assert_eq!(mapped.host_performance, expected.host_performance);
+        assert_eq!(mapped.cpu, expected.cpu);
+        assert_eq!(settings_to_own(&mapped), defaults);
+    }
+
+    #[test]
+    fn hrtf_cpu_and_console_settings_roundtrip_cleanly() {
+        let mut own: Vec<i32> = SETTINGS.iter().map(|s| s.default).collect();
+        own[setting::HRTF] = 0;
+        own[setting::CPU] = 1; // KVM
+        own[setting::AV_PACK] = 3; // SCART
+        own[setting::REGION] = 2; // Japan
+        own[setting::PAL60] = 1;
+        own[setting::AUDIO_DSP] = 1; // Full DSP
+        own[setting::CACHE_SHADERS] = 0;
+        #[cfg(feature = "aa")]
+        {
+            own[setting::FXAA] = 1;
+        }
+
+        let mapped = core_settings(&own);
+        assert!(!mapped.hrtf);
+        assert_eq!(mapped.cpu, CpuBackend::Kvm);
+        assert_eq!(mapped.av_pack, AvPack::Scart);
+        assert_eq!(mapped.region, GameRegion::Japan);
+        assert!(mapped.pal60);
+        assert!(mapped.full_dsp);
+        assert!(!mapped.prebuild_shaders);
+        #[cfg(feature = "aa")]
+        assert!(mapped.fxaa);
+
+        assert_eq!(settings_to_own(&mapped), own);
+
+        // Verify `cpu` setting matches forge-app's `--cpu` CLI discovery contract.
+        let cpu_setting = &SETTINGS[setting::CPU];
+        assert_eq!(cpu_setting.name, "cpu");
+        assert!(cpu_setting.at_reset);
+        assert_eq!(
+            cpu_setting.values,
+            forge_app::standalone::Values::Choice(&["Auto", "KVM", "Translator"])
+        );
     }
 }

@@ -28,6 +28,36 @@ pub enum CpuBackend {
     Translator,
 }
 
+/// Which AV cable pack the console reports in its system controller / EEPROM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvPack {
+    /// Component (HDTV, supports 480p / 720p / 1080i).
+    #[default]
+    Hdtv,
+    /// Standard composite AV pack.
+    Standard,
+    /// S-Video AV pack.
+    SVideo,
+    /// RGB SCART AV pack.
+    Scart,
+    /// VGA AV pack.
+    Vga,
+}
+
+/// Console game region reported to titles (or `Auto` to follow the disc's certificate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GameRegion {
+    /// Follow the disc's XBE certificate region (default).
+    #[default]
+    Auto,
+    /// North America (`1`).
+    NorthAmerica,
+    /// Japan (`2`).
+    Japan,
+    /// Rest of World / Europe (`4`).
+    RestOfWorld,
+}
+
 /// Every setting the core has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -60,6 +90,18 @@ pub struct Settings {
     pub host_performance: bool,
     /// Output volume, 0 to 100.
     pub volume: u8,
+    /// HRTF 3D audio filtering on MCPX APU 3D voices (live changeable).
+    pub hrtf: bool,
+    /// Full MCPX audio DSP execution (global + encode processors to completion).
+    pub full_dsp: bool,
+    /// AV cable pack reported to titles at boot.
+    pub av_pack: AvPack,
+    /// Game region override reported to titles at boot.
+    pub region: GameRegion,
+    /// Allow PAL-60 mode (`XC_VIDEO_FLAGS` PAL60 bit) at boot.
+    pub pal60: bool,
+    /// Prebuild previously cached Vulkan shader pipelines before the title starts.
+    pub prebuild_shaders: bool,
     /// CPU backend choice; takes effect at the next boot.
     pub cpu: CpuBackend,
     /// Digital buttons ([`crate::pad::button`] bits) that, held together on
@@ -88,6 +130,12 @@ impl Default for Settings {
             fast_disc: true,
             host_performance: true,
             volume: 100,
+            hrtf: true,
+            full_dsp: false,
+            av_pack: AvPack::Hdtv,
+            region: GameRegion::Auto,
+            pal60: false,
+            prebuild_shaders: true,
             cpu: CpuBackend::Auto,
             menu_combo: 0,
         }
@@ -136,6 +184,27 @@ impl Settings {
                         s.volume = v;
                     }
                 }
+                "hrtf" => s.hrtf = flag(),
+                "full_dsp" | "audio_dsp" => s.full_dsp = flag(),
+                "av_pack" => {
+                    s.av_pack = match value {
+                        "standard" => AvPack::Standard,
+                        "svideo" => AvPack::SVideo,
+                        "scart" => AvPack::Scart,
+                        "vga" => AvPack::Vga,
+                        _ => AvPack::Hdtv,
+                    }
+                }
+                "region" => {
+                    s.region = match value {
+                        "na" => GameRegion::NorthAmerica,
+                        "jp" => GameRegion::Japan,
+                        "row" => GameRegion::RestOfWorld,
+                        _ => GameRegion::Auto,
+                    }
+                }
+                "pal60" => s.pal60 = flag(),
+                "prebuild_shaders" | "cache_shaders" => s.prebuild_shaders = flag(),
                 "cpu" => {
                     s.cpu = match value {
                         "kvm" => CpuBackend::Kvm,
@@ -163,6 +232,19 @@ impl Settings {
             Aspect::Wide => "wide",
             Aspect::Stretch => "stretch",
         };
+        let av_pack = match self.av_pack {
+            AvPack::Hdtv => "hdtv",
+            AvPack::Standard => "standard",
+            AvPack::SVideo => "svideo",
+            AvPack::Scart => "scart",
+            AvPack::Vga => "vga",
+        };
+        let region = match self.region {
+            GameRegion::Auto => "auto",
+            GameRegion::NorthAmerica => "na",
+            GameRegion::Japan => "jp",
+            GameRegion::RestOfWorld => "row",
+        };
         let cpu = match self.cpu {
             CpuBackend::Auto => "auto",
             CpuBackend::Kvm => "kvm",
@@ -170,7 +252,9 @@ impl Settings {
         };
         format!(
             "render_scale = {}\naspect = {aspect}\nwidescreen = {}\nfxaa = {}\nanisotropy = {}\n\
-             vsync = {}\nshow_fps = {}\nfullscreen = {}\nfast_disc = {}\nhost_performance = {}\nvolume = {}\ncpu = {cpu}\nmenu_combo = 0x{:04x}\n",
+             vsync = {}\nshow_fps = {}\nfullscreen = {}\nfast_disc = {}\nhost_performance = {}\n\
+             volume = {}\nhrtf = {}\nfull_dsp = {}\nav_pack = {av_pack}\nregion = {region}\n\
+             pal60 = {}\nprebuild_shaders = {}\ncpu = {cpu}\nmenu_combo = 0x{:04x}\n",
             self.render_scale,
             self.widescreen,
             self.fxaa,
@@ -181,6 +265,10 @@ impl Settings {
             self.fast_disc,
             self.host_performance,
             self.volume,
+            self.hrtf,
+            self.full_dsp,
+            self.pal60,
+            self.prebuild_shaders,
             self.menu_combo,
         )
     }
@@ -205,6 +293,12 @@ mod tests {
             fast_disc: false,
             host_performance: false,
             volume: 40,
+            hrtf: false,
+            full_dsp: true,
+            av_pack: AvPack::Scart,
+            region: GameRegion::Japan,
+            pal60: true,
+            prebuild_shaders: false,
             cpu: CpuBackend::Translator,
             menu_combo: button::BACK | button::START,
         };

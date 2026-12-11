@@ -17,13 +17,17 @@ xb-core = { path = "../../crates/xb-core" }
 xb-formats = { path = "../../crates/xb-formats" }
 log = "0.4.29"
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "c5c3e692f86ed296192149c6f87dc42a9046df1e" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808" }
 # MPL-2.0. How a file that the player picked on Android is opened (`opened`): the same as forge-app's.
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "c5c3e692f86ed296192149c6f87dc42a9046df1e" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808" }
+# MPL-2.0. Shared anti-aliasing mode selection for optional FXAA post-processing.
+forge-extra-aa = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808", optional = true }
 
 [features]
-default = ["activity"]
+default = ["activity", "aa"]
 # Android's entry point (`android_main`). A front end that links several cores into one library
 # turns it off (`default-features = false`), as each of them would have one, and starts the core
 # from `CORE`.
 activity = []
+# Optional anti-aliasing extra (`forge-extra-aa`): exposes the FXAA post-process toggle.
+aa = ["dep:forge-extra-aa"]

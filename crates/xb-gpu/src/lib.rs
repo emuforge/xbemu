@@ -145,7 +145,7 @@ impl GpuConfig {
             fxaa: settings.fxaa,
             show_fps: settings.show_fps,
             shaders: ShaderMode::default(),
-            prebuild_shaders: true,
+            prebuild_shaders: settings.prebuild_shaders,
             cache_dir: cache_dir.into(),
         }
     }

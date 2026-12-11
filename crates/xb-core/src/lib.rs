@@ -70,7 +70,7 @@ pub use xb_gpu::{DrawStats, SharedPicture};
 #[cfg(unix)]
 pub use xb_gpu::{Shared as SharedPictures, SharedBuffer};
 pub use xb_types::pad::{self, PORTS, PadState, Rumble};
-pub use xb_types::settings::{CpuBackend, Settings};
+pub use xb_types::settings::{AvPack, CpuBackend, GameRegion, Settings};
 
 use machine::{Phase, Shared, lock};
 use script::Script;
@@ -444,6 +444,11 @@ impl Core {
         }
         if old.host_performance != new.host_performance {
             self.power.set(new.host_performance);
+        }
+        if old.hrtf != new.hrtf
+            && let Some(apu) = self.shared.apu()
+        {
+            apu.set_hrtf(new.hrtf);
         }
     }
 
@@ -955,6 +960,12 @@ fn describe_change(old: &Settings, new: &Settings) -> String {
     note("fast disc", old.fast_disc.to_string(), new.fast_disc.to_string());
     note("host performance", old.host_performance.to_string(), new.host_performance.to_string());
     note("volume", old.volume.to_string(), new.volume.to_string());
+    note("hrtf", old.hrtf.to_string(), new.hrtf.to_string());
+    note("full DSP", old.full_dsp.to_string(), new.full_dsp.to_string());
+    note("AV pack", format!("{:?}", old.av_pack), format!("{:?}", new.av_pack));
+    note("region", format!("{:?}", old.region), format!("{:?}", new.region));
+    note("PAL-60", old.pal60.to_string(), new.pal60.to_string());
+    note("prebuild shaders", old.prebuild_shaders.to_string(), new.prebuild_shaders.to_string());
     note("cpu", format!("{:?}", old.cpu), format!("{:?}", new.cpu));
     note("menu combo", format!("{:04x}", old.menu_combo), format!("{:04x}", new.menu_combo));
     parts.join(", ")
