@@ -1724,7 +1724,7 @@ bool hle_present_begin(struct ANativeWindow *win, uint32_t *w, uint32_t *h)
     if (win != g_ps.win && (!win || hle_now_ns() - g_ps.lost_ns > 250000000ll)) {
         drop_window();
         if (win) {
-#if defined(XBEMU_HOST) && defined(NC_DESKTOP) && !defined(_WIN32)
+#if defined(XBEMU_HOST) && defined(NC_DESKTOP)
             if (!hle_host_surface_create((void *)g_hvk.inst, (void *)&g_ps.surf)) {   /* xbemu: the host's */
 #elif defined(NC_DESKTOP) && !defined(_WIN32)
             if (!SDL_Vulkan_CreateSurface((SDL_Window *)win->sdl_window, g_hvk.inst, NULL, &g_ps.surf)) {

@@ -64,6 +64,11 @@ mod cpu_time {
 
     pub(super) fn forget() {
         HANDLE.store(0, Ordering::Relaxed);
+        #[cfg(windows)]
+        // SAFETY: balances the `timeBeginPeriod(1)` called in `remember_this_thread`.
+        unsafe {
+            timeEndPeriod(1);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -126,8 +131,22 @@ mod cpu_time {
         (us(info.user_time) + us(info.system_time)) * 1000
     }
 
+    #[cfg(windows)]
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    pub(super) fn remember_this_thread() {}
+    pub(super) fn remember_this_thread() {
+        #[cfg(windows)]
+        // SAFETY: paired with `timeEndPeriod(1)` in `forget` when the guest thread ends, so
+        // `Condvar::wait_timeout` wakes at ~1 ms resolution while a title runs on Windows.
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     pub(super) fn guest_ns() -> u64 {
@@ -143,10 +162,34 @@ fn on_guest_thread() -> bool {
 /// `CLOCK_MONOTONIC` in nanoseconds, the clock the renderer exchanges host
 /// instants in.
 fn monotonic_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `ts` is a valid, writable timespec; the call writes it only.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid, writable timespec; the call writes it only.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryPerformanceCounter(count: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+        }
+        static FREQ: OnceLock<u64> = OnceLock::new();
+        let freq = *FREQ.get_or_init(|| {
+            let mut f = 0i64;
+            // SAFETY: `f` is a valid out-pointer for QueryPerformanceFrequency.
+            unsafe { QueryPerformanceFrequency(&raw mut f) };
+            f.max(1) as u64
+        });
+        let mut c = 0i64;
+        // SAFETY: `c` is a valid out-pointer for QueryPerformanceCounter.
+        unsafe { QueryPerformanceCounter(&raw mut c) };
+        let ticks = c.max(0) as u64;
+        (u128::from(ticks) * 1_000_000_000 / u128::from(freq)) as u64
+    }
 }
 
 const PT_PRESENT: u32 = 1 << 0;

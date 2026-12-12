@@ -1,7 +1,7 @@
 /*
  * xbased HLE GPU — Vulkan instance/device, floor + plus capability tiers.
  */
-#if defined(XBEMU_HOST) && defined(NC_DESKTOP) && !defined(_WIN32)
+#if defined(XBEMU_HOST) && defined(NC_DESKTOP)
 #include "hw/xbox/hle/vk/native_window.h"   /* xbemu: the host's surface, not SDL's */
 #elif defined(NC_DESKTOP) && !defined(_WIN32)
 #include <SDL3/SDL_vulkan.h>
@@ -285,7 +285,7 @@ int hle_vk_init(void)
     vkEnumerateInstanceExtensionProperties(NULL, &nie, iext);
     const char *iexts[8];
     uint32_t nix = 0;
-#if defined(NC_DESKTOP) && !defined(_WIN32)
+#if defined(NC_DESKTOP) && (defined(XBEMU_HOST) || !defined(_WIN32))
     /* Linux: the window system's surface extensions as SDL asks for them
      * (X11's or Wayland's), when the instance has them all */
 #ifdef XBEMU_HOST

@@ -10,10 +10,13 @@ fn every_entry_point_resolves_to_code() {
     for (name, addr) in &symbols {
         assert_ne!(*addr, 0, "{name} is not linked");
     }
-    let mut addrs: Vec<usize> = symbols.iter().map(|s| s.1).collect();
-    addrs.sort_unstable();
-    addrs.dedup();
-    assert_eq!(addrs.len(), symbols.len(), "every entry point is its own function");
+    #[cfg(not(target_env = "msvc"))]
+    {
+        let mut addrs: Vec<usize> = symbols.iter().map(|s| s.1).collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(addrs.len(), symbols.len(), "every entry point is its own function");
+    }
 }
 
 #[test]

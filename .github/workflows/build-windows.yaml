@@ -1,0 +1,84 @@
+name: Build (Windows)
+
+# The Windows release build and its portable archive, uploaded as the artifact
+# dist-windows-<arch>. Called by ci.yaml (docs/releasing.md).
+#
+# Built on windows-latest with MSVC + LLVM clang (the vendored C renderer and
+# APU use GNU C extensions) and CMake (for glslang). Packaging is forge's
+# release/build-windows.sh, the same as for every other emuforge emulator.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: The architecture, x86_64
+        type: string
+        default: x86_64
+      label:
+        description: What the files are named by, a commit's short hash or a version
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.arch }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: xbemu
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+
+      # The crates and the third-party sources, not the build's own output:
+      # a release is built from nothing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            xbemu/third_party
+          key: build-sources-windows-${{ hashFiles('xbemu/Cargo.lock', 'xbemu/tools/fetch-deps.sh') }}
+
+      - name: Fetch the third-party sources
+        run: xbemu/tools/fetch-deps.sh
+
+      - name: Build and package
+        env:
+          ARCHS: ${{ inputs.arch }}
+          LABEL: ${{ inputs.label }}
+        run: forge/release/build-windows.sh xbemu "${LABEL}"
+
+      # The packaged app has to start and report what it was built from.
+      # (The runner has no display to run a title on.)
+      - name: Start the packaged app
+        env:
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -eu
+          zip="xbemu/target/release-windows/dist/xbemu-${LABEL}-${{ inputs.arch }}-windows.zip"
+          stage=$(mktemp -d)
+          trap 'rm -rf "${stage}"' EXIT
+          python -m zipfile -e "$(cygpath -w "${zip}")" "$(cygpath -w "${stage}")"
+          "${stage}/xbemu/xbemu.exe" --version | tee version.txt
+          grep -qF "(${LABEL})" version.txt \
+            || { echo "::error::the app does not report ${LABEL}"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-${{ inputs.arch }}
+          path: xbemu/target/release-windows/dist/*.zip
+          if-no-files-found: error
+          retention-days: 7

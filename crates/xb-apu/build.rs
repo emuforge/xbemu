@@ -73,7 +73,7 @@ fn c_lto(compiler_is_default_clang: bool) -> bool {
 
 /// A build with the reference's common flags. clang unless `CC`/`CXX` say
 /// otherwise (the reference is built and tested with clang only).
-fn base(vendor: &Path, cpp: bool, x86_64: bool) -> cc::Build {
+fn base(workspace: &Path, vendor: &Path, cpp: bool, x86_64: bool, target_os: &str) -> cc::Build {
     let mut b = cc::Build::new();
     let (var, default) = if cpp { ("CXX", "clang++") } else { ("CC", "clang") };
     // Plain clang only for a build on the machine it runs on: a cross build
@@ -91,18 +91,29 @@ fn base(vendor: &Path, cpp: bool, x86_64: bool) -> cc::Build {
         .debug(false)
         .warnings(false)
         .define("NDEBUG", None)
-        .define("_GNU_SOURCE", None)
         .define("NC_DESKTOP", "1")
         .define("XBEMU_HOST", "1")
         .define("XBASED_NATIVE_CORE", "1")
         .define("ZYDIS_STATIC_BUILD", None)
         .define("ZYCORE_STATIC_BUILD", None)
-        .flag("-fno-delete-null-pointer-checks")
+        .flag_if_supported("-fno-delete-null-pointer-checks")
         .flag(if cpp { "-std=gnu++20" } else { "-std=gnu11" })
         .include(vendor.join("shim/include"))
         .include(vendor);
+    if target_os == "windows" {
+        b.include(workspace.join("vendor/win32_compat"))
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .define("NOMINMAX", None)
+            .define("_USE_MATH_DEFINES", None)
+            .define("_CRT_SECURE_NO_WARNINGS", None);
+        if env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().contains("crt-static") {
+            b.static_crt(true);
+        }
+    } else {
+        b.define("_GNU_SOURCE", None);
+    }
     if x86_64 {
-        b.flag("-msse4.1").flag("-mpopcnt");
+        b.flag_if_supported("-msse4.1").flag_if_supported("-mpopcnt");
     }
     for (from, to) in RENAMES {
         b.define(from, *to);
@@ -112,17 +123,21 @@ fn base(vendor: &Path, cpp: bool, x86_64: bool) -> cc::Build {
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let vendor = manifest.join("../../vendor/xbased-apu");
+    let workspace = manifest.join("../..");
+    let vendor = workspace.join("vendor/xbased-apu");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64";
-    let recompiler = x86_64 && env::var_os("CARGO_FEATURE_DSP_RECOMPILER").is_some();
+    let recompiler =
+        x86_64 && target_os != "windows" && env::var_os("CARGO_FEATURE_DSP_RECOMPILER").is_some();
 
     println!("cargo:rerun-if-changed=build.rs");
     for dir in ["native", "shim", "third_party"] {
         println!("cargo:rerun-if-changed={}", vendor.join(dir).display());
     }
+    println!("cargo:rerun-if-changed={}", workspace.join("vendor/win32_compat").display());
     println!("cargo:rustc-check-cfg=cfg(xb_apu_recompiler)");
 
-    let mut lib = base(&vendor, false, x86_64);
+    let mut lib = base(&workspace, &vendor, false, x86_64, &target_os);
     lib.files(C_SOURCES.iter().map(|f| vendor.join(f)));
 
     if recompiler {
@@ -131,13 +146,13 @@ fn main() {
 
         // The recompiler (C++) and the x86-64 encoder it emits code with go
         // into the same archive as the C: the three reference one another.
-        let mut rec = base(&vendor, true, x86_64);
+        let mut rec = base(&workspace, &vendor, true, x86_64, &target_os);
         rec.include(zydis.join("include"))
             .include(zydis.join("zycore/include"))
             .file(vendor.join("native/dev/apu/dsp/dsp_rec.cpp"));
         lib.objects(rec.compile_intermediates());
 
-        let mut enc = base(&vendor, false, x86_64);
+        let mut enc = base(&workspace, &vendor, false, x86_64, &target_os);
         enc.define("ZYDIS_DISABLE_DECODER", None)
             .define("ZYDIS_DISABLE_FORMATTER", None)
             .include(zydis.join("include"))
@@ -146,8 +161,7 @@ fn main() {
             .files(ZYDIS_SOURCES.iter().map(|f| vendor.join(f)));
         lib.objects(enc.compile_intermediates());
 
-        let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-        let cxx = match os.as_str() {
+        let cxx = match target_os.as_str() {
             "macos" | "ios" => "c++",
             "android" => "c++_shared",
             _ => "stdc++",
@@ -156,9 +170,11 @@ fn main() {
     }
 
     lib.compile("xbased_apu");
-    println!("cargo:rustc-link-lib=m");
-    // Android's C library has the threads itself, and no libpthread.
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
-        println!("cargo:rustc-link-lib=pthread");
+    if target_os != "windows" {
+        println!("cargo:rustc-link-lib=m");
+        // Android's C library has the threads itself, and no libpthread.
+        if target_os != "android" {
+            println!("cargo:rustc-link-lib=pthread");
+        }
     }
 }

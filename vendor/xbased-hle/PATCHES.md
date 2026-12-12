@@ -19,15 +19,19 @@ front end must not need SDL: it creates the `VkSurfaceKHR` however it likes
   `const char *const *hle_host_surface_extensions(uint32_t *count)` and
   `bool hle_host_surface_create(void *inst, void *surf)`. They are declared
   here rather than in `host.h` so `host.h` stays identical to upstream.
+  Enabled on every desktop host (`XBEMU_HOST && NC_DESKTOP`), including
+  Windows.
 - `hw/xbox/hle/vk/vkdev.c`:
-  - includes `native_window.h` instead of `<SDL3/SDL_vulkan.h>`;
+  - includes `native_window.h` instead of `<SDL3/SDL_vulkan.h>` on every
+    desktop host (including Windows);
   - `hle_vk_init` asks `hle_host_surface_extensions` for the instance
     extensions instead of `SDL_Vulkan_GetInstanceExtensions`. The two loops
     over them use `uint32_t` instead of SDL's `Uint32` (the same type).
 - `hw/xbox/hle/vk/swapchain.c`:
   - does not include `<SDL3/SDL_vulkan.h>`;
   - `hle_present_begin` calls `hle_host_surface_create(g_hvk.inst,
-    &g_ps.surf)` instead of `SDL_Vulkan_CreateSurface(win->sdl_window, ...)`.
+    &g_ps.surf)` on every desktop host (including Windows) instead of
+    `SDL_Vulkan_CreateSurface(win->sdl_window, ...)`.
     The `sdl_window` field of `struct ANativeWindow` is left in place and
     unused.
 

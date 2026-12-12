@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
+use forge_app::screen::Screen;
+#[cfg(unix)]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use xb_core::{
     AudioSink, AvPack, Core, CoreConfig, CoreState, CpuBackend, DrainSignal, GameRegion, PORTS,
@@ -64,6 +66,7 @@ impl AudioSink for Feed {
 }
 
 /// Whether the pictures are shared with forge-app's OpenGL.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sharing {
     /// Not known until there is a window.
@@ -81,6 +84,7 @@ pub struct Game {
     pads: [PadState; PORTS],
     title: String,
     title_id: u32,
+    #[cfg(unix)]
     sharing: Sharing,
     /// The shape of the last picture, width for height.
     shape: f64,
@@ -220,6 +224,7 @@ impl Game {
             feed,
             settings,
             pads: [PadState::default(); PORTS],
+            #[cfg(unix)]
             sharing: Sharing::Unknown,
             shape: 4.0 / 3.0,
             pixels: Vec::new(),
@@ -236,6 +241,7 @@ impl Game {
     }
 
     /// Whether pictures are shared with forge-app's OpenGL: found out once there is a window.
+    #[cfg(unix)]
     fn shares(&mut self, screen: &Screen<'_>) -> bool {
         if self.sharing != Sharing::Unknown {
             return self.sharing == Sharing::On;
@@ -262,6 +268,7 @@ impl Game {
     }
 
     /// The new picture, shared. It says whether it could; when it cannot, sharing stops.
+    #[cfg(unix)]
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<bool, String> {
         let shared = self.core()?.shared_picture()?;
         let given = (!shared.buffers.is_empty()).then(|| {
@@ -405,6 +412,7 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(unix)]
         if self.shares(screen) && self.present_shared(screen)? {
             return Ok(());
         }

@@ -21,7 +21,6 @@ testing = []
 [dependencies]
 xb-cpu = { path = "../xb-cpu" }
 xb-types = { path = "../xb-types" }
-log = "0.4.29"
 
 [dependencies.iced-x86]
 # MIT. x86 decoder and encoder: guest instructions are decoded as 32-bit code
@@ -30,6 +29,9 @@ log = "0.4.29"
 version = "1.22.0"
 default-features = false
 features = ["std", "decoder", "encoder", "instr_info", "intel", "code_asm"]
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+log = "0.4.29"
 
 [target.'cfg(all(target_arch = "x86_64", unix))'.dependencies]
 # MIT OR Apache-2.0. mmap, mprotect, sigaction, arch_prctl.

@@ -721,7 +721,11 @@ mod tests {
             "one kick for the due time, none for ticks outside guest code"
         );
         t.set_in_guest(true);
-        std::thread::sleep(Duration::from_millis(20));
+        // Without `timeBeginPeriod(1)` in unit tests, Windows `Condvar::wait_timeout` wakes on
+        // the default 15.625 ms system tick rather than every 1 ms.
+        let window =
+            if cfg!(windows) { Duration::from_millis(120) } else { Duration::from_millis(20) };
+        std::thread::sleep(window);
         assert!(
             kicks.load(Ordering::SeqCst) > 5,
             "a tick a millisecond while guest code runs unrefreshed"

@@ -408,21 +408,27 @@ fn a_timed_wait_times_out_and_a_delay_ends_with_success() {
     assert!(t.k.ke.wait_due.is_some());
     assert_eq!(t.switch(), w);
     // the worker sleeps: both wait, the scheduler idles on the host until
-    // the earlier timeout, and the wait reports STATUS_TIMEOUT
-    let to2 = t.timeout(20);
+    // the earlier timeout, and the wait reports STATUS_TIMEOUT. Windows
+    // `Condvar::wait_timeout` defaults to a 15.625 ms tick in unit tests.
+    let (worker_ms, max_wait_ms, min_total_ms) =
+        if cfg!(windows) { (50, 40, 49) } else { (20, 15, 19) };
+    let to2 = t.timeout(worker_ms);
     t.call("KeDelayExecutionThread", &[0, 0, to2]);
     let t0 = std::time::Instant::now();
     t.tail();
     assert_eq!(t.k.current, Some(main));
     assert_eq!(t.k.reg(reg::EAX), STATUS_TIMEOUT);
     let waited = t0.elapsed();
-    assert!(waited >= Duration::from_millis(2) && waited < Duration::from_millis(15), "{waited:?}");
+    assert!(
+        waited >= Duration::from_millis(2) && waited < Duration::from_millis(max_wait_ms),
+        "{waited:?}"
+    );
     // main waits for good; the worker's delay ends with STATUS_SUCCESS
     t.call("NtWaitForSingleObject", &[ev, 0, 0]);
     t.tail();
     assert_eq!(t.k.current, Some(w));
     assert_eq!(t.k.reg(reg::EAX), 0);
-    assert!(t0.elapsed() >= Duration::from_millis(19));
+    assert!(t0.elapsed() >= Duration::from_millis(min_total_ms));
 }
 
 #[test]

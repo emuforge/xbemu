@@ -91,7 +91,43 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::sync::OnceLock;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+    }
+
+    /// Windows QPC monotonic clock in nanoseconds, matching the C renderer's
+    /// `clock_gettime(CLOCK_MONOTONIC)` shim (`vendor/win32_compat`).
+    pub fn monotonic_ns() -> u64 {
+        static FREQ: OnceLock<u64> = OnceLock::new();
+        let freq = *FREQ.get_or_init(|| {
+            let mut f = 0i64;
+            // SAFETY: `f` is a valid out-pointer for QueryPerformanceFrequency.
+            unsafe { QueryPerformanceFrequency(&raw mut f) };
+            (f.max(1)) as u64
+        });
+        let mut c = 0i64;
+        // SAFETY: `c` is a valid out-pointer for QueryPerformanceCounter.
+        unsafe { QueryPerformanceCounter(&raw mut c) };
+        let ticks = c.max(0) as u64;
+        (u128::from(ticks) * 1_000_000_000 / u128::from(freq)) as u64
+    }
+
+    /// Sleeps until `deadline_ns` on [`monotonic_ns`]'s clock.
+    pub fn sleep_until_ns(deadline_ns: u64) {
+        let now = monotonic_ns();
+        if deadline_ns > now {
+            std::thread::sleep(std::time::Duration::from_nanos(deadline_ns - now));
+        }
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 mod imp {
     use std::sync::OnceLock;
     use std::time::Instant;

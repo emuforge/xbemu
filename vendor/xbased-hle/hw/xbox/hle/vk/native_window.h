@@ -19,7 +19,7 @@ struct ANativeWindow {
     volatile int32_t width, height;
 };
 
-#if defined(XBEMU_HOST) && defined(NC_DESKTOP) && !defined(_WIN32)
+#if defined(XBEMU_HOST) && defined(NC_DESKTOP)
 /* xbemu: the window's surface comes from the front end through the host
  * (crates/xb-gpu), not from SDL. The instance extensions the surface needs
  * (NULL: none, a run without a window), and the surface made on inst (a

@@ -78,7 +78,9 @@ pub use host::{
 #[cfg(target_os = "macos")]
 pub use os::vulkan_libraries;
 pub use present::{FrameStats, OverlayImage};
-pub use share::{Shared, SharedBuffer, SharedPicture};
+pub use share::SharedPicture;
+#[cfg(unix)]
+pub use share::{Shared, SharedBuffer};
 
 use ffi::{CDecoder, HostClock};
 use nv2a::{Nv2a, lock};

@@ -115,8 +115,23 @@ unsafe impl Sync for RegFile {}
 
 impl Drop for RegFile {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: the mapping made in `new`, unmapped once.
-        unsafe { libc::munmap(self.ptr.cast(), Self::MAP_LEN) };
+        unsafe {
+            libc::munmap(self.ptr.cast(), Self::MAP_LEN);
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
+            }
+            const MEM_RELEASE: u32 = 0x8000;
+            // SAFETY: `self.ptr` came from `VirtualAlloc` in `new`, freed once.
+            unsafe {
+                VirtualFree(self.ptr.cast(), 0, MEM_RELEASE);
+            }
+        }
     }
 }
 
@@ -130,18 +145,48 @@ impl RegFile {
     /// A zeroed register file. The memory is committed page by page as the
     /// guest writes it.
     pub fn new() -> Self {
-        // SAFETY: a fresh anonymous mapping aliases nothing.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                Self::MAP_LEN,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let p = {
+            // SAFETY: a fresh anonymous mapping aliases nothing.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::MAP_LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert!(p != libc::MAP_FAILED, "mapping the NV2A register file failed");
+            p
         };
-        assert!(p != libc::MAP_FAILED, "mapping the NV2A register file failed");
+        #[cfg(windows)]
+        let p = {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualAlloc(
+                    addr: *mut std::ffi::c_void,
+                    size: usize,
+                    alloc_type: u32,
+                    protect: u32,
+                ) -> *mut std::ffi::c_void;
+            }
+            const MEM_COMMIT: u32 = 0x1000;
+            const MEM_RESERVE: u32 = 0x2000;
+            const PAGE_READWRITE: u32 = 0x04;
+            // SAFETY: fresh anonymous zero-initialized page-aligned allocation.
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null_mut(),
+                    Self::MAP_LEN,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!p.is_null(), "mapping the NV2A register file failed");
+            p
+        };
         Self { ptr: p.cast(), len: (NV2A_SIZE / 4 + 1) as usize }
     }
 

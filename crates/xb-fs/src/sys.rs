@@ -77,16 +77,24 @@ fn write_once(mut file: &File, data: &[u8], offset: u64) -> io::Result<usize> {
 }
 
 /// A number that identifies the file on its file system and orders files
-/// stably: the inode where there is one, else 0.
-pub(crate) fn inode(md: &Metadata) -> u64 {
+/// stably: the inode on Unix, else a stable non-zero hash of its host path.
+pub(crate) fn inode(md: &Metadata, path: &Path) -> u64 {
     #[cfg(unix)]
     {
+        let _ = path;
         std::os::unix::fs::MetadataExt::ino(md)
     }
     #[cfg(not(unix))]
     {
         let _ = md;
-        0
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in canonical.to_string_lossy().as_bytes() {
+            let byte = if cfg!(windows) { b.to_ascii_lowercase() } else { *b };
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if h == 0 { 1 } else { h }
     }
 }
 

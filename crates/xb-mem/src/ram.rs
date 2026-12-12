@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(other.read_u32(ram.size()), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_second_mapping_of_the_memory_object_sees_writes_made_through_the_handle() {
         use std::os::fd::AsRawFd;

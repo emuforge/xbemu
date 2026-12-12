@@ -9,6 +9,8 @@
 //! device that cannot share (llvmpipe) it says so and checks the pixels
 //! alone. Prints `SKIPPED` and passes without a usable Vulkan device.
 
+#![cfg(unix)]
+
 mod common;
 mod importer;
 

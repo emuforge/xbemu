@@ -107,10 +107,33 @@ impl GpuHost for MockHost {
     }
     fn guest_to_host_ns(&self, guest_ns: u64) -> u64 {
         // The mock's guest clock started `start` ago on the host clock.
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `ts` is a valid timespec to fill.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        let host_now = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+        #[cfg(unix)]
+        let host_now = {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `ts` is a valid timespec to fill.
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        #[cfg(windows)]
+        let host_now = {
+            use std::sync::OnceLock;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn QueryPerformanceCounter(count: *mut i64) -> i32;
+                fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+            }
+            static FREQ: OnceLock<u64> = OnceLock::new();
+            let freq = *FREQ.get_or_init(|| {
+                let mut f = 0i64;
+                // SAFETY: `f` is a valid out-pointer for QueryPerformanceFrequency.
+                unsafe { QueryPerformanceFrequency(&raw mut f) };
+                f.max(1) as u64
+            });
+            let mut c = 0i64;
+            // SAFETY: `c` is a valid out-pointer for QueryPerformanceCounter.
+            unsafe { QueryPerformanceCounter(&raw mut c) };
+            (u128::from(c.max(0) as u64) * 1_000_000_000 / u128::from(freq)) as u64
+        };
         host_now - self.guest_time_ns() + guest_ns
     }
 }

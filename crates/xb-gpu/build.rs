@@ -99,6 +99,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     rerun_if_tree_changed(&vendor);
+    rerun_if_tree_changed(&workspace.join("vendor/win32_compat"));
     for (dir, probe) in DEPS {
         println!("cargo:rerun-if-changed={}", deps.join(dir).join(probe).display());
     }
@@ -107,7 +108,7 @@ fn main() {
 
     // Third-party C: volk (the Vulkan loader), SPIRV-Reflect, the vertex
     // program interpreter, and the vendored GLib subset.
-    let mut third = c_build(&target_os, &target_arch);
+    let mut third = c_build(&workspace, &target_os, &target_arch);
     third
         .define("VK_NO_PROTOTYPES", None)
         .include(deps.join("Vulkan-Headers/include"))
@@ -125,7 +126,7 @@ fn main() {
     third.compile("xbased_hle_deps");
 
     // The renderer.
-    let mut hle = c_build(&target_os, &target_arch);
+    let mut hle = c_build(&workspace, &target_os, &target_arch);
     if target_os != "android" {
         // Android's <sys/system_properties.h>, which the renderer's debug
         // switches read; `src/ffi.rs` implements it.
@@ -201,13 +202,13 @@ fn deps_dir(workspace: &Path) -> PathBuf {
 
 /// A `cc` build with the flags every C file here shares: the reference's
 /// release flags (`-O3 -DNDEBUG -std=gnu11`, its Linux and x86 options).
-fn c_build(target_os: &str, target_arch: &str) -> cc::Build {
+fn c_build(workspace: &Path, target_os: &str, target_arch: &str) -> cc::Build {
     let mut b = cc::Build::new();
-    let clang = env::var_os("CC").is_none() && target_os != "windows" && native();
+    let clang = env::var_os("CC").is_none() && native();
     if clang {
         // The renderer uses GNU C extensions clang and GCC share (statement
         // expressions, __atomic builtins); the reference builds it with clang
-        // only.
+        // only. On Windows, LLVM clang targets MSVC directly.
         b.compiler("clang");
     }
     if c_lto(clang) {
@@ -215,12 +216,23 @@ fn c_build(target_os: &str, target_arch: &str) -> cc::Build {
     }
     b.opt_level(3)
         .debug(false)
-        .pic(true)
+        .pic(target_os != "windows")
         .std("gnu11")
         .define("NDEBUG", None)
         .define("XBASED_DIAG", "0")
         .flag_if_supported("-g1")
         .flag_if_supported("-fno-delete-null-pointer-checks");
+    if target_os == "windows" {
+        b.include(workspace.join("vendor/win32_compat"))
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .define("NOMINMAX", None)
+            .define("_USE_MATH_DEFINES", None)
+            .define("_CRT_SECURE_NO_WARNINGS", None)
+            .define("VK_USE_PLATFORM_WIN32_KHR", None);
+        if env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().contains("crt-static") {
+            b.static_crt(true);
+        }
+    }
     if target_os == "linux" || target_os == "android" {
         b.define("_GNU_SOURCE", None);
     }
@@ -293,6 +305,15 @@ fn build_glslang(src: &Path) {
     if env::var_os("CC").is_none() && env::var_os("CXX").is_none() && !cfg!(windows) && native() {
         cfg.define("CMAKE_C_COMPILER", "clang").define("CMAKE_CXX_COMPILER", "clang++");
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let rt = if env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().contains("crt-static")
+        {
+            "MultiThreaded"
+        } else {
+            "MultiThreadedDLL"
+        };
+        cfg.define("CMAKE_MSVC_RUNTIME_LIBRARY", rt).define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW");
+    }
     let dst = cfg.build();
     println!("cargo:rustc-link-search=native={}", dst.join("lib").display());
     for lib in ["glslang", "SPIRV", "glslang-default-resource-limits"] {
@@ -304,7 +325,9 @@ fn build_glslang(src: &Path) {
     }
     // Older glslang trees split these out of libglslang.
     for lib in ["MachineIndependent", "GenericCodeGen", "OSDependent"] {
-        if dst.join("lib").join(format!("lib{lib}.a")).is_file() {
+        if dst.join("lib").join(format!("lib{lib}.a")).is_file()
+            || dst.join("lib").join(format!("{lib}.lib")).is_file()
+        {
             println!("cargo:rustc-link-lib=static={lib}");
         }
     }

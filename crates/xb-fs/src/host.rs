@@ -1171,7 +1171,7 @@ impl VolumeFile for HostNode {
     }
 
     fn index_number(&self) -> u64 {
-        self.metadata().map_or(0, |md| sys::inode(&md))
+        self.metadata().map_or(0, |md| sys::inode(&md, &self.host()))
     }
 
     fn sort_key(&self) -> SortKey {

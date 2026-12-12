@@ -569,6 +569,7 @@ struct Buffer {
     /// Its size, in bytes.
     size: u64,
     /// Its memory's.
+    #[cfg_attr(not(unix), allow(dead_code))]
     allocation: u64,
     /// The host's view of the memory (null: not mapped).
     map: *mut u8,
@@ -1025,6 +1026,7 @@ impl Pass {
                 .offset(0)
                 .size(vk::WHOLE_SIZE)
         };
+        #[cfg(unix)]
         let family = self.vk.family;
         // SAFETY: the descriptor set and command buffer are this entry's,
         // whose last pass is done; the image view is the held frame's (its
