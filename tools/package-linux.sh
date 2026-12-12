@@ -52,3 +52,14 @@ cat "$runtime" "$work/payload.squashfs" > "$out/$name.AppImage"
 chmod 755 "$out/$name.AppImage"
 
 ls -l "$out/$name.tar.gz" "$out/$name.AppImage"
+
+# Dynamic forge-c core zip (when built beside the standalone binary).
+core_so="$(dirname "$bin")/libxbemu_core.so"
+if [ -f "$core_so" ]; then
+  core_zip="$out/xbemu-${label}-${arch}-linux-core.zip"
+  mkdir -p "$work/core"
+  install -m755 "$core_so" "$work/core/xbemu_core.so"
+  install -m644 "$root/COPYING" "$root/ATTRIBUTION.md" "$work/core/"
+  (cd "$work/core" && python3 -m zipfile -c "$core_zip" xbemu_core.so COPYING ATTRIBUTION.md)
+  ls -l "$core_zip"
+fi

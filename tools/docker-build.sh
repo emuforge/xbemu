@@ -8,6 +8,7 @@ set -euo pipefail
 exec "$(dirname "$0")/in-container.sh" bash -euo pipefail -c '
   tools/fetch-deps.sh
   cargo release-build --locked
+  cargo build --release --locked -p xbemu-core
   rm -rf target/docker/dist
   tools/package-linux.sh target/docker/release/xbemu target/docker/dist "$EMUFORGE_BUILD_COMMIT"
 '
