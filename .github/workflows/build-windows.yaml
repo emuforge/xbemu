@@ -15,9 +15,13 @@ on:
         type: string
         default: x86_64
       label:
-        description: What the files are named by, a commit's short hash or a version
+        description: What the build reports in --version, a commit's short hash or a version
         type: string
         required: true
+      prefix:
+        description: Filename prefix for release assets (defaults to xbemu-<label>)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -59,6 +63,7 @@ jobs:
         env:
           ARCHS: ${{ inputs.arch }}
           LABEL: ${{ inputs.label }}
+          FILE_PREFIX: ${{ inputs.prefix }}
         run: forge/release/build-windows.sh xbemu "${LABEL}"
 
       # The packaged app has to start and report what it was built from.
@@ -66,9 +71,10 @@ jobs:
       - name: Start the packaged app
         env:
           LABEL: ${{ inputs.label }}
+          PREFIX: ${{ inputs.prefix || format('xbemu-{0}', inputs.label) }}
         run: |
           set -eu
-          zip="xbemu/target/release-windows/dist/xbemu-${LABEL}-${{ inputs.arch }}-windows.zip"
+          zip="xbemu/target/release-windows/dist/${PREFIX}-${{ inputs.arch }}-windows.zip"
           stage=$(mktemp -d)
           trap 'rm -rf "${stage}"' EXIT
           python -m zipfile -e "$(cygpath -w "${zip}")" "$(cygpath -w "${stage}")"

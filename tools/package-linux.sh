@@ -14,7 +14,8 @@ label=${3:?label}
 libc=${4:-glibc}
 root=$(cd "$(dirname "$0")/.." && pwd)
 arch=$(uname -m)
-name="xbemu-${label}-${arch}-linux-${libc}"
+prefix=${FILE_PREFIX:-xbemu-${label}}
+name="${prefix}-${arch}-linux-${libc}"
 runtime=${APPIMAGE_RUNTIME:-/opt/appimage-runtime-${arch}}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -56,7 +57,7 @@ ls -l "$out/$name.tar.gz" "$out/$name.AppImage"
 # Dynamic forge-c core zip (when built beside the standalone binary).
 core_so="$(dirname "$bin")/libxbemu_core.so"
 if [ -f "$core_so" ]; then
-  core_zip="$out/xbemu-${label}-${arch}-linux-core.zip"
+  core_zip="$out/${prefix}-${arch}-linux-core.zip"
   mkdir -p "$work/core"
   install -m755 "$core_so" "$work/core/xbemu_core.so"
   install -m644 "$root/COPYING" "$root/ATTRIBUTION.md" "$work/core/"

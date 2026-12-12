@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    tags: [ '[0-9].*', 'v[0-9].*' ]
   pull_request:
 
 # A newer push to a pull request supersedes its run; every commit on main is
@@ -104,9 +105,33 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       short: ${{ steps.sha.outputs.short }}
+      prefix: ${{ steps.sha.outputs.prefix }}
+      release: ${{ steps.sha.outputs.release }}
+      stable: ${{ steps.sha.outputs.stable }}
+      title: ${{ steps.sha.outputs.title }}
     steps:
       - id: sha
-        run: echo "short=${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+        run: |
+          sha=${GITHUB_SHA::7}
+          if [[ "${GITHUB_REF}" =~ ^refs/tags/(v?[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?)$ ]]; then
+            tag=${BASH_REMATCH[1]}
+            echo "short=$tag" >> "${GITHUB_OUTPUT}"
+            echo "release=true" >> "${GITHUB_OUTPUT}"
+            echo "title=xbemu $tag" >> "${GITHUB_OUTPUT}"
+            if [[ "$tag" == *-* ]]; then
+              echo "stable=false" >> "${GITHUB_OUTPUT}"
+              echo "prefix=xbemu-$tag" >> "${GITHUB_OUTPUT}"
+            else
+              echo "stable=true" >> "${GITHUB_OUTPUT}"
+              echo "prefix=xbemu" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "short=$sha" >> "${GITHUB_OUTPUT}"
+            echo "prefix=xbemu-$sha" >> "${GITHUB_OUTPUT}"
+            echo "release=false" >> "${GITHUB_OUTPUT}"
+            echo "stable=false" >> "${GITHUB_OUTPUT}"
+            echo "title=$sha" >> "${GITHUB_OUTPUT}"
+          fi
 
   linux-glibc-x86_64:
     name: Linux
@@ -116,6 +141,7 @@ jobs:
       arch: x86_64
       libc: glibc
       label: ${{ needs.label.outputs.short }}
+      prefix: ${{ needs.label.outputs.prefix }}
 
   macos-arm64:
     name: macOS
@@ -124,6 +150,7 @@ jobs:
     with:
       arch: arm64
       label: ${{ needs.label.outputs.short }}
+      prefix: ${{ needs.label.outputs.prefix }}
 
   windows-x86_64:
     name: Windows
@@ -132,6 +159,7 @@ jobs:
     with:
       arch: x86_64
       label: ${{ needs.label.outputs.short }}
+      prefix: ${{ needs.label.outputs.prefix }}
 
   android-arm64:
     name: Android
@@ -149,12 +177,13 @@ jobs:
           persist-credentials: false
       - name: Fetch the third-party sources
         run: xbemu/tools/fetch-deps.sh
-      # forge's script, as for every emulator: emuforge's key only for a push to main
+      # forge's script, as for every emulator: emuforge's key for pushes to main and version tags
       - name: Build the app
         env:
           LABEL: ${{ needs.label.outputs.short }}
-          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
-          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
+          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
         run: forge/release/build-android.sh xbemu "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -164,10 +193,10 @@ jobs:
           retention-days: 7
 
   pre-release:
-    name: Publish the pre-release
+    name: ${{ needs.label.outputs.stable == 'true' && 'Publish the release' || 'Publish the pre-release' }}
     # Every platform's build joins `needs` and the check below
     needs: [label, checks, licenses, linux-glibc-x86_64, macos-arm64, windows-x86_64, android-arm64]
-    if: github.repository == 'emuforge/xbemu' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'emuforge/xbemu' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -192,31 +221,54 @@ jobs:
           pattern: "dist-*"
           path: pre-release/
           merge-multiple: true
-      - name: Collect the pre-release files
+      - name: Collect the release files
         run: |
           set -e
           cd pre-release
           # Every kind of file, so a build that uploaded nothing fails here
-          # rather than publishing a pre-release without it
+          # rather than publishing a release without it
           for want in '*-x86_64-linux-glibc.tar.gz' '*-x86_64-linux-glibc.AppImage' '*-arm64-macos.zip' '*-x86_64-windows.zip' '*-arm64-android.apk'; do
             # shellcheck disable=SC2086  # want is the glob expanded here
             ls ${want} > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done
           sha256sum -- * > SHA256SUMS
           ls -la
-      - name: Attest the pre-release files
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ needs.label.outputs.short }}
+          RELEASE: ${{ needs.label.outputs.release }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          notes=""
+          if [ "$RELEASE" = "true" ]; then
+            ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$LABEL" 2>/dev/null || true)
+            obj_type=$(jq -r '.object.type // ""' <<<"$ref_json")
+            obj_sha=$(jq -r '.object.sha // ""' <<<"$ref_json")
+            if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+              notes=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.message // ""' 2>/dev/null || true)
+            fi
+          fi
+          if [ -n "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$notes" > release-notes.md
+          elif [ -n "$(printf '%s' "$COMMIT_MSG" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$COMMIT_MSG" > release-notes.md
+          else
+            printf 'Release %s (commit `%s`).\n' "$LABEL" "${GITHUB_SHA::7}" > release-notes.md
+          fi
+      - name: Attest the release files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: pre-release/*
-      - name: Create the pre-release
+      - name: Create the release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           tag_name: ${{ needs.label.outputs.short }}
-          name: ${{ needs.label.outputs.short }}
+          name: ${{ needs.label.outputs.title }}
           # A new tag at this commit rather than at the branch's head by the
           # time the builds have finished
           target_commitish: ${{ github.sha }}
-          body: ${{ github.event.head_commit.message }}
-          prerelease: true
-          make_latest: false
+          body_path: release-notes.md
+          prerelease: ${{ needs.label.outputs.stable != 'true' }}
+          make_latest: ${{ needs.label.outputs.stable == 'true' }}
           files: pre-release/*

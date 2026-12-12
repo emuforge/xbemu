@@ -16,9 +16,13 @@ on:
         type: string
         default: arm64
       label:
-        description: What the files are named by, a commit's short hash or a version
+        description: What the build reports in --version, a commit's short hash or a version
         type: string
         required: true
+      prefix:
+        description: Filename prefix for release assets (defaults to xbemu-<label>)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -70,6 +74,7 @@ jobs:
           ARCHS: ${{ inputs.arch }}
           MOLTENVK: brew
           LABEL: ${{ inputs.label }}
+          FILE_PREFIX: ${{ inputs.prefix }}
         run: forge/release/build-macos.sh xbemu "${LABEL}"
 
       # The packaged app has to start and report what it was built from.
@@ -77,9 +82,10 @@ jobs:
       - name: Start the packaged app
         env:
           LABEL: ${{ inputs.label }}
+          PREFIX: ${{ inputs.prefix || format('xbemu-{0}', inputs.label) }}
         run: |
           set -eu
-          zip="xbemu/target/release-macos/dist/xbemu-${LABEL}-${{ inputs.arch }}-macos.zip"
+          zip="xbemu/target/release-macos/dist/${PREFIX}-${{ inputs.arch }}-macos.zip"
           stage=$(mktemp -d)
           trap 'rm -rf "${stage}"' EXIT
           ditto -x -k "${zip}" "${stage}"

@@ -16,9 +16,13 @@ on:
         type: string
         default: glibc
       label:
-        description: What the files are named by, a commit's short hash or a version
+        description: What the build reports in --version, a commit's short hash or a version
         type: string
         required: true
+      prefix:
+        description: Filename prefix for release assets (defaults to xbemu-<label>)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -61,6 +65,7 @@ jobs:
         env:
           XBEMU_BUILD_IMAGE: xbemu-build:ci
           EMUFORGE_BUILD_COMMIT: ${{ inputs.label }}
+          FILE_PREFIX: ${{ inputs.prefix }}
         run: tools/docker-build.sh
 
       # On systems with nothing installed but what the binary links, the
@@ -68,9 +73,10 @@ jobs:
       - name: Start both packages on bare systems
         env:
           LABEL: ${{ inputs.label }}
+          PREFIX: ${{ inputs.prefix || format('xbemu-{0}', inputs.label) }}
         run: |
           set -eu
-          name="xbemu-${LABEL}-${{ inputs.arch }}-linux-${{ inputs.libc }}"
+          name="${PREFIX}-${{ inputs.arch }}-linux-${{ inputs.libc }}"
           for host in almalinux:8 debian:stable-slim; do
             case "${host}" in
               almalinux:*) deps='dnf install -y -q alsa-lib systemd-libs > /dev/null' ;;
