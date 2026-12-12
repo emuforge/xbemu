@@ -25,7 +25,7 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 # twice on Linux and Android, MAP_JIT on macOS, and the caches synced over new
 # code. The same commit as forge-app's.
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))'.dependencies]
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "c5c3e692f86ed296192149c6f87dc42a9046df1e" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
 
 [dev-dependencies]
 # The backend-neutral conformance cases: the contract (`xb_cpu_kvm::testing`)

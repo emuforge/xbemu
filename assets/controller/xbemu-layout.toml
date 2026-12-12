@@ -1,0 +1,277 @@
+version = 1
+emulator = "xbemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.385
+y = 0.565
+r = 0.028
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.385
+y = 0.681
+r = 0.028
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.348
+y = 0.623
+r = 0.028
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.423
+y = 0.623
+r = 0.028
+analog = false
+
+[[control]]
+id = "left_trigger"
+label = "L Trigger"
+group = "trigger"
+shape = "trigger"
+x = 0.265
+y = 0.150
+r = 0.055
+w = 0.130
+h = 0.085
+analog = true
+
+[[control]]
+id = "right_trigger"
+label = "R Trigger"
+group = "trigger"
+shape = "trigger"
+x = 0.735
+y = 0.150
+r = 0.055
+w = 0.130
+h = 0.085
+analog = true
+
+[[control]]
+id = "back"
+label = "Back"
+group = "center"
+shape = "pill"
+x = 0.240
+y = 0.623
+r = 0.030
+w = 0.055
+h = 0.050
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+shape = "pill"
+x = 0.295
+y = 0.715
+r = 0.030
+w = 0.055
+h = 0.050
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+shape = "circle"
+x = 0.710
+y = 0.492
+r = 0.031
+analog = true
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+shape = "circle"
+x = 0.765
+y = 0.408
+r = 0.031
+analog = true
+
+[[control]]
+id = "x"
+label = "X"
+group = "face"
+shape = "circle"
+x = 0.655
+y = 0.408
+r = 0.031
+analog = true
+
+[[control]]
+id = "y"
+label = "Y"
+group = "face"
+shape = "circle"
+x = 0.710
+y = 0.323
+r = 0.031
+analog = true
+
+[[control]]
+id = "white"
+label = "White"
+group = "face"
+shape = "pill"
+x = 0.715
+y = 0.615
+r = 0.030
+w = 0.055
+h = 0.054
+analog = true
+
+[[control]]
+id = "black"
+label = "Black"
+group = "face"
+shape = "pill"
+x = 0.785
+y = 0.577
+r = 0.030
+w = 0.055
+h = 0.054
+analog = true
+
+[[control]]
+id = "left_thumb"
+label = "L Thumb"
+group = "left_stick"
+shape = "stick"
+x = 0.290
+y = 0.431
+r = 0.033
+analog = false
+
+[[control]]
+id = "right_thumb"
+label = "R Thumb"
+group = "right_stick"
+shape = "stick"
+x = 0.595
+y = 0.638
+r = 0.033
+analog = false
+
+[[control]]
+id = "left_stick_up"
+label = "L-Stick Up"
+group = "left_stick"
+shape = "stick"
+x = 0.290
+y = 0.362
+r = 0.025
+analog = false
+
+[[control]]
+id = "left_stick_down"
+label = "L-Stick Down"
+group = "left_stick"
+shape = "stick"
+x = 0.290
+y = 0.500
+r = 0.025
+analog = false
+
+[[control]]
+id = "left_stick_left"
+label = "L-Stick Left"
+group = "left_stick"
+shape = "stick"
+x = 0.245
+y = 0.431
+r = 0.025
+analog = false
+
+[[control]]
+id = "left_stick_right"
+label = "L-Stick Right"
+group = "left_stick"
+shape = "stick"
+x = 0.335
+y = 0.431
+r = 0.025
+analog = false
+
+[[control]]
+id = "right_stick_up"
+label = "R-Stick Up"
+group = "right_stick"
+shape = "stick"
+x = 0.595
+y = 0.569
+r = 0.025
+analog = false
+
+[[control]]
+id = "right_stick_down"
+label = "R-Stick Down"
+group = "right_stick"
+shape = "stick"
+x = 0.595
+y = 0.708
+r = 0.025
+analog = false
+
+[[control]]
+id = "right_stick_left"
+label = "R-Stick Left"
+group = "right_stick"
+shape = "stick"
+x = 0.550
+y = 0.638
+r = 0.025
+analog = false
+
+[[control]]
+id = "right_stick_right"
+label = "R-Stick Right"
+group = "right_stick"
+shape = "stick"
+x = 0.640
+y = 0.638
+r = 0.025
+analog = false
+
+[[stick]]
+id = "left"
+label = "Left Stick"
+x_axis = ["left_stick_left", "left_stick_right"]
+y_axis = ["left_stick_down", "left_stick_up"]
+press = "left_thumb"
+x = 0.290
+y = 0.431
+r = 0.060
+gate = "circle"
+
+[[stick]]
+id = "right"
+label = "Right Stick"
+x_axis = ["right_stick_left", "right_stick_right"]
+y_axis = ["right_stick_down", "right_stick_up"]
+press = "right_thumb"
+x = 0.595
+y = 0.638
+r = 0.055
+gate = "circle"

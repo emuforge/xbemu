@@ -17,11 +17,11 @@ xb-core = { path = "../../crates/xb-core" }
 xb-formats = { path = "../../crates/xb-formats" }
 log = "0.4.29"
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
 # MPL-2.0. How a file that the player picked on Android is opened (`opened`): the same as forge-app's.
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
 # MPL-2.0. Shared anti-aliasing mode selection for optional FXAA post-processing.
-forge-extra-aa = { git = "https://github.com/emuforge/forge", rev = "aa763e82de217eb328910a21fc2ad2e3eea65808", optional = true }
+forge-extra-aa = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3", optional = true }
 
 [features]
 default = ["activity", "aa"]

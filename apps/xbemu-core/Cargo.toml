@@ -1,0 +1,24 @@
+[package]
+name = "xbemu-core"
+description = "xbemu as an emuforge core library (emuforge.h)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "xbemu_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+xbemu = { path = "../xbemu", default-features = false, features = ["aa"] }
+xb-core = { path = "../../crates/xb-core" }
+xb-formats = { path = "../../crates/xb-formats" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "110799e6e9c6a8b05a1ca07a2208221e03e758e3" }
