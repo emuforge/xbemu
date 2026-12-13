@@ -1,261 +1,231 @@
 # Development
 
-How to build, run and debug xbemu. Linux x86-64 is the primary host; macOS on
-Apple silicon also builds and runs locally.
+How to build, test, debug, and contribute to xbemu. Player usage, controls, and menu settings are
+in [Using xbemu](using.md); release packaging and CI workflows are in [Releasing](releasing.md).
 
-## Building
+## Building from source
 
-Needed on the host: the Rust toolchain named in `rust-toolchain.toml`,
-a C linker, the development packages `forge-app` links against on Linux
-(`libasound2-dev` and `libudev-dev` on Debian/Ubuntu; `alsa-lib-devel` and
-`systemd-devel` on Fedora/RHEL; `alsa-lib-dev` and `eudev-dev` on Alpine), and
-at run time a Vulkan loader with a Vulkan 1.1+ driver.
+Prerequisites:
 
-```
+- The Rust toolchain pinned in `rust-toolchain.toml` (pure Rust workspace; no C/C++ compiler or
+  CMake is required beyond a standard system linker).
+- On Linux, `forge-app` links ALSA and udev development libraries (`libasound2-dev` and
+  `libudev-dev` on Debian/Ubuntu; `alsa-lib-devel` and `systemd-devel` on Fedora/RHEL;
+  `alsa-lib-dev` and `eudev-dev` on Alpine).
+- At run time, a Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`, or bundled MoltenVK on macOS)
+  and a Vulkan 1.1+ driver.
+
+```sh
 cargo build --release -p xbemu
-./xbemu path/to/game.cci            # builds if needed, then runs
+./xbemu path/to/game.cci                    # builds if needed, then launches
+cargo build --release -p xbemu-core         # dynamic forge-c library (cdylib)
+cargo build --release -p xbemu-lab          # headless compatibility lab
 ```
 
-`../forge/release/build-linux.sh .` (and `LIBC=musl ../forge/release/build-linux.sh .`)
-makes the exact Linux release builds CI publishes inside forge's container
-images, packaged as a tarball, AppImage, lab tarball, and `forge-c` core zip
-(`docs/releasing.md`). It needs Docker or Podman and nothing else.
+Always use `--release` when measuring speed or running real titles. Cargo profiles live in the
+root `Cargo.toml`.
 
-The Rust build profiles are in the root `Cargo.toml`. Use `--release`
-for anything about speed.
+### Containerized Linux and cross-platform builds
 
-## Running
+With a sibling `forge` checkout (`../forge`):
 
-The app is forge-app's (`apps/xbemu/README.md`), and so is its command line:
+- **Linux glibc / musl (Docker or Podman):**
+  ```sh
+  ../forge/release/build-linux.sh .
+  LIBC=musl ../forge/release/build-linux.sh .
+  ```
+- **macOS (Apple silicon, native):**
+  ```sh
+  ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .
+  ```
+- **Android (arm64, with Android SDK/NDK, `aarch64-linux-android` target, and `cargo-ndk`):**
+  ```sh
+  ../forge/tools/android-apk.sh xbemu org.emuforge.xbemu xbemu target/android/xbemu.apk
+  adb install -r target/android/xbemu.apk
+  ```
+  To launch on a device with explicit arguments and a disc placed in app storage
+  (`/sdcard/Android/data/org.emuforge.xbemu/files`, where `log.txt` is also written):
+  ```sh
+  adb shell am start -n org.emuforge.xbemu/org.emuforge.app.ForgeActivity \
+    --esa args '<game>,--log,debug'
+  ```
 
+See [Releasing](releasing.md) for the full artifact matrix and verification scripts.
+
+## Pre-commit checks (`tools/check.sh`)
+
+Before every commit, run `tools/check.sh`. It runs the exact checks CI runs, in order:
+
+```sh
+./tools/check.sh                     # format, clippy, tests, licenses, markdown
+./tools/check.sh format clippy       # subset of checks
 ```
-xbemu <disc image> [--data-dir DIR] [--fullscreen] [--volume N] [--log LEVEL]
-      [--cpu auto|kvm|translator] [--state STATE] [--frames N]
-      [--screenshot-at N] [--screenshot-dir DIR] [--control[=PATH]]
-xbemu --core [--data-dir DIR] [--log LEVEL] [--cpu ...]
+
+The five parts are:
+
+1. `format`: `cargo fmt --all --check`
+2. `clippy`: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+3. `tests`: `cargo test --workspace --locked`
+4. `licenses`: `cargo deny check`
+5. `markdown`: `forge-docs check .` (install once with `cargo install --locked --git https://github.com/emuforge/forge forge-docs`)
+
+When referencing platform-specific items in Rustdoc comments (such as a `cfg(target_os = "macos")`
+module), write them as plain inline code rather than intra-doc links so builds on other platforms
+stay warning-free.
+
+## Test suites and the titles stash
+
+Most unit and integration tests need only the Rust toolchain:
+
+```sh
+cargo test --workspace
+cargo test -p xb-apu --no-default-features  # also test DSP interpreter without x86-64 JIT
 ```
 
-- F1, Escape or a gamepad's Guide button opens and closes the menu. F11,
-  Alt+Enter and a double click switch fullscreen, and F12 saves a screenshot
-  (JPEG) into `--screenshot-dir`, by default `screenshots/` in the data
-  directory.
-- F2 saves a state to the current slot and F4 loads it; F6 and F7 choose
-  the slot (0 to 9). The menu's "Save states" page lists the slots with the
-  picture each was saved at. `--state N` or `--state FILE` starts the title
-  from a savestate instead of from its boot.
-- `--cpu` chooses the CPU backend for one run; the menu's "CPU backend" is
-  the saved choice. Auto takes KVM when `/dev/kvm` is usable and logs why
-  not otherwise.
-- `--frames N` ends the run after N pictures of the title, and
-  `--screenshot-at N` saves a picture after the Nth. For automated runs:
-  `--frames` with a data folder of its own, and forge's `tools/drive.py` to
-  press keys on a hidden screen.
-- Exit status: 0 a normal end, 1 the title did not boot, 2 a usage error,
-  3 the title stopped with an error or ended by itself.
+Three categories of tests require extra host capabilities and print a skip note when absent (this
+is what CI sees, since CI has no game files, no `/dev/kvm`, and no GPU):
 
-### The data directory
+- **Real titles (`titles/`):** Never place commercial game data in the repository. Symlink your own
+  images into `titles/` using the keys in [titles/README.md](../titles/README.md) (or point
+  `XBEMU_TITLES_DIR` at a folder). `xb-testkit` discovers them for:
+  - `cargo test -p xb-kernel --test title_boot -- --nocapture` (headless kernel boot)
+  - `cargo test -p xb-core --test title_session -- --nocapture` (full machine boot, render, pause/resume)
+  - `cargo test -p xb-core --test title_reload -- --nocapture` (same-process multi-title reload and restart)
+  - `cargo test -p xb-core --test title_draws -- --nocapture` (Vulkan rendering verification)
+- **KVM differential oracle:** `xb-cpu-kvm`, `xb-kernel/tests/kvm.rs`, and the cross-backend
+  agreement tests require a usable `/dev/kvm` on Linux x86-64. Every guest-code test runs across
+  backends (`xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp` interpreted and JIT-compiled) and asserts
+  identical final registers, flags, and memory.
+- **Headless Vulkan tests:** `xb-gpu/tests/headless.rs` and `xb-gpu/tests/shared.rs` require a
+  Vulkan 1.1+ device.
 
-`$XDG_DATA_HOME/xbemu` or `~/.local/share/xbemu`, or `--data-dir`:
+Any change touching code covered by those tests must be run locally on a host with the matching
+capability before committing.
 
-| Path | What |
-|---|---|
-| `settings.txt`, `controls.txt` | forge-app's settings and controls, `name = value` lines; written when the menu changes one. `host_performance` (the menu's Performance profile, on by default) asks the host's power profiles service for its performance profile while a title runs: set it to `0` when measuring how a title runs under the host's own power settings. An old app's `settings.txt` is read once, and kept as `settings.before-forge-app.txt` |
-| `eeprom.bin` | the console's EEPROM, made at the first boot |
-| `hdd/PartitionN/` | the hard disk's partitions 1 and 2 as host folders (saves under `Partition1/UDATA/<title id>`) |
-| `hdd/cache/<title id>/` | that title's cache partitions (`Partition3` to `Partition5`) and what is kept of their raw sectors |
-| `cache/` | the renderer's pipeline and shader caches, per title |
-| `screenshots/` | F12's pictures |
-| `states/<game id>/` | forge-app's savestate slots: `slotN.state`, the picture `slotN.bmp`, and `slotN.needs`, the list of files in `files/` the slot needs |
-| `states/<game id>/files/` | the cache partitions' files as the slots were saved with them, each once, named by its hash; a file no slot lists is removed at the next save |
-| `states/<title id>/` | the old app's slots, which are read into the new folder once and left as they are |
+## Diagnostic environment variables and scripted runs
 
-Deleting the directory gives a factory-new console. Automated runs should
-use their own (`--data-dir target/test-data`).
-
-## Environment variables and test hooks
+Use `--data-dir target/test-data` for automated runs so your personal saves and settings stay
+untouched. Environment variables can be passed directly or via `--env NAME=VALUE`:
 
 | Variable | Read by | Effect |
 |---|---|---|
-| `XBEMU_SCRIPT` | `xb-core` | a scripted session, below |
-| `XBEMU_CPU` | `xb-core` | `kvm`: the guest runs under KVM instead of the translator, on Linux x86-64 (to compare; its savestates do not load on the translator, nor the translator's on it). `translator`: the translator, which is the default there |
-| `XBEMU_WAIT_LOOPS` | `xb-core` | `off`: the title's wait loops run as guest code instead of being waited out on the host (to compare) |
-| `XBEMU_CENSUS` | `xb-cpu-kvm`, `xb-kernel` | `1`: INFO lines starting `census:`. Under `cpu`, each second: how often and why the guest left `KVM_RUN`, and for how long. Under `kernel`: about 1,000 samples a second at uneven times, each saying whether `spin.rs` proves a wait there and, if not, the first thing that stopped the proof and its address. A reason is only the first obstacle, and a sample with one may be real work. Then the kernel's own looks: how many, their time, and whether the last proof held, a new one was made or why none (the six most frequent, with addresses). For a proof that holds until a clock reading, each sample also checks that the thread did not leave the loop before then: a line `clock proofs N ... kept K broken B` each second, and a line for each broken one. It changes nothing else; off by default |
-| `XBEMU_WAIT_CLOCK` | `xb-kernel` | `off`: a wait loop that reads the clock (`KeQueryPerformanceCounter` or `RDTSC`) and is proven to change nothing until a reading is no longer waited out on the host until then (to compare); such proofs are still made and, with the census, checked |
-| `XBEMU_FRAME_HOLD` | `xb-core` | `on` or `off`: the frame-latency hold always or never taken, instead of judged (to compare) |
-| `XBEMU_GPU_RAM_COPY` | the renderer | guest RAM copied to the GPU as on a discrete one, not imported (to compare) |
-| `XBEMU_TITLES_DIR` | tests | the titles stash, instead of `titles/` (below) |
-| `XBEMU_TEST_LOG`, `XBEMU_TEST_SECONDS`, `XBEMU_TEST_HDD` | `xb-kernel`'s `tests/title_boot.rs` | its log level, time limit and a hard disk to start from |
-| `XBASED_HLE_*`, `XBASED_GPU` | `xb-gpu` | renderer device selection and debug switches (`crates/xb-gpu/README.md`) |
-| `XBASED_DSP_REC`, `XBASED_APU_STATS` | `xb-apu` | APU debug switches (`crates/xb-apu/README.md`) |
+| `XBEMU_CPU` | `xb-core` | Override backend for one run on Linux x86-64: `translator` (default) or `kvm` (developer oracle; savestates are not interchangeable with the translator) |
+| `XBEMU_SCRIPT` | `xb-core` | Comma-separated `ms:action` input script for port 1 (`a`, `b`, `x`, `y`, `black`, `white`, `lt`, `rt`, `start`, `back`, `up`, `down`, `left`, `right`, `lthumb`, `rthumb`, `plug=N`, `unplug=N`); applies to the first boot of a process |
+| `XBEMU_WAIT_LOOPS` | `xb-core` | `off`: disable host-side wait-loop sleeping and execute spin loops in guest code (for comparison) |
+| `XBEMU_WAIT_CLOCK` | `xb-kernel` | `off`: disable host-side sleeping for clock-reading wait loops while still running proofs |
+| `XBEMU_CENSUS` | `xb-cpu-kvm`, `xb-kernel` | `1`: emit per-second `census:` INFO summaries of KVM exits and wait-loop proof outcomes (`spin.rs`) |
+| `XBEMU_FRAME_HOLD` | `xb-core` | `on` or `off`: force or disable the frame-latency hold (for comparison) |
+| `XBEMU_GPU_RAM_COPY` | `xb-gpu` | Force host-staged RAM copies instead of `VK_EXT_external_memory_host` zero-copy import |
+| `XBEMU_TITLES_DIR` | `xb-testkit` | Override `titles/` stash directory |
+| `XBEMU_TEST_LOG`, `XBEMU_TEST_SECONDS`, `XBEMU_TEST_HDD` | `xb-kernel` (`title_boot`) | Log level, time limit, and starting HDD directory for kernel boot tests |
+| `XBASED_GPU` | `xb-gpu` | Select the `N`th Vulkan physical device |
+| `XBASED_HLE_CAPS`, `XBASED_HLE_QUIRKS`, `XBASED_HLE_GPL` | `xb-gpu` | Override detected Vulkan capabilities/quirks or disable GPL (`0`) |
+| `XBASED_DSP_REC`, `XBASED_APU_STATS` | `xb-apu` | Toggle the DSP56300 x86-64 JIT (`0` disables) or enable APU statistics logging |
 
-### `XBEMU_SCRIPT`
+Example scripted run capturing a screenshot after 1,500 frames and exiting at 2,000 frames:
 
-A list of `milliseconds:action` steps separated by commas; the time counts
-from the first `Core::step` (about when the window opens). The script is the
-process's first boot's: a title booted after it in the same process (the
-menu's Reset game) runs without one.
-
-| Action | Effect |
-|---|---|
-| `a` `b` `x` `y` `black` `white` `lt` `rt` `start` `back` `up` `down` `left` `right` `lthumb` `rthumb` | the button held on port 1 for 120 ms |
-| `plug=N` `unplug=N` | a controller plugged into port N (1 to 4), or pulled |
-
-Presses are added to what the app gives for port 1. The menu, screenshots,
-savestates and the end of a run are the app's: its keys, `--frames`,
-`--screenshot-at` and `--state`. An example for Halo (the title's own menu is
-up about 20 seconds after boot), into the campaign with a picture after 1,500
-of its pictures:
-
-```
-XBEMU_SCRIPT='21000:a,23500:a,26500:a,29500:a,32500:a' \
-  target/release/xbemu game.cci --data-dir /tmp/xbemu-data --screenshot-at 1500 --frames 2000
+```sh
+XBEMU_SCRIPT='21000:a,23500:a,26500:a' \
+  target/release/xbemu game.cci --data-dir target/test-data \
+  --screenshot-at 1500 --frames 2000
 ```
 
-## Reading a session's log
+For end-to-end GUI testing on a hidden screen (menus, hotkeys, savestates, `--control`, `--core`),
+use forge's `tools/drive.py` as described in the harness's `test-app` playbook.
 
-`--log info` (the default) has what a player may need: the title and its CPU
-backend, controllers, saved states and pictures, why the title ended, and
-what failed.
+## Reading logs
 
-`--log debug`, which the lab records, tells the story: the disc, the CPU
-backend and why, the kernel's stage lines (`stage S0 xbe loaded`, `S1 entry`,
-`S2 first kernel call`), file opens (`fs: open ...`), failed calls (`ktrace:
-...`), the renderer's lines (`gpu: hle-...`), USB enumeration (`usb: hub:
-address 1`, `gamepad: address 2`), and every five seconds the machine's
-statistics:
+Log targets are short crate names: `disc`, `fs`, `cpu`, `mem`, `kernel`, `usb`, `dev`, `gpu`,
+`apu`, `core`, `app`.
 
-```
-core: per s: 30.0 flips, 30.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 33 page faults
-  (3 first writes, 30 stale, 0 the title's), 48011 audio frames, 5 APU interrupt acks, 0 mailbox waits,
-  61 USB register reads | holds 0 (...) | guest CPU thread 100% of a host core | irq pending 0000,
-  guest time 25.0 s
-```
+- `--log info` (default): player-facing events (booted title, CPU backend, controllers, savestates,
+  screenshots, exit reason, fatal errors).
+- `--log debug` (recorded by `xbemu-lab`): boot stages (`stage S0 xbe loaded`, `S1 entry`, `S2 first
+  kernel call`), file opens (`fs: open ...`), failed kernel calls (`ktrace: ...`), renderer lines
+  (`gpu: hle-...`), USB enumeration (`usb: hub: ...`, `gamepad: ...`), the first 400 MMIO accesses,
+  and a 5-second machine statistics line:
+  ```text
+  core: per s: 30.0 flips, 30.0 presents, 698 traps, 2064 cpu exits, 2209 mmio, 33 page faults
+    (3 first writes, 30 stale, 0 the title's), 48011 audio frames, 5 APU interrupt acks,
+    0 mailbox waits, 61 USB register reads | holds 0 (...) | guest CPU thread 100% of a host core |
+    irq pending 0000, guest time 25.0 s
+  ```
+  - *flips* / *presents*: title swaps vs frames consumed by the front end.
+  - *traps* / *cpu exits*: kernel calls + return sentinels vs all `Cpu::run` exits.
+  - *page faults*: split into write-tracking *first writes*, *stale* readback faults, and *the
+    title's* own exceptions.
+  - *audio frames*: should stay near 48,000/s while running; *mailbox waits* counts DirectSound
+    GP-DSP fixup traps.
+  - *holds*: time the guest CPU waited on the GPU and excluded from guest time.
+- `--log trace`: logs every individual kernel call. Fatal guest conditions emit a full register,
+  call-history, and thread dump at `ERROR`.
 
-- *flips*: frames the title showed. *presents*: pictures the app took of
-  them.
-- *traps*: kernel calls plus the kernel's return sentinels. *cpu exits*:
-  every return of `Cpu::run` (traps, kicks, halts).
-- *mmio*: device register accesses. *page faults*: guest faults handed to
-  the machine; *first writes* and *stale* are write tracking's (the tracker
-  also counts first writes the kernel makes on the guest's behalf, so that
-  figure can exceed the faults); *the title's* were raised as its own
-  exceptions.
-- *audio frames* must stay at 48,000 while the title runs. *APU interrupt
-  acks* are the title's handler clearing causes; *mailbox waits* the
-  DirectSound fixup's calls.
-- *holds*: waits of the guest CPU for the renderer, and the time kept out of
-  guest time. *irq pending*: lines asserted at that moment (bit n: IRQ n).
+### Comparing against the reference (xbased)
 
-It also has each crate's mechanism and the first 400 register accesses.
-`--log trace` adds every kernel call. A fatal guest condition prints the
-kernel's report (reason, registers, recent calls, every thread) at ERROR.
+When investigating a behavioral discrepancy, logs can be compared directly against xbased 1.2.5+
+(built separately from its own source):
 
-## The reference
-
-xbased 1.2.5 boots the same games and logs the same events, so a stall or a
-difference is found by comparing logs, not by guessing. It is not in this
-repository; build it from its own source with its diagnostics on. It opens a
-window and uses its own data folder, so keep runs short. How its lines map
-to ours:
-
-| Reference | xbemu |
+| Reference (xbased) | xbemu (`--log debug`) |
 |---|---|
 | `xbased-native-frontier: stage S0/S1`, `xbased-ktrace:` | `kernel: stage ...`, `kernel: ktrace: ...` |
 | `xbased-native-io: open ...` | `fs: open ...` |
-| `xbased-native-mmio: nv2a r+000000 -> ... (4)` (first 400) | `core: mmio: nv2a r+000000 -> ... (4)` at DEBUG |
-| `xbased-native-usb:` | `usb:` |
-| `xbased-apu:` | `apu:` |
-| `xbased-hle-*:` | `gpu: hle-*:` |
+| `xbased-native-mmio: nv2a r+000000 -> ... (4)` | `core: mmio: nv2a r+000000 -> ... (4)` |
+| `xbased-native-usb:` / `xbased-apu:` / `xbased-hle-*:` | `usb:` / `apu:` / `gpu: hle-*:` |
 | `xbased-native-stats: per s: kcalls N ... mmio N` | `core: per s: ... traps ... mmio` |
-| `xbased-hle-fps: 30.0 fps` | `gpu: hle-fps: 30.0 fps` |
 
-## Tests and the titles stash
+## The compatibility lab (`xbemu-lab`)
 
-```
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+`apps/xbemu-lab` runs titles headlessly without a window: either unattended across a collection or
+driven live on Unix ([apps/xbemu-lab/README.md](../apps/xbemu-lab/README.md)). Working outputs live
+under `local/lab/` (git-ignored, never published).
 
-Before a commit, `tools/check.sh` runs everything CI checks, in its order:
-those three (formatting as `--check`), `cargo deny check` and
-`forge-docs check .`. With names, it runs only those parts, as CI does:
-`tools/check.sh format clippy`. The rustdoc is not checked. A doc link
-to an item that exists on one platform only, such as a `cfg(target_os =
-"macos")` module, is broken on the others: name it
-in plain code (`` `macos` ``) rather than as a link. Most tests
-need nothing but the toolchain. Some need more and say so in a printed note
-when they pass without checking anything:
+The standard fix loop is:
 
-- **A real title.** No game data is in the repository. Link your own images
-  into `titles/` under the keys `titles/README.md` lists
-  (`ln -s /path/to/image.cci titles/halo-ce.cci`) and the same `cargo test`
-  boots them: `xb-kernel`'s `tests/title_boot.rs`, and `xb-core`'s
-  `tests/title_session.rs` and `tests/title_draws.rs`, which also need a
-  Vulkan device. None opens a window.
-- **KVM.** The KVM backend's tests and the cross-checks between the two CPU
-  backends need a usable `/dev/kvm`.
-- **Vulkan.** The renderer's headless tests need a Vulkan 1.1 device.
+1. Run a sweep or targeted set in `xbemu-lab`.
+2. Group failures by root cause (missing kernel export, I/O path edge case, page-table or thread
+   scheduling bug, GPU barrier/format defect).
+3. Fix the general hardware or kernel cause and add a unit or cross-backend test that fails without
+   the fix.
+4. Re-verify the affected titles and a sample of previously passing titles.
+5. Publish packed results (`xbemu-lab pack`) via pull request to
+   [xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility).
 
-CI has no game data and no GPU, so a change to what those tests cover has
-to be run locally before it is done.
-
-## The compatibility lab
-
-`xbemu-lab` runs titles without a window: a whole collection unattended, or
-one title driven live by an agent or a person
-([its guide](https://github.com/emuforge/xbemu/tree/main/apps/xbemu-lab)).
-Use it to find the causes that stop the most titles and to check a fix
-against them. What it keeps is in `local/lab`, which git ignores and which is
-never published.
-
-Its results go to the
-[xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility)
-repository, a submodule at `compatibility/`. Nothing in the build needs it:
-
-```
-git submodule update --init compatibility            # the commit recorded here
-git submodule update --init --remote compatibility   # the latest of its main
-```
-
-Git records one commit of a submodule. `branch = main` in `.gitmodules` is
-what `--remote` follows; the recorded commit changes only when a commit here
-changes it, which no result needs.
-
-## The Android app
-
-The app is a library (`apps/xbemu/src/lib.rs`), which forge's activity runs on Android, and which a front end with several cores links (`CORE`, without the `activity` feature). Every pre-release has the APK (`xbemu-<commit>-arm64-android.apk`), signed with emuforge's key for apps installed by hand. To build it, with the Android SDK, its NDK, the `aarch64-linux-android` target and `cargo-ndk`:
+`compatibility/` is an optional git submodule pointing at `xbemu-compatibility`; nothing in the
+build requires it:
 
 ```sh
-../forge/tools/android-apk.sh xbemu org.emuforge.xbemu xbemu target/android/xbemu.apk
-adb install -r target/android/xbemu.apk
+git submodule update --init compatibility
+git submodule update --init --remote compatibility
 ```
 
-Started from its icon, it asks for a game with the system's file picker, and reads only that file. `adb shell am start -n org.emuforge.xbemu/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'` starts it with a game in its own folder on the phone (`/sdcard/Android/data/org.emuforge.xbemu/files`, where `log.txt` is too). The icon is `packaging/android`, which `../forge/tools/android-icon.sh assets/logo/xbemu-icon.svg` makes from the logo.
+## Contributing changes cleanly
 
-Android lets an app read a picked file only through the picker, so xbemu opens its disc images as forge-app opens games (`xb_formats::block::set_opener` with forge-disc's `opened::open`). A split CCI opens from the picker only as one part: the parts beside it are not the app's to read.
+Key repository rules (see [AGENTS.md](../AGENTS.md) for the complete list):
 
-## The documentation
+- **Respect crate layers:** L0 (`xb-types`, `xb-formats`, `xb-testkit`) -> L1 (`xb-cpu`, `xb-mem`,
+  `xb-fs`) -> L2 (`xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp`, `xb-kernel`, `xb-devices`, `xb-gpu`,
+  `xb-apu`) -> L3 (`xb-core`) -> `apps/*`. Peer crates communicate through traits implemented by
+  `xb-core`.
+- **Keep `unsafe` contained:** Only `xb-mem`, `xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp`
+  (`src/jit/`), `xb-gpu`, `xb-apu`, and `xb-core` allow `unsafe`, with a `// SAFETY:` comment on
+  every block. No vendored C or C++ code may be added.
+- **Adding a kernel export:** Implement it in the relevant `xb-kernel` module (`ke`, `mm`, `ps`,
+  `ob`, `ex`, `io`, `rtl`, `xc`), wire it into `exports.rs`, update
+  [Kernel exports](hw/kernel-exports.md) (and `crates/xb-kernel/STUBS.md` if replacing a stand-in),
+  and add a unit or KVM guest-code test.
+- **Keep savestates backward-compatible:** Never change an existing section's layout in place; bump
+  the section version (or `xb_kernel::STATE_LAYOUT` for guest-memory layout changes) and keep the
+  old reader passing `the_saved_layout_of_...` tests ([Savestates](savestates.md)).
+- **Update docs with code:** Any change to architecture, hardware behavior, settings, or
+  performance mechanisms updates the matching page in `docs/` in the same commit.
 
-<https://emuforge.org/emulators/xbemu/docs/> is this `docs/` folder. Only
-the Markdown is here: emuforge.org makes the pages, hourly. A new page is
-added to `docs/SUMMARY.md`. A page starts with its one `#` heading and has no
-HTML, and its links to other files are relative. To check them:
+## Developer reference (Rustdoc)
 
-```
-cargo install --locked --git https://github.com/emuforge/forge forge-docs   # once
-forge-docs check .
-```
+Rustdoc is not published on emuforge.org; build it locally including private items with:
 
-### The developer reference
-
-The rustdoc of every crate in the workspace, private items included, is not
-published. To build it:
-
-```
+```sh
 cargo doc --workspace --no-deps --document-private-items --locked
 ```
 
-It is in `target/doc`, and `xb_core/index.html` there is the way in: it is
-the one API a front end uses. Each crate's `README.md` in the repository says
-what the crate owns and its invariants.
+Open `target/doc/xb_core/index.html` as the entry point to the machine API. Each crate's `README.md`
+documents what that crate owns, its invariants, and its `unsafe` boundary.

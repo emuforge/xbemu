@@ -1,0 +1,135 @@
+# Performance
+
+xbemu aims for full speed on modest hardware without game-specific hacks or loss of accuracy. Every
+optimization below is part of the standard pure-Rust build and preserves guest-visible behavior.
+
+## Summary of optimizations
+
+| Subsystem | Optimization | Why output stays identical |
+|---|---|---|
+| `xb-cpu-x64` | Zero-base guest memory on Linux (`base = 0` when available) | Eliminates segment-base offset additions on guest memory operands while keeping identical 32-bit address wrapping and page protections |
+| `xb-cpu-x64` | Branchless fault-based kick polling | Uses a guard page flipped on `Kicker::kick` rather than a per-block conditional branch; guest state is captured at the exact block boundary |
+| `xb-cpu-x64` | Inline scaled hardware `RDTSC` | Reads host invariant TSC and scales inline without spilling XMM registers or exiting to Rust, matching `GuestClock` frequency |
+| `xb-cpu-x64` | Deferred x87/SSE `FXSAVE` / `FXRSTOR` and skipped redundant `WRGSBASE` / `LDMXCSR` | Host FPU/SSE state stays live across exits that stay on the same guest thread; `FXSAVE`/`FXRSTOR` runs only on thread switch or savestate |
+| `xb-cpu-x64` | Direct MMIO site caching and shadow call stack | Repeated accesses from a known MMIO instruction bypass host signal faults; shadow stack validates the guest return address before returning |
+| `xb-cpu-interp` | Hot-block AArch64 JIT (NEON MMX/SSE, common x87, block chaining) | Every compiled instruction matches the portable interpreter's semantics (including x87 NaN selection rules) and falls back to Rust handlers for unhandled forms |
+| `xb-kernel` | Guest-code fast paths for 20 hot exports (`src/fast.rs`) | Critical sections, IRQL changes, and interlocked ops run in guest x86 code for the uncontended case and jump to `TRAP_VA + ordinal` on contention or pending DPCs |
+| `xb-kernel` | Inductive wait-loop prover (`src/spin.rs`) with proof caching and clock-cache induction | Proves symbolically/by bounded interpretation that a spin loop cannot alter visible state until an interrupt, another thread, or a clock deadline; materializes write-only clock stores on wakeup |
+| `xb-kernel` | Adaptive clock ticks and `O(1)` export table lookup | `xb-clock` sleeps longer when the guest is idle or in a proven wait; export dispatch indexes directly by ordinal instead of searching |
+| `xb-mem` | Lock-free PTE reads, coalesced sequential write faults, batched `set_dirty` | Reduces mutex contention and page-fault syscalls when a guest writes consecutive pages, while still calling `first_write` before any clean page opens |
+| `xb-gpu` | Command-ring pipeline lookahead and uber-shader GPL prewarming | Inspects queued `HleCmd` draws ahead of execution to kick async pipeline compiles early; prewarms uber SPIR-V and GPL libraries at startup so draws never stall waiting on shader compiles |
+| `xb-gpu` | Direct index uploads, cached texture stages/vertex declarations, reused prefetch/staging buffers, AVX2 YUV and specialized unswizzle | Removes redundant per-draw allocations, hashing, and conversions without altering rendered pixels or memory layouts |
+| `xb-gpu` | Zero-copy guest RAM import (`VK_EXT_external_memory_host`) on supported iGPUs and cross-API FD sharing | Eliminates host-to-GPU buffer copies and GPU-to-host display readbacks when hardware supports external memory |
+| `xb-apu` | Motorola DSP56300 x86-64 JIT recompiler (GP only) with bit-branching, `LogicSr` chaining, and zero-copy DSP DMA | Compiles GP DSP blocks to native x86-64 operating directly on `DspCore`, matching the interpreter instruction-for-instruction; EP stays interpreted because titles rewrite EP P-RAM every frame |
+| `xb-apu` | AVX2/FMA voice processor kernels, vectorized non-HRTF gain, inline VP fast path | Computes identical sample mixing, filtering, and resampling in SIMD registers |
+
+## Key mechanisms in detail
+
+### Inductive wait-loop proving (`xb-kernel/src/spin.rs`)
+
+Xbox titles frequently wait for vblank, a worker thread, or a performance-counter deadline by
+spinning in tight user-mode loops. Running those spins natively consumes a full host CPU core while
+accomplishing nothing.
+
+When a guest thread is preempted by the 1 ms clock tick, `prove_wait_loop` runs a bounded
+side-effect-tracking interpreter from the stopped state:
+
+- If execution returns to the same `eip`, registers, and flags without modifying memory visible
+  outside the loop's scratch stack, nothing on a single-CPU console can break the loop except an
+  interrupt, another thread, or a device.
+- If the loop reads the clock (`KeQueryPerformanceCounter` or `RDTSC`) and computes a monotonic
+  exit condition (including loops that write the latest clock sample to a scratch/cache variable),
+  the prover computes the target wakeup deadline, sleeps on the host until then (or an earlier
+  interrupt), and materializes any deferred write-only clock stores before resuming.
+- Proofs are cached by `(eip, context)` and invalidated on any write or mismatch; expensive walk
+  misses (such as loops touching more than 32 outside bytes) bail early with cost-proportional
+  backoff so real CPU work pays near-zero prover overhead.
+- Diagnostic toggles: `XBEMU_WAIT_LOOPS=off` disables host sleeping for all wait loops,
+  `XBEMU_WAIT_CLOCK=off` disables sleeping for clock loops while still checking proofs, and
+  `XBEMU_CENSUS=1` logs per-second proof hit/miss counts and checks that clock proofs never break.
+
+### x86-64 translator fast paths (`xb-cpu-x64`)
+
+- **Zero-base guest memory:** When Linux allows mapping the 4 GiB guest reservation starting at
+  address `0` (or at a fixed 4 GiB-aligned base via `R8`/`GS`), translated instructions address
+  guest memory directly without extra base-register arithmetic.
+- **Fault-based kick polling:** Instead of emitting a memory load + branch to check `kicked` on
+  every block edge, translated loops probe a dedicated host page; `Kicker::kick` marks that page
+  inaccessible so the next poll traps into the signal handler and exits cleanly at a block
+  boundary.
+- **Deferred FPU/SSE context switching:** Because `xb-cpu-x64` runs on one host thread, x87/SSE
+  registers stay live in hardware across kernel calls and MMIO exits for the same guest thread,
+  saving `FXSAVE`/`FNINIT`/`FXRSTOR` overhead until a context switch or savestate actually needs
+  them.
+
+### Vulkan pipeline lookahead and GPL (`xb-gpu`)
+
+Stutter from on-demand Vulkan pipeline compilation is attacked at three layers:
+
+1. **Startup prewarming:** Uber-shader SPIR-V modules and `VK_EXT_graphics_pipeline_library`
+   sub-libraries are prewarmed at boot, and previously recorded title pipeline recipes under
+   `cache/hle_pipelines/` compile in parallel across scaled worker threads.
+2. **Command-ring lookahead:** While `hle.render` processes earlier commands, it scans ahead in the
+   SPSC ring and dispatches async compilations for upcoming pipeline keys before those draws reach
+   the front of the queue.
+3. **Hybrid uber-shader fallback:** If a specialized pipeline is still compiling when a draw arrives,
+   `PipeMode::Hybrid` draws immediately with an uber-shader stand-in rather than stalling the render
+   thread.
+
+### Pure-Rust DSP56300 JIT and SIMD voice processor (`xb-apu`)
+
+- The Global Processor (GP) runs a title's effects program every 32-sample audio frame (1,500 Hz).
+  With the `dsp-recompiler` feature (on by default on x86-64), `src/dsp/rec.rs` compiles GP blocks
+  to native x86-64 using a self-contained safe-Rust encoder (`src/dsp/x64.rs`), caching 56-bit
+  accumulators `A` and `B` in `r12`/`r13`, eliminating dead flags, chaining `LogicSr` mode
+  switches, and executing hardware `DO`/`JSR`/`RTS` inline.
+- The Encode Processor (EP) runs on the interpreter because titles frequently rewrite EP P-RAM
+  every frame, making JIT compilation overhead counterproductive there.
+- Voice mixing uses AVX2/FMA kernels on x86-64 hosts that support them, falling back transparently
+  to portable Rust on other targets.
+
+## How equivalence is verified
+
+- **CPU backends:** `cargo test -p xb-cpu-x64`, `cargo test -p xb-cpu-interp`, and
+  `cargo test -p xb-cpu-kvm` run identical instruction snippets across backends (including
+  interpreted vs AArch64-JIT and translator vs KVM when `/dev/kvm` is available) and require
+  bit-identical registers, flags, and memory.
+- **DSP56300 JIT vs interpreter:** `cargo test -p xb-apu` runs the DSP recompiler differential
+  self-test against the interpreter; `cargo test -p xb-apu --no-default-features` verifies the
+  pure-interpreter build.
+- **Wait-loop prover verification:** Running titles with `XBEMU_CENSUS=1` actively verifies that
+  clock-loop proofs hold until their predicted wakeup and logs any broken proof as an error;
+  `XBEMU_WAIT_LOOPS=off` provides an immediate A/B baseline.
+- **GPU output verification:** `cargo test -p xb-gpu` checks swizzle/unswizzle, VSH CPU execution,
+  GLSL/SPIR-V generation, write barriers, and headless Vulkan/FXAA/gamma pixel outputs.
+
+## Measuring and profiling locally
+
+xbemu does not yet have an automated CI speed-benchmark gate ([Status](status.md#commandments-not-kept-yet)).
+Because the Xbox runs asynchronously across multiple threads (`guest-cpu`, `hle-pb`, `hle.render`,
+`hle.timeline`, `apu.frame`), profiling differs from deterministic frame-stepped cores:
+
+1. **Build `--release`:** `cargo build --release -p xbemu -p xbemu-lab`.
+2. **Keep host power settings consistent:** leave `Performance profile` on, or set
+   `host_performance = 0` in `settings.txt` to test under the host's default governor.
+3. **Profile real gameplay scenes, not intro videos:** Most Xbox discs begin with ~30 seconds of
+   Bink intro video. Use `xbemu-lab serve` and `xbemu-lab ask` to drive past menus once and save a
+   reproducible gameplay checkpoint (`save gameplay`), then reload that checkpoint across builds
+   with `perf record -F 250 -p <pid>` and inspect per-thread CPU breakdown:
+   ```sh
+   perf report -i profile.perf.data --stdio --sort comm --no-children -n
+   perf report -i profile.perf.data --stdio --comms=guest-cpu --no-children
+   perf report -i profile.perf.data --stdio --comms=hle-pb --no-children
+   perf report -i profile.perf.data --stdio --comms=hle.render --no-children
+   perf report -i profile.perf.data --stdio --comms=apu.frame --no-children
+   ```
+4. **Correlate with engine counters:** Run with `--log debug --data-dir target/bench-data` and read
+   the 5-second `core: per s:` summary lines (`flips`, `presents`, `traps`, `cpu exits`, `mmio`,
+   `page faults`, `holds`, `guest CPU thread %`).
+5. **Isolate subsystems with diagnostic switches:** Toggle `XBEMU_WAIT_LOOPS=off`,
+   `XBEMU_WAIT_CLOCK=off`, `XBEMU_CENSUS=1`, `XBASED_DSP_REC=0`, `XBEMU_GPU_RAM_COPY=1`, or
+   `XBEMU_CPU=kvm` on the same commit and machine.
+
+**What local measurements do not show:** Results on one CPU/GPU driver pair do not predict
+performance on integrated vs discrete GPUs, Linux vs Windows/macOS (MoltenVK + AArch64 JIT), or
+scenes not exercised by a short run.

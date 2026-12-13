@@ -1,154 +1,84 @@
 # Status
 
-What works today and what does not. `ROADMAP.md` says where the project is
-going.
+What is implemented today and what is not. [Roadmap](../ROADMAP.md) describes upcoming work. What
+individual games do belongs in the
+[compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
-xbemu is early. Linux x86-64 is the first platform; macOS on Apple silicon
-builds and runs a title through MoltenVK, not yet at full speed everywhere.
-What titles do
-on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
+## The console
 
-## What works
+| Subsystem | Crate | State |
+|---|---|---|
+| Disc and executable formats | `crates/xb-formats` | Implemented: CCI (single and split sets), XISO, raw XGD1/2/3 images, XDVDFS, and XBE parsing/decryption |
+| Guest RAM and write tracking | `crates/xb-mem` | Implemented: 64/128 MiB shared physical RAM, 4 GiB software page table, relocation allocator, and synchronous per-page `WriteTracker` with coalesced write faults and batched dirty marking |
+| CPU: x86-64 translator | `crates/xb-cpu-x64` | Implemented: default backend on Linux x86-64; zero-base guest memory, fault-based kick polling, inline scaled RDTSC, deferred FXSAVE, direct MMIO site patching |
+| CPU: interpreter and AArch64 JIT | `crates/xb-cpu-interp` | Implemented: default backend on Linux arm64, macOS arm64, Android arm64, and Windows x86-64; AArch64 JIT compiles hot blocks (including NEON MMX/SSE and common x87 forms); slower than the x86-64 translator on heavy scenes |
+| CPU: KVM backend | `crates/xb-cpu-kvm` | Implemented: Linux x86-64 developer option (`XBEMU_CPU=kvm`) and cross-check oracle; savestates are not interchangeable with the translator |
+| HLE kernel (`xboxkrnl.exe`) | `crates/xb-kernel` | Implemented: 219 function exports (20 with guest-code fast paths), 34 data exports, 36 stand-ins (`STUBS.md`), 82 unimplemented (stop with a diagnostic); scheduler, SEH, virtual/contiguous/pool memory, EEPROM, crypto, `XLaunchNewImage` warm restarts, inductive wait-loop prover |
+| Storage and I/O namespace | `crates/xb-fs` | Implemented: `\Device\CdRom0`, `\Device\Harddisk0\Partition0..9`, per-title cache partitions (`Partition3..5`), case-preserving host path mapping, async I/O workers |
+| NV2A GPU (pure Rust) | `crates/xb-gpu` | Implemented: register front end, vblank/PTIMER timing, push-buffer/Kelvin decoder, fixed-function/VSH/PSH GLSL 4.50 generators, pure-Rust GLSL-to-SPIR-V compiler, `ash` Vulkan 1.1+ renderer (1x to 4x scale, optional FXAA, forced anisotropy, GPL/async pipeline caching, UMA/external-memory import on supported GPUs, cross-API FD sharing) |
+| MCPX APU (pure Rust) | `crates/xb-apu` | Implemented: device registers, 256-voice VP (ADPCM-XQ, 8-point Lagrange resampling, SVF/ParaEQ/I3DL2/HRTF, AVX2/FMA kernels), Motorola DSP56300 GP/EP cores with x86-64 JIT recompiler (GP), scatter-gather DMA, 48 kHz stereo and 5.1 output |
+| USB, XID, and small devices | `crates/xb-devices` | Implemented: OpenHCI 1.0 controller, 4-port root hub, XID gamepad with analog buttons and dual rumble, ACPI/GPIO ports, AC'97 codec interface, nvnet NIC stub (link down) |
+| Machine and savestates | `crates/xb-core` | Implemented: unified `Core` API, multi-title same-process reload, `XLaunchNewImage` restarts, LZ4-compressed versioned `forge-state` savestates with cache-partition deduplication |
 
-| Area | State |
-|---|---|
-| Disc images | CCI (single files and split sets), XISO and raw images; XDVDFS; XBE executables |
-| CPU: x86-64 translator | working; the backend on x86-64 Linux. A device register an instruction keeps using is reached without a host fault after its first access |
-| CPU: KVM backend | working; a developer option (`XBEMU_CPU=kvm`). Its savestates do not load on the translator |
-| CPU: interpreter | working; the backend of hosts without the other two (macOS on Apple silicon), where hot blocks are compiled to AArch64 code. Slower than the other backends: a title's heavier scenes do not reach full speed |
-| Kernel (HLE) | 219 exports implemented, 36 stand-ins, 82 unimplemented, which stop the guest with a clear message (`docs/hw/kernel-exports.md`) |
-| GPU | pure-Rust NV2A register front end, push-buffer decoder, shader compiler, and Vulkan renderer (`ash`); render scale up to 4x. On macOS through MoltenVK, which lacks point-mode polygons, sampler LOD bias and wide lines |
-| Audio | pure-Rust MCPX APU (voice processor and DSP56300 with x86-64 JIT), 48 kHz stereo output |
-| App | forge-app's, as in every emuforge emulator: window, menu, keys, gamepads, sound, slots and screenshots (`apps/xbemu/README.md`). Pictures are shared with its OpenGL without a copy where both are on one GPU and driver, and go through memory otherwise |
-| Input | up to four gamepads through `gilrs`, with pressure for the analog buttons and both rumble motors; the keyboard plays port 1. The mapping is changed on the menu's Controls page |
-| Menu | Guide button, F1 or Escape; stops the title; settings are saved |
-| Programs and front ends | forge-app's `--control` (a Unix socket for scripts, beside the window and the menu) and `--core` (a front end loads titles and controls them on standard input and output, with no menu). The calls xbemu answers and those it refuses are in `apps/xbemu/README.md` |
-| Savestates | ten slots a title, with pictures; the hard disk files they need are kept once beside them. A title can start from one (`--state`). The old app's settings and slots are read into forge-app's files once (`apps/xbemu/src/migrate.rs`) |
-| Restarts | a title restarts into another of its executables, or its own, in the same process (`XLaunchNewImage`), with its launch data, the memory it keeps and what else it left in RAM |
-| Disc speed | console speed or fast loading, switchable while a title runs. A read that goes to a drive makes its thread wait at either speed: fast loading leaves out the transfer's time |
-| Compatibility lab | titles run without a window, a whole collection unattended or one driven live, and made into published results (`apps/xbemu-lab/README.md`). Replaying a recorded route is experimental. Live sessions need a Unix host |
-| Host power | on Linux the host's power profiles service is asked to hold its performance profile while a title runs, and given it back at exit; the menu's Performance profile (`host_performance = 0` in `settings.txt`) leaves the host as it is set |
+## The apps
 
-## Titles
-
-[emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/) has each
-title's newest result, with pictures, and
-[what stops titles](https://emuforge.org/emulators/xbemu/compatibility/problems/).
-These results are automatic: they say that a title shows a picture and keeps
-running, and not how well it plays. Titles that people have watched:
-
-| Title | State |
-|---|---|
-| Halo: Combat Evolved | in game at full speed |
-| Fuzion Frenzy | in game, close to full speed |
-| Tiger Woods PGA Tour 2004 | in game at full speed |
-| Morrowind | works, with its restart and savestates |
-| Test Drive | works, with its restart and rumble |
-| Pure Pinball | works |
-| FIFA Soccer 2005 | matches run fine; the menus' graphics are drawn, seen in pictures only |
-| Dr. Muto, NHL 2K6, NHL 2K7, Tiger Woods PGA Tour 06 and 07, X2: Wolverine's Revenge | run fine |
-
-Known problems with titles:
-
-| Title | Problem |
-|---|---|
-| The Hobbit | crashes at times, about 20 seconds in. The crash is in its USB library, as it sends many rumble commands at once |
-| ESPN NFL Football | at times it stops drawing new frames in its first 30 seconds, most often in its opening videos. The first build that was swept (8c12a73) does it too |
-| Phantasy Star Online Episode I & II | skipped for now, as it is of little use without Xbox Live. After its title screen it starts the dashboard's updater, which crashes. No dashboard is installed |
-| NBA Live 07 | always loads at the console's disc speed. With fast loading it runs out of its own memory and stops |
-| Crash Tag Team Racing | is always told that the console's widescreen setting is off: its own 16:9 mode cuts off the top and the bottom of the picture, its button prompts too |
-
-## Limitations
-
-- Pad input is read while the window is unfocused.
-- Widescreen applies when the console is turned on again (the menu's Reset
-  game); the other settings apply while a title runs.
-- A title that does nothing but restart is ended: after eight restarts in a
-  row that each come within three seconds and without a picture, the next one
-  ends the session. One that shows pictures is left to go on.
-- Titles boot one after another in one process, and the menu's Reset boots the
-  disc again in it. A disc that needs another amount of RAM than the first one
-  booted in the process (a debug kit's 128 MiB after a retail title's 64, or
-  the other way round), or another GPU device, needs a new process: the
-  renderer is made once in a process. When a title restarts into another of
-  its executables, the amount of RAM stays the first executable's.
-- A title that changes the processor's own tables (its page directory or its
-  interrupt table) has no savestates, as they do not hold the tables: Fable,
-  Fable: The Lost Chapters, Hitman 2 and Xbox Music Mixer. With the translator
-  and the interpreter, a page fault handler of its own runs, but not one that
-  it has for another vector, and its view of the tables at `0xC0000000` is
-  empty. The interpreter is slow for both Fables without its code generator,
-  which has not been run with these titles.
-- Xbox Music Mixer has code to run in ring 3. With KVM a thread's ring is not
-  kept when another thread runs, and choosing a song ends the session there
-  (a triple fault). The translator and the interpreter stop the title there.
-  Its menus do not go there.
-- A savestate holds the title's cache partitions but not its saved games
-  nor the console's stored settings. It names the executable it is of, which is
-  booted first when another one runs; all of a disc's are kept under the title
-  that the disc boots into. A state from a build that laid the
-  console's memory out differently is refused with a message.
-- The guest RAM import into Vulkan is used on Intel integrated GPUs only;
-  other GPUs take a copy.
-- Audio devices that are not 48 kHz stereo are untested, as is X11 (Wayland
-  is what is used day to day).
-
-## Not supported yet
-
-- Platforms other than Linux (x86-64 and arm64, glibc and musl), Windows x86-64, macOS (Apple silicon), and Android arm64 (`ROADMAP.md`). Intel macOS is deferred until it has a fast CPU backend.
-- libretro (below), and WebAssembly (live core with Vulkan renderer, threads and native CPU backends). A dynamic `forge-c` core library (`apps/xbemu-core`) is built and published for all supported platforms (`*-core.zip`) for `emuforge/frontend`.
-  `--core` keeps the picture and the sound in the program's own window and sound
-  device: a front end cannot take them yet.
-- Memory by name for tools (`read_memory` and `write_memory` on the control
-  channel).
-- On macOS: the GameController framework for full gamepad input (some, such as
-  an Xbox pad on USB, cannot be read by `gilrs` alone) and Core Haptics for
-  their rumble. (forge-app already uses GameController to claim the gamepad's
-  home button for the menu, and opens a native file picker when started without
-  a disc.)
-- A choice of GPU in the menu. `XBASED_GPU` (`development.md`) chooses one.
-- CHD and extracted-folder images.
-- Networking, memory units, the Communicator headset.
-
-### Why xbemu is not a libretro core yet
-
-libretro's interface steps a core: the front end calls `retro_run`, the core
-runs one frame and returns, and it hands over that frame as plain pixels or
-draws it into an OpenGL or Vulkan context that the front end gives it. xbemu
-does not work that way. The Xbox runs by itself, on threads of its own (the
-guest CPU, the GPU's vertical blank, the APU) at the console's own pace, and its
-renderer draws with a Vulkan instance and device of its own, which `xb-gpu`
-makes itself. A frame cannot be asked for, and the picture is on a GPU
-that libretro did not give it. forge's libretro adapter therefore refuses a
-console that runs by itself, and the C API does too. To become a libretro core,
-xbemu needs: its renderer to draw with the Vulkan device that libretro's front
-end gives, and hand it each image; a way to give libretro the newest frame at
-each `retro_run`, or "the same as before", with the sound setting the pace and
-no thread of the front end's held; and forge's adapter to take a live core in
-that way. Rewind, run-ahead and netplay would still not be offered, as the
-console does not give the same output for the same input.
-
-## Extras
-
-Cheats, mods, HD textures, uncapped frame rates, shaders, CRT filters and FSR
-upscaling are
-[extras](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
-optional crates that plug in, and are not part of the core. xbemu has no plug
-points for them yet, and there are no extras yet.
+| App | Crate | State |
+|---|---|---|
+| Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), Android (arm64 APK); menu overlay, 4 gamepads, 10 savestate slots, `--control`, `--core`, default-built `aa` (FXAA) extra |
+| Dynamic `forge-c` core | `apps/xbemu-core` | Implemented on `forge-c`: `cdylib` (`emuforge.h`) packaged for all release platforms (`*-core.zip`) |
+| Compatibility lab | `apps/xbemu-lab` | Implemented: headless unattended collection sweeps, live sessions on Unix, and compatibility result packing |
+| Libretro and WebAssembly | none | Not offered: see [Why xbemu is not a libretro or WebAssembly core yet](#why-xbemu-is-not-a-libretro-or-webassembly-core-yet) |
 
 ## Commandments not kept yet
 
-[What every emuforge core has to have](https://github.com/emuforge/harness/blob/main/guides/commandments.md),
-and what is missing here. The order of work is in `ROADMAP.md`. These are the gaps
-that are known: the rest of the list has not been checked point by point.
+Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md):
 
 | | Missing |
 |---|---|
-| 1. The interface | `xb-core` has an interface of its own, in Rust only. emuforge's is a draft |
-| 2. One binary | the standalone binary and the `forge-c` dynamic library (`apps/xbemu-core`) are packaged separately by `forge`'s release scripts |
-| 3. Steps aside | `--core` has the menu off and the front end in charge of the settings, but keeps its own window and sound; `apps/xbemu-core` exports the `forge-c` C API (`emuforge.h`) for dynamic front ends, while libretro is not offered yet |
-| 5. The base and settings | the base is xbemu's own features. Its settings are a list of data in the app (`apps/xbemu/src/main.rs`), not in the core, so another front end cannot read them. Widescreen applies when the console is turned on again |
-| 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
-| 7. Never the game | fast loading keeps the console's timing for a few known titles |
-| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them |
-| 9. Tested in every mode | CI does not run the program: `--core` and `--control` were tested by hand on a hidden screen, as no workflow has a disc |
+| 1. The interface | `xb-core` exposes its own Rust interface; `apps/xbemu-core` bridges it to `forge-c` while live-core interface details mature |
+| 2. One binary | Standalone binaries and `apps/xbemu-core` dynamic libraries are packaged separately by forge's release scripts |
+| 3. Steps aside | `--core` hides the menu and hands settings to the front end, but keeps its own window and audio output; libretro is not supported yet |
+| 5. The base and settings | Settings are declared as data in `apps/xbemu/src/lib.rs` rather than queried from `xb-core`; several console settings (`widescreen`, `av_pack`, `region`, `pal60`, `audio_dsp`, `cache_shaders`, `cpu`) apply on reset |
+| 6. Loading again | Switching between 64 MiB (retail) and 128 MiB (debug kit) RAM sizes or changing GPU devices requires a new process because the renderer binds RAM size and Vulkan device once per process |
+| 7. Never the game | Fast disc loading keeps console timing for a small number of titles sensitive to instant reads, and widescreen overrides exist for titles whose 16:9 mode clips UI |
+| 8. A standard build and speed | No automated speed benchmark gate in CI yet; `dsp-recompiler` is a Cargo feature and diagnostic environment variables (`XBEMU_WAIT_LOOPS`, `XBEMU_WAIT_CLOCK`, `XBEMU_FRAME_HOLD`, `XBEMU_GPU_RAM_COPY`) can alter runtime behavior |
+| 9. Tested in every mode | CI has no game discs and no Vulkan GPU, so `--core`, `--control`, Vulkan headless tests, and title tests run locally rather than in CI |
+
+## Known gaps and guesses
+
+- **Platform coverage:** Intel macOS (`x86_64`) is not built; Windows x86-64 uses the portable
+  interpreter rather than `xb-cpu-x64` (which is Linux-only today).
+- **MoltenVK limitations (macOS):** MoltenVK lacks point-mode polygons, sampler LOD bias, and wide
+  lines, which affects a small subset of NV2A draw states.
+- **Title-owned page tables and custom IDTs:** Savestates are refused for titles that modify their
+  own page directory or IDT because those processor tables are not serialized yet. On the
+  translator and interpreter, a title's custom page-fault handler (vector 14) runs, but custom
+  handlers for other vectors do not, and the self-mapped page table view at `0xC000_0000` is empty.
+- **Ring-3 guest code:** Titles that attempt to execute ring-3 code are stopped on the translator
+  and interpreter; under KVM, thread privilege rings are not preserved across thread switches.
+- **Unimplemented hardware:** Networking (nvnet always reports link down), memory units, Xbox
+  Communicator headset, CHD and extracted-folder disc loading, and GPU selection in the menu
+  (currently controlled via `XBASED_GPU`).
+- **Guest RAM zero-copy import:** `VK_EXT_external_memory_host` direct RAM import is enabled on
+  integrated GPUs that support it (such as Intel iGPUs); discrete GPUs stage through host-visible
+  buffers.
+- **Savestate compatibility across backends and layouts:** KVM savestates do not load on the
+  translator or interpreter (and vice versa). Savestates from incompatible `STATE_LAYOUT` versions
+  are rejected cleanly with an error.
+- **Memory inspection tools:** `read_memory` and `write_memory` on `--control` / `--core` are not
+  wired yet because guest RAM is mutated concurrently by console threads.
+- **macOS gamepad input:** Some USB controllers require Apple's GameController framework beyond
+  what `gilrs` reads alone, and Core Haptics rumble is not yet wired into `forge-app` on macOS.
+- **Audio and display servers:** Non-48 kHz stereo output devices are lightly tested; on Linux,
+  Wayland is tested more heavily than X11.
+
+### Why xbemu is not a libretro or WebAssembly core yet
+
+- **Libretro:** Libretro expects a stepped core (`retro_run` advances one frame and returns pixels
+  or draws into a front-end-owned graphics context). xbemu runs asynchronously on its own guest
+  CPU, GPU vblank/decode/render, and APU threads, and `xb-gpu` creates its own Vulkan instance and
+  device. Supporting libretro requires `xb-gpu` to render on a front-end-supplied Vulkan device,
+  frame pacing driven by audio/front-end presentation without stalling `retro_run`, and live-core
+  support in forge's libretro adapter.
+- **WebAssembly:** xbemu depends on multi-threaded native execution, native CPU translation/JIT
+  backends, and Vulkan 1.1+ rendering, which do not map to `wasm32-unknown-unknown`.
