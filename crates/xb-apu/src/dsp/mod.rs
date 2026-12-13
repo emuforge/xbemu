@@ -34,6 +34,20 @@ pub trait DspBus {
 
     /// Transfers `buf.len()` bytes between the DSP and guest FIFO channel `index` (`0..4`).
     fn fifo_rw(&mut self, buf: &mut [u8], index: u32, write_to_ram: bool);
+
+    /// Writes `buf` from the DSP to guest scratch memory at byte offset `addr` without needing
+    /// mutable access to `buf`.
+    fn scratch_write(&mut self, buf: &[u8], addr: u32) {
+        let mut tmp = buf.to_vec();
+        self.scratch_rw(&mut tmp, addr, true);
+    }
+
+    /// Writes `buf` from the DSP to guest output FIFO channel `index` (`0..4`) without needing
+    /// mutable access to `buf`.
+    fn fifo_write(&mut self, buf: &[u8], index: u32) {
+        let mut tmp = buf.to_vec();
+        self.fifo_rw(&mut tmp, index, true);
+    }
 }
 
 /// Complete state of a single MCPX DSP unit (core, DMA engine, cycle accumulator, and interrupts).

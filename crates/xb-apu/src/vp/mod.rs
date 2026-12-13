@@ -404,7 +404,6 @@ struct VoiceSlot {
     ssl: Mutex<VpSslData>,
     ssl_index_cache: AtomicI32,
     held_frames: AtomicU16,
-    voice_wrote: AtomicU8,
     off_notifier: AtomicU8,
     off_frames: AtomicU8,
 }
@@ -417,7 +416,6 @@ impl VoiceSlot {
             ssl: Mutex::new(VpSslData::default()),
             ssl_index_cache: AtomicI32::new(0),
             held_frames: AtomicU16::new(0),
-            voice_wrote: AtomicU8::new(0),
             off_notifier: AtomicU8::new(0),
             off_frames: AtomicU8::new(0),
         }
@@ -488,9 +486,14 @@ const EF_SPEC: EnvelopeSpec = EnvelopeSpec {
     cur_mask: NV_PAVS_VOICE_PAR_STATE_EFCUR,
 };
 
+/// Stereo and 5.1 output buffers used when `MonitorPoint::Vp` is active.
+type VpOut<'a> =
+    (&'a mut [[f32; 2]; NUM_SAMPLES_PER_FRAME], &'a mut [[f32; 6]; NUM_SAMPLES_PER_FRAME]);
+
 /// Per-worker scratch accumulation buffers owned exclusively by one thread during a frame.
 struct WorkerScratch {
     mixbins: Box<[[f32; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS]>,
+    touched_bins: u32,
     sample_buf: [[f32; 2]; NUM_SAMPLES_PER_FRAME],
     sample6: [[f32; 6]; NUM_SAMPLES_PER_FRAME],
 }
@@ -499,6 +502,7 @@ impl WorkerScratch {
     fn new() -> Self {
         Self {
             mixbins: Box::new([[0.0; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS]),
+            touched_bins: 0,
             sample_buf: [[0.0; 2]; NUM_SAMPLES_PER_FRAME],
             sample6: [[0.0; 6]; NUM_SAMPLES_PER_FRAME],
         }
@@ -514,6 +518,7 @@ struct DispatchState {
     frame_queue: Vec<VoiceWorkItem>,
     worker_queues: Vec<Vec<VoiceWorkItem>>,
     mixbins: Box<[[f32; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS]>,
+    touched_bins: u32,
     vp_sample_buf: [[f32; 2]; NUM_SAMPLES_PER_FRAME],
     vp_sample6: [[f32; 6]; NUM_SAMPLES_PER_FRAME],
 }
@@ -532,6 +537,7 @@ impl DispatchState {
             frame_queue: Vec::with_capacity(MCPX_HW_MAX_VOICES),
             worker_queues,
             mixbins: Box::new([[0.0; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS]),
+            touched_bins: 0,
             vp_sample_buf: [[0.0; 2]; NUM_SAMPLES_PER_FRAME],
             vp_sample6: [[0.0; 6]; NUM_SAMPLES_PER_FRAME],
         }
@@ -555,6 +561,7 @@ pub struct VoiceProcessor {
     shared: Arc<ApuShared>,
     voices: Box<[VoiceSlot]>,
     voice_locked: [AtomicU64; VOICE_MASK_WORDS],
+    voice_wrote_bits: [AtomicU64; VOICE_MASK_WORDS],
     off_pending: [AtomicU64; VOICE_MASK_WORDS],
     idle_last: AtomicU16,
     fe_spin: SpinLock,
@@ -635,6 +642,7 @@ impl VoiceProcessor {
             shared,
             voices: voices.into_boxed_slice(),
             voice_locked: std::array::from_fn(|_| AtomicU64::new(0)),
+            voice_wrote_bits: std::array::from_fn(|_| AtomicU64::new(0)),
             off_pending: std::array::from_fn(|_| AtomicU64::new(0)),
             idle_last: AtomicU16::new(0xFFFF),
             fe_spin: SpinLock::new(),
@@ -715,13 +723,15 @@ impl VoiceProcessor {
         for word in &self.voice_locked {
             word.store(0, Ordering::Release);
         }
+        for word in &self.voice_wrote_bits {
+            word.store(0, Ordering::Relaxed);
+        }
         for word in &self.off_pending {
             word.store(0, Ordering::Release);
         }
         self.idle_last.store(0xFFFF, Ordering::Relaxed);
         for slot in &self.voices {
             slot.held_frames.store(0, Ordering::Relaxed);
-            slot.voice_wrote.store(0, Ordering::Relaxed);
             slot.off_notifier.store(0, Ordering::Relaxed);
             slot.off_frames.store(0, Ordering::Relaxed);
             *slot.ssl.lock().unwrap() = VpSslData::default();
@@ -936,13 +946,6 @@ impl VoiceProcessor {
         let mut idle = [0u16; MCPX_HW_MAX_VOICES];
         let mut nidle = 0usize;
 
-        {
-            let mut dispatch = self.dispatch_lock.lock().unwrap();
-            dispatch.frame_queue.clear();
-            dispatch.vp_sample_buf = [[0.0; 2]; NUM_SAMPLES_PER_FRAME];
-            dispatch.vp_sample6 = [[0.0; 6]; NUM_SAMPLES_PER_FRAME];
-        }
-
         let mut batch_queue = [VoiceWorkItem { voice: 0 }; MCPX_HW_MAX_VOICES];
         let mut nbatch = 0usize;
 
@@ -1015,14 +1018,25 @@ impl VoiceProcessor {
             }
         }
 
-        let (vp_sample_buf, vp_sample6) =
-            self.dispatch_batch(table_base, &batch_queue[..nbatch], mixbins);
+        let mon = self.shared.monitor_point();
+        let (vp_sample_buf, vp_sample6) = if nbatch == 0 {
+            ([[0.0; 2]; NUM_SAMPLES_PER_FRAME], [[0.0; 6]; NUM_SAMPLES_PER_FRAME])
+        } else if mon != MonitorPoint::Vp && (nbatch < VOICES_INLINE || self.num_workers <= 1) {
+            let mut touched = 0u32;
+            for item in &batch_queue[..nbatch] {
+                self.voice_process_into(table_base, 0, mixbins, &mut touched, None, item.voice);
+                self.voices[usize::from(item.voice)].spin.unlock();
+            }
+            ([[0.0; 2]; NUM_SAMPLES_PER_FRAME], [[0.0; 6]; NUM_SAMPLES_PER_FRAME])
+        } else {
+            self.dispatch_batch(table_base, &batch_queue[..nbatch], mixbins)
+        };
 
         if let Some(base) = table_base {
             self.report_written_voices(base);
         }
 
-        if self.shared.monitor_point() == MonitorPoint::Vp {
+        if mon == MonitorPoint::Vp {
             let mut flat_in = [0.0_f32; NUM_SAMPLES_PER_FRAME * 2];
             for (i, pair) in vp_sample_buf.iter().enumerate() {
                 flat_in[2 * i] = pair[0];
@@ -1137,11 +1151,13 @@ impl VoiceProcessor {
             io.io(&mut *filter);
             if io.loading() {
                 slot.held_frames.store(0, Ordering::Relaxed);
-                slot.voice_wrote.store(0, Ordering::Relaxed);
             }
         }
 
         if io.loading() {
+            for word in &self.voice_wrote_bits {
+                word.store(0, Ordering::Relaxed);
+            }
             for word in &self.off_pending {
                 word.store(0, Ordering::Release);
             }
@@ -1213,27 +1229,46 @@ impl VoiceProcessor {
         val: u32,
     ) {
         let (pa, cached) = self.voice_addr(table_base, v, offset);
-        let mut word = self.shared.ram_ld32(pa);
+        let old_word = self.shared.ram_ld32(pa);
+        let mut word = old_word;
         set_mask(&mut word, mask, val);
+        if word == old_word {
+            return;
+        }
         if cached {
             self.shared.ram_st32_deferred(pa, word);
-            self.voices[usize::from(v)].voice_wrote.store(1, Ordering::Relaxed);
+            let vi = usize::from(v);
+            self.voice_wrote_bits[vi / 64].fetch_or(1u64 << (vi % 64), Ordering::Relaxed);
         } else {
             self.shared.ram_st32(pa, word);
         }
     }
 
     fn report_written_voices(&self, base: u32) {
+        let mut words = [0u64; VOICE_MASK_WORDS];
+        let mut any = 0u64;
+        for (dst, src) in words.iter_mut().zip(self.voice_wrote_bits.iter()) {
+            if src.load(Ordering::Relaxed) != 0 {
+                let w = src.swap(0, Ordering::Relaxed);
+                *dst = w;
+                any |= w;
+            }
+        }
+        if any == 0 {
+            return;
+        }
         let mut v = 0usize;
         while v < MCPX_HW_MAX_VOICES {
-            if self.voices[v].voice_wrote.load(Ordering::Relaxed) == 0 {
-                v += 1;
+            if (words[v / 64] & (1u64 << (v % 64))) == 0 {
+                if words[v / 64] == 0 {
+                    v = (v / 64 + 1) * 64;
+                } else {
+                    v += 1;
+                }
                 continue;
             }
             let start = v;
-            while v < MCPX_HW_MAX_VOICES && self.voices[v].voice_wrote.load(Ordering::Relaxed) != 0
-            {
-                self.voices[v].voice_wrote.store(0, Ordering::Relaxed);
+            while v < MCPX_HW_MAX_VOICES && (words[v / 64] & (1u64 << (v % 64))) != 0 {
                 v += 1;
             }
             self.shared.ram_written(
@@ -1863,34 +1898,6 @@ impl VoiceProcessor {
         ssl_index: i32,
     ) -> f32 {
         let cur = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_PAR_STATE, spec.cur_mask);
-        let mut count =
-            self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CUR_ECNT, spec.count_mask);
-        let attack_rate = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            spec.reg_0,
-            NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE,
-        );
-        let hold_time = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            spec.reg_a,
-            NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME,
-        );
-        let decay_rate = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            spec.reg_a,
-            NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE,
-        );
-        let sustain_level = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            spec.reg_a,
-            NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL,
-        );
-        let release_rate = self.voice_get_mask_nolock(table_base, v, spec.rr_reg, spec.rr_mask);
-        let sustain = (f64::from(sustain_level) * 2048.0 / 255.0).floor();
         let amplitude = spec.count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT;
 
         match cur {
@@ -1911,6 +1918,12 @@ impl VoiceProcessor {
                 )
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_DELAY => {
+                let mut count = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    NV_PAVS_VOICE_CUR_ECNT,
+                    spec.count_mask,
+                );
                 if count == 0 {
                     self.voice_set_mask_nolock(
                         table_base,
@@ -1932,6 +1945,18 @@ impl VoiceProcessor {
                 self.envelope_level(table_base, v, spec.lvl_reg, spec.lvl_mask, 0.0)
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_ATTACK => {
+                let mut count = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    NV_PAVS_VOICE_CUR_ECNT,
+                    spec.count_mask,
+                );
+                let attack_rate = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    spec.reg_0,
+                    NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE,
+                );
                 count = (count + 1).min(0xFFFF);
                 let mut units = 2048.0;
                 if attack_rate != 0 {
@@ -1940,6 +1965,12 @@ impl VoiceProcessor {
                         .min(2048.0);
                 }
                 if attack_rate == 0 || count >= attack_rate * 16 {
+                    let hold_time = self.voice_get_mask_nolock(
+                        table_base,
+                        v,
+                        spec.reg_a,
+                        NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME,
+                    );
                     self.voice_set_mask_nolock(
                         table_base,
                         v,
@@ -1959,6 +1990,12 @@ impl VoiceProcessor {
                 self.envelope_level(table_base, v, spec.lvl_reg, spec.lvl_mask, units)
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_HOLD => {
+                let mut count = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    NV_PAVS_VOICE_CUR_ECNT,
+                    spec.count_mask,
+                );
                 if count == 0 {
                     self.voice_set_mask_nolock(
                         table_base,
@@ -1980,6 +2017,16 @@ impl VoiceProcessor {
                 self.envelope_level(table_base, v, spec.lvl_reg, spec.lvl_mask, 2048.0)
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_DECAY => {
+                let mut count = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    NV_PAVS_VOICE_CUR_ECNT,
+                    spec.count_mask,
+                );
+                let env_a = self.voice_get_mask_nolock(table_base, v, spec.reg_a, 0xFFFF_FFFF);
+                let decay_rate = get_mask(env_a, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE);
+                let sustain_level = get_mask(env_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
+                let sustain = (f64::from(sustain_level) * 2048.0 / 255.0).floor();
                 let mut units = 2048.0;
                 if decay_rate != 0 {
                     count = (count + 1).min(0xFFFF);
@@ -2007,6 +2054,13 @@ impl VoiceProcessor {
                 self.envelope_level(table_base, v, spec.lvl_reg, spec.lvl_mask, units)
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_SUSTAIN => {
+                let sustain_level = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    spec.reg_a,
+                    NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL,
+                );
+                let sustain = (f64::from(sustain_level) * 2048.0 / 255.0).floor();
                 self.voice_set_mask_nolock(
                     table_base,
                     v,
@@ -2024,6 +2078,14 @@ impl VoiceProcessor {
                 (sustain / 2048.0) as f32
             }
             NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE => {
+                let count = self.voice_get_mask_nolock(
+                    table_base,
+                    v,
+                    NV_PAVS_VOICE_CUR_ECNT,
+                    spec.count_mask,
+                );
+                let release_rate =
+                    self.voice_get_mask_nolock(table_base, v, spec.rr_reg, spec.rr_mask);
                 let t = (release_rate * 16).saturating_sub(count);
                 if release_rate == 0 || t >= release_rate * 15 {
                     self.voice_set_mask_nolock(
@@ -2110,14 +2172,18 @@ impl VoiceProcessor {
 
         const DELTA_MASKS: [u32; 2] =
             [NV_PAVS_VOICE_TAR_LFO_ENV_LFOA_DELTA, NV_PAVS_VOICE_TAR_LFO_ENV_LFOF_DELTA];
+        let lfo_env = if filter.lfo_wait[0] == 0 || filter.lfo_wait[1] == 0 {
+            self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_LFO_ENV, 0xFFFF_FFFF)
+        } else {
+            0
+        };
         let mut value = [0.0_f32; 2];
         for (k, &mask) in DELTA_MASKS.iter().enumerate() {
             if filter.lfo_wait[k] != 0 {
                 filter.lfo_wait[k] -= 1;
                 continue;
             }
-            let delta =
-                self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_LFO_ENV, mask) as u16;
+            let delta = get_mask(lfo_env, mask) as u16;
             filter.lfo_phase[k] = filter.lfo_phase[k].wrapping_add(delta);
             let p = i32::from(filter.lfo_phase[k]);
             let tri = if p < 0x4000 {
@@ -2521,11 +2587,13 @@ impl VoiceProcessor {
         }
     }
 
-    fn voice_process(
+    fn voice_process_into(
         &self,
         table_base: Option<u32>,
         mp_bins: u32,
-        scratch: &mut WorkerScratch,
+        mixbins: &mut [[f32; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS],
+        touched_bins: &mut u32,
+        vp_out: Option<VpOut<'_>>,
         v: u16,
     ) {
         let idx = usize::from(v);
@@ -2587,7 +2655,7 @@ impl VoiceProcessor {
 
         let mut samples = [[0.0_f32; 2]; NUM_SAMPLES_PER_FRAME];
         if multipass {
-            self.get_multipass_samples(table_base, &mut scratch.mixbins, v, &mut samples);
+            self.get_multipass_samples(table_base, mixbins, v, &mut samples);
         } else {
             let active = self.voice_get_mask_nolock(
                 table_base,
@@ -2764,14 +2832,11 @@ impl VoiceProcessor {
         // Spatial HRTF filtering or HRTF-off autocorrelation power-gain compensation.
         let mut ears = [[0.0_f32; 2]; NUM_SAMPLES_PER_FRAME];
         if spatial {
-            let entry_opt = {
-                let hrtf = self.hrtf.read().unwrap();
-                let handle = usize::from(hrtf_handle);
-                (handle < HRTF_ENTRY_COUNT).then(|| hrtf.entries[handle])
-            };
-            if let Some(entry) = entry_opt {
+            let hrtf = self.hrtf.read().unwrap();
+            let handle = usize::from(hrtf_handle);
+            if let Some(entry) = hrtf.entries.get(handle) {
                 if self.shared.hrtf_enabled.load(Ordering::Relaxed) {
-                    vf.hrtf.set_target_entry(&entry);
+                    vf.hrtf.set_target_entry(entry);
                     vf.hrtf.process(&samples, &mut ears);
                     vf.ear_level_set = false;
                 } else {
@@ -2866,22 +2931,23 @@ impl VoiceProcessor {
             }
         };
 
-        let mon_vp = self.shared.monitor_point() == MonitorPoint::Vp;
+        let mon_vp = vp_out.is_some();
         for b in 0..8 {
             if !live[b] || (mon_vp && (mp_bins & (1u32 << bin[b])) == 0) {
                 continue;
             }
             let src = route_src(b);
+            *touched_bins |= 1u32 << bin[b];
             if g_from[b] == g_to[b] {
-                mix_one_bin(&mut scratch.mixbins[bin[b]], src, g_to[b] * scale[b]);
+                mix_one_bin(&mut mixbins[bin[b]], src, g_to[b] * scale[b]);
             } else {
                 let mut ramp = [0.0_f32; NUM_SAMPLES_PER_FRAME];
                 route_gain_ramp(&mut ramp, g_from[b], g_to[b], scale[b]);
-                mix_one_bin_ramp(&mut scratch.mixbins[bin[b]], src, &ramp);
+                mix_one_bin_ramp(&mut mixbins[bin[b]], src, &ramp);
             }
         }
 
-        if mon_vp {
+        if let Some((sample_buf, sample6)) = vp_out {
             let mut g = [0.0_f32; NUM_SAMPLES_PER_FRAME];
             let mut gb = [0.0_f32; NUM_SAMPLES_PER_FRAME];
             let mut fg = [[0.0_f32; 2]; NUM_SAMPLES_PER_FRAME];
@@ -2917,13 +2983,13 @@ impl VoiceProcessor {
                 for i in 0..NUM_SAMPLES_PER_FRAME {
                     let m = fg[i][0].max(fg[i][1]);
                     let k = if m > g[i] { g[i] / m } else { 1.0 };
-                    scratch.sample_buf[i][0] += k * fs[i][0];
-                    scratch.sample_buf[i][1] += k * fs[i][1];
+                    sample_buf[i][0] += k * fs[i][0];
+                    sample_buf[i][1] += k * fs[i][1];
                 }
             } else {
                 for i in 0..NUM_SAMPLES_PER_FRAME {
-                    scratch.sample_buf[i][0] += g[i] * left[i];
-                    scratch.sample_buf[i][1] += g[i] * right[i];
+                    sample_buf[i][0] += g[i] * left[i];
+                    sample_buf[i][1] += g[i] * right[i];
                 }
             }
 
@@ -2938,13 +3004,13 @@ impl VoiceProcessor {
                     let src = route_src(b);
                     let spk = bin[b];
                     for i in 0..NUM_SAMPLES_PER_FRAME {
-                        scratch.sample6[i][spk] += gb[i] * src[i];
+                        sample6[i][spk] += gb[i] * src[i];
                     }
                 }
                 if !spoke {
                     for i in 0..NUM_SAMPLES_PER_FRAME {
-                        scratch.sample6[i][0] += g[i] * left[i];
-                        scratch.sample6[i][1] += g[i] * right[i];
+                        sample6[i][0] += g[i] * left[i];
+                        sample6[i][1] += g[i] * right[i];
                     }
                 }
             }
@@ -2996,34 +3062,45 @@ impl VoiceProcessor {
         scratch: &mut WorkerScratch,
     ) {
         let mon_vp = self.shared.monitor_point() == MonitorPoint::Vp;
+        let mut to_clear = scratch.touched_bins;
         if mon_vp {
-            let mut m = mp_bins;
-            while m != 0 {
-                let bin = m.trailing_zeros() as usize;
-                scratch.mixbins[bin].fill(0.0);
-                m &= m - 1;
-            }
+            to_clear |= mp_bins;
             scratch.sample_buf = [[0.0; 2]; NUM_SAMPLES_PER_FRAME];
             if self.shared.channels == Channels::Surround51 {
                 scratch.sample6 = [[0.0; 6]; NUM_SAMPLES_PER_FRAME];
             }
-        } else {
-            for bin in scratch.mixbins.iter_mut() {
-                bin.fill(0.0);
-            }
         }
+        while to_clear != 0 {
+            let bin = to_clear.trailing_zeros() as usize;
+            scratch.mixbins[bin].fill(0.0);
+            to_clear &= to_clear - 1;
+        }
+        scratch.touched_bins = 0;
 
         for item in queue {
-            self.voice_process(table_base, mp_bins, scratch, item.voice);
+            let vp_out =
+                if mon_vp { Some((&mut scratch.sample_buf, &mut scratch.sample6)) } else { None };
+            self.voice_process_into(
+                table_base,
+                mp_bins,
+                &mut scratch.mixbins,
+                &mut scratch.touched_bins,
+                vp_out,
+                item.voice,
+            );
         }
     }
 
     fn accumulate_share(&self, dispatch: &mut DispatchState, scratch: &WorkerScratch) {
         if self.shared.monitor_point() != MonitorPoint::Vp {
-            for (dst_bin, src_bin) in dispatch.mixbins.iter_mut().zip(scratch.mixbins.iter()) {
-                for (d, &s) in dst_bin.iter_mut().zip(src_bin.iter()) {
+            let mut m = scratch.touched_bins;
+            dispatch.touched_bins |= m;
+            while m != 0 {
+                let bin = m.trailing_zeros() as usize;
+                for (d, &s) in dispatch.mixbins[bin].iter_mut().zip(scratch.mixbins[bin].iter()) {
                     *d += s;
                 }
+                m &= m - 1;
             }
         } else {
             for (d, s) in dispatch.vp_sample_buf.iter_mut().zip(scratch.sample_buf.iter()) {
@@ -3127,9 +3204,11 @@ impl VoiceProcessor {
             }
         }
 
-        let prev_held = slot.held_frames.swap(0, Ordering::Relaxed);
-        if prev_held != 0 {
-            self.held_run_max.fetch_max(u32::from(prev_held), Ordering::Relaxed);
+        if slot.held_frames.load(Ordering::Relaxed) != 0 {
+            let prev_held = slot.held_frames.swap(0, Ordering::Relaxed);
+            if prev_held != 0 {
+                self.held_run_max.fetch_max(u32::from(prev_held), Ordering::Relaxed);
+            }
         }
 
         if self.voice_get_mask_nolock(
@@ -3152,9 +3231,13 @@ impl VoiceProcessor {
         let mut dirty = 0u32;
         let mut serial = false;
         let mut mp_bins = 0u32;
+        let mut voice_io = [(0u32, 0u32); MCPX_HW_MAX_VOICES];
 
-        for item in &dispatch.frame_queue {
+        for (i, item) in dispatch.frame_queue.iter().enumerate() {
             let (src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice);
+            if i < voice_io.len() {
+                voice_io[i] = (dst, clr);
+            }
             if (src != 0 && (src != MULTIPASS_BIN_MASK || clr != MULTIPASS_BIN_MASK))
                 || (src == 0
                     && (dst & MULTIPASS_BIN_MASK) == 0
@@ -3170,7 +3253,12 @@ impl VoiceProcessor {
 
         for i in 0..dispatch.frame_queue.len() {
             let item = dispatch.frame_queue[i];
-            let (_src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice);
+            let (dst, clr) = if i < voice_io.len() {
+                voice_io[i]
+            } else {
+                let (_src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice);
+                (dst, clr)
+            };
             if serial || ((dst & MULTIPASS_BIN_MASK) & !dirty) != 0 {
                 group = true;
             }
@@ -3196,14 +3284,23 @@ impl VoiceProcessor {
     ) -> ([[f32; 2]; NUM_SAMPLES_PER_FRAME], [[f32; 6]; NUM_SAMPLES_PER_FRAME]) {
         let mut dispatch = self.dispatch_lock.lock().unwrap();
         if batch_queue.is_empty() {
-            return (dispatch.vp_sample_buf, dispatch.vp_sample6);
+            return ([[0.0; 2]; NUM_SAMPLES_PER_FRAME], [[0.0; 6]; NUM_SAMPLES_PER_FRAME]);
         }
 
         let mon_vp = self.shared.monitor_point() == MonitorPoint::Vp;
-        if !mon_vp {
-            for bin in dispatch.mixbins.iter_mut() {
-                bin.fill(0.0);
+        if mon_vp {
+            dispatch.vp_sample_buf = [[0.0; 2]; NUM_SAMPLES_PER_FRAME];
+            if self.shared.channels == Channels::Surround51 {
+                dispatch.vp_sample6 = [[0.0; 6]; NUM_SAMPLES_PER_FRAME];
             }
+        } else {
+            let mut m = dispatch.touched_bins;
+            while m != 0 {
+                let bin = m.trailing_zeros() as usize;
+                dispatch.mixbins[bin].fill(0.0);
+                m &= m - 1;
+            }
+            dispatch.touched_bins = 0;
         }
         dispatch.table_base = table_base;
         dispatch.frame_queue.clear();
@@ -3247,10 +3344,13 @@ impl VoiceProcessor {
         dispatch.frame_queue.clear();
 
         if !mon_vp {
-            for (dst_bin, src_bin) in mixbins.iter_mut().zip(dispatch.mixbins.iter()) {
-                for (d, &s) in dst_bin.iter_mut().zip(src_bin.iter()) {
+            let mut m = dispatch.touched_bins;
+            while m != 0 {
+                let bin = m.trailing_zeros() as usize;
+                for (d, &s) in mixbins[bin].iter_mut().zip(dispatch.mixbins[bin].iter()) {
                     *d += s;
                 }
+                m &= m - 1;
             }
         }
 

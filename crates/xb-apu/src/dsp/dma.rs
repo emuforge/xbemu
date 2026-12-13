@@ -112,6 +112,40 @@ struct CircularScratch {
     write_to_ram: bool,
 }
 
+/// Writes a circular scratch buffer in whole aligned items (2 or 4 bytes), wrapping after
+/// the item that reaches `params.size`.
+fn scratch_circular_write(
+    bus: &mut dyn DspBus,
+    params: &CircularScratch,
+    scratch_offset: &mut u32,
+    scratch_buf: &[u8],
+) {
+    if *scratch_offset >= params.size {
+        *scratch_offset = 0;
+    }
+
+    let mut transfer_size = scratch_buf.len();
+    let mut buf_offset = 0usize;
+    let align_mask = !(params.item_size as u32 - 1);
+
+    while transfer_size > 0 {
+        let remaining = (params.size - *scratch_offset) as usize;
+        let items_until_wrap = remaining.div_ceil(params.item_size);
+        let chunk_size = transfer_size.min(items_until_wrap * params.item_size);
+        let scratch_addr = params.base.wrapping_add(*scratch_offset) & align_mask;
+
+        bus.scratch_write(&scratch_buf[buf_offset..buf_offset + chunk_size], scratch_addr);
+
+        *scratch_offset = scratch_offset.wrapping_add(chunk_size as u32);
+        if *scratch_offset >= params.size {
+            *scratch_offset = 0;
+        }
+
+        transfer_size -= chunk_size;
+        buf_offset += chunk_size;
+    }
+}
+
 /// Copies a circular scratch buffer in whole aligned items (2 or 4 bytes), wrapping after
 /// the item that reaches `params.size` (as the reference does for unaligned delay lines).
 fn scratch_circular_copy(
@@ -307,12 +341,50 @@ impl DspDma {
                 (count as usize) * item_size
             };
 
-            if transfer_size > self.scratch_buf.len() {
-                self.scratch_buf.resize(transfer_size, 0);
-            }
-            let buf = &mut self.scratch_buf[..transfer_size];
-
             if write_to_ram {
+                // Fast zero-copy path on little-endian hosts for 4-byte non-interleaved transfers
+                // directly out of X RAM, the mix buffer, or Y RAM.
+                #[cfg(target_endian = "little")]
+                if !dsp_interleave
+                    && item_size == 4
+                    && let Some(words) = dma_words(core, mem_space, mem_address, count)
+                {
+                    // SAFETY: `words` is a valid initialized `[u32]` slice of length `count`,
+                    // `transfer_size == words.len() * 4`, and the host is little-endian.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), transfer_size)
+                    };
+                    match buf_id {
+                        0x0..=0x3 => bus.fifo_write(raw, buf_id),
+                        0xE => scratch_circular_write(
+                            bus,
+                            &CircularScratch {
+                                base: scratch_base,
+                                size: scratch_size,
+                                item_size,
+                                write_to_ram: true,
+                            },
+                            &mut scratch_offset,
+                            raw,
+                        ),
+                        0xF => bus.scratch_write(raw, scratch_addr),
+                        _ => log_once(&SAID_BUF_OUT, "unknown outbound DMA buffer"),
+                    }
+                    if buffer_offset_writeback {
+                        core.write_memory_direct(
+                            block_space,
+                            block_addr + 4,
+                            scratch_offset & 0x00FF_FFFF,
+                        );
+                    }
+                    continue;
+                }
+
+                if transfer_size > self.scratch_buf.len() {
+                    self.scratch_buf.resize(transfer_size, 0);
+                }
+                let buf = &mut self.scratch_buf[..transfer_size];
+
                 // DSP memory -> guest RAM / output FIFO.
                 if dsp_interleave {
                     for i in 0..block_count {
@@ -353,8 +425,8 @@ impl DspDma {
                 }
 
                 match buf_id {
-                    0x0..=0x3 => bus.fifo_rw(buf, buf_id, true),
-                    0xE => scratch_circular_copy(
+                    0x0..=0x3 => bus.fifo_write(buf, buf_id),
+                    0xE => scratch_circular_write(
                         bus,
                         &CircularScratch {
                             base: scratch_base,
@@ -365,10 +437,58 @@ impl DspDma {
                         &mut scratch_offset,
                         buf,
                     ),
-                    0xF => bus.scratch_rw(buf, scratch_addr, true),
+                    0xF => bus.scratch_write(buf, scratch_addr),
                     _ => log_once(&SAID_BUF_OUT, "unknown outbound DMA buffer"),
                 }
             } else {
+                // Fast zero-copy path on little-endian hosts for 4-byte inbound transfers
+                // directly into X RAM, the mix buffer, or Y RAM.
+                #[cfg(target_endian = "little")]
+                if item_size == 4
+                    && let Some(words) = dma_words_mut(core, mem_space, mem_address, count)
+                {
+                    // SAFETY: `words` is a valid mutable `[u32]` slice of length `count`,
+                    // `transfer_size == words.len() * 4`, all bit patterns are valid for `u32`,
+                    // and the host is little-endian.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            words.as_mut_ptr().cast::<u8>(),
+                            transfer_size,
+                        )
+                    };
+                    match buf_id {
+                        0xE => scratch_circular_copy(
+                            bus,
+                            &CircularScratch {
+                                base: scratch_base,
+                                size: scratch_size,
+                                item_size,
+                                write_to_ram: false,
+                            },
+                            &mut scratch_offset,
+                            raw,
+                        ),
+                        0xF => bus.scratch_rw(raw, scratch_addr, false),
+                        _ => log_once(&SAID_BUF_IN, "unknown inbound DMA buffer"),
+                    }
+                    for dst in words.iter_mut() {
+                        *dst &= item_mask;
+                    }
+                    if buffer_offset_writeback {
+                        core.write_memory_direct(
+                            block_space,
+                            block_addr + 4,
+                            scratch_offset & 0x00FF_FFFF,
+                        );
+                    }
+                    continue;
+                }
+
+                if transfer_size > self.scratch_buf.len() {
+                    self.scratch_buf.resize(transfer_size, 0);
+                }
+                let buf = &mut self.scratch_buf[..transfer_size];
+
                 // Guest RAM -> DSP memory.
                 match buf_id {
                     0xE => scratch_circular_copy(

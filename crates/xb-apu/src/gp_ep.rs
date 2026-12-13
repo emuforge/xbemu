@@ -44,6 +44,31 @@ const fn dsp_word(v: u32) -> u32 {
     v & 0x00FF_FFFF
 }
 
+/// Writes `buf` through a guest scatter-gather page table (`sge_base`).
+fn scatter_gather_write(shared: &ApuShared, sge_base: u64, max_sge: u32, buf: &[u8], addr: u32) {
+    let mut page_entry = addr / APU_PAGE_SIZE;
+    let mut offset_in_page = addr % APU_PAGE_SIZE;
+    let mut bytes_to_copy = (APU_PAGE_SIZE - offset_in_page) as usize;
+    let mut pos = 0usize;
+    let mut remaining = buf.len();
+
+    while remaining > 0 {
+        if page_entry > max_sge {
+            break;
+        }
+        let prd_address = shared.ram_ld32(sge_base + u64::from(page_entry) * 8);
+        let paddr = u64::from(prd_address) + u64::from(offset_in_page);
+        let chunk = bytes_to_copy.min(remaining);
+        shared.ram_write_slice(paddr, &buf[pos..pos + chunk]);
+
+        pos += chunk;
+        remaining -= chunk;
+        page_entry = page_entry.saturating_add(1);
+        bytes_to_copy = APU_PAGE_SIZE as usize;
+        offset_in_page = 0;
+    }
+}
+
 /// Transfers `buf` through a guest scatter-gather page table (`sge_base`).
 fn scatter_gather_rw(
     shared: &ApuShared,
@@ -90,6 +115,31 @@ struct FifoRange {
     end: u32,
 }
 
+/// Writes `buf` through a circular scatter-gather FIFO in `[base, end)`.
+fn circular_scatter_gather_write(
+    shared: &ApuShared,
+    range: FifoRange,
+    buf: &[u8],
+    mut cur: u32,
+) -> u32 {
+    if !(range.base <= cur && cur < range.end) {
+        return cur;
+    }
+    let mut pos = 0usize;
+    let mut remaining = buf.len();
+    while remaining > 0 {
+        let chunk = ((range.end - cur) as usize).min(remaining);
+        scatter_gather_write(shared, range.sge_base, range.max_sge, &buf[pos..pos + chunk], cur);
+        pos += chunk;
+        remaining -= chunk;
+        cur += chunk as u32;
+        if cur >= range.end {
+            cur = range.base;
+        }
+    }
+    cur
+}
+
 /// Transfers `buf` through a circular scatter-gather FIFO in `[base, end)`.
 fn circular_scatter_gather_rw(
     shared: &ApuShared,
@@ -133,6 +183,40 @@ impl DspBus for GpBus<'_> {
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_GPSADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_GPSMAXSGE);
         scatter_gather_rw(self.shared, sge_base, max_sge, buf, addr, write_to_ram);
+    }
+
+    fn scratch_write(&mut self, buf: &[u8], addr: u32) {
+        let sge_base = u64::from(self.shared.reg_load(NV_PAPU_GPSADDR));
+        let max_sge = self.shared.reg_load(NV_PAPU_GPSMAXSGE);
+        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr);
+    }
+
+    fn fifo_write(&mut self, buf: &[u8], index: u32) {
+        if (index as usize) >= GP_OUTPUT_FIFO_COUNT {
+            return;
+        }
+        let off = 0x10 * index;
+        let base = get_mask(self.shared.reg_load(NV_PAPU_GPOFBASE0 + off), NV_PAPU_GPOFBASE0_VALUE);
+        let end = get_mask(self.shared.reg_load(NV_PAPU_GPOFEND0 + off), NV_PAPU_GPOFEND0_VALUE);
+        let cur_reg = NV_PAPU_GPOFCUR0 + off;
+
+        let mut cur = get_mask(self.shared.reg_load(cur_reg), NV_PAPU_GPOFCUR0_VALUE);
+        if cur >= end {
+            return;
+        }
+        if cur < base {
+            cur = base;
+        }
+
+        let sge_base = u64::from(self.shared.reg_load(NV_PAPU_GPFADDR));
+        let max_sge = self.shared.reg_load(NV_PAPU_GPFMAXSGE);
+        cur = circular_scatter_gather_write(
+            self.shared,
+            FifoRange { sge_base, max_sge, base, end },
+            buf,
+            cur,
+        );
+        self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }
 
     fn fifo_rw(&mut self, buf: &mut [u8], index: u32, write_to_ram: bool) {
@@ -212,42 +296,30 @@ impl DspBus for EpBus<'_> {
         scatter_gather_rw(self.shared, sge_base, max_sge, buf, addr, write_to_ram);
     }
 
-    fn fifo_rw(&mut self, buf: &mut [u8], index: u32, write_to_ram: bool) {
-        let (base, end, cur_reg) = if write_to_ram {
-            if (index as usize) >= EP_OUTPUT_FIFO_COUNT {
-                return;
-            }
-            let off = 0x10 * index;
-            (
-                get_mask(self.shared.reg_load(NV_PAPU_EPOFBASE0 + off), NV_PAPU_GPOFBASE0_VALUE),
-                get_mask(self.shared.reg_load(NV_PAPU_EPOFEND0 + off), NV_PAPU_GPOFEND0_VALUE),
-                NV_PAPU_EPOFCUR0 + off,
-            )
-        } else {
-            if (index as usize) >= EP_INPUT_FIFO_COUNT {
-                return;
-            }
-            let off = 0x10 * index;
-            (
-                get_mask(self.shared.reg_load(NV_PAPU_EPIFBASE0 + off), NV_PAPU_GPOFBASE0_VALUE),
-                get_mask(self.shared.reg_load(NV_PAPU_EPIFEND0 + off), NV_PAPU_GPOFEND0_VALUE),
-                NV_PAPU_EPIFCUR0 + off,
-            )
-        };
+    fn scratch_write(&mut self, buf: &[u8], addr: u32) {
+        let sge_base = u64::from(self.shared.reg_load(NV_PAPU_EPSADDR));
+        let max_sge = self.shared.reg_load(NV_PAPU_EPSMAXSGE);
+        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr);
+    }
+
+    fn fifo_write(&mut self, buf: &[u8], index: u32) {
+        static SILENCE: [u8; EP_FRAME_BYTES] = [0u8; EP_FRAME_BYTES];
+        if (index as usize) >= EP_OUTPUT_FIFO_COUNT {
+            return;
+        }
+        let off = 0x10 * index;
+        let base = get_mask(self.shared.reg_load(NV_PAPU_EPOFBASE0 + off), NV_PAPU_GPOFBASE0_VALUE);
+        let end = get_mask(self.shared.reg_load(NV_PAPU_EPOFEND0 + off), NV_PAPU_GPOFEND0_VALUE);
+        let cur_reg = NV_PAPU_EPOFCUR0 + off;
 
         let mut cur = get_mask(self.shared.reg_load(cur_reg), NV_PAPU_GPOFCUR0_VALUE);
-        let mut silence = [0u8; EP_FRAME_BYTES];
-        let use_silence = if write_to_ram && index == 0 {
-            if self.sink_samples(buf) {
-                if buf.len() > silence.len() {
-                    return;
-                }
-                true
-            } else {
-                false
+        let transfer_buf = if index == 0 && self.sink_samples(buf) {
+            if buf.len() > SILENCE.len() {
+                return;
             }
+            &SILENCE[..buf.len()]
         } else {
-            false
+            buf
         };
 
         if end <= base {
@@ -262,13 +334,47 @@ impl DspBus for EpBus<'_> {
 
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_EPFADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_EPFMAXSGE);
-        let transfer_buf = if use_silence { &mut silence[..buf.len()] } else { buf };
-        cur = circular_scatter_gather_rw(
+        cur = circular_scatter_gather_write(
             self.shared,
             FifoRange { sge_base, max_sge, base, end },
             transfer_buf,
             cur,
-            write_to_ram,
+        );
+        self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
+    }
+
+    fn fifo_rw(&mut self, buf: &mut [u8], index: u32, write_to_ram: bool) {
+        if write_to_ram {
+            self.fifo_write(buf, index);
+            return;
+        }
+        if (index as usize) >= EP_INPUT_FIFO_COUNT {
+            return;
+        }
+        let off = 0x10 * index;
+        let base = get_mask(self.shared.reg_load(NV_PAPU_EPIFBASE0 + off), NV_PAPU_GPOFBASE0_VALUE);
+        let end = get_mask(self.shared.reg_load(NV_PAPU_EPIFEND0 + off), NV_PAPU_GPOFEND0_VALUE);
+        let cur_reg = NV_PAPU_EPIFCUR0 + off;
+
+        let mut cur = get_mask(self.shared.reg_load(cur_reg), NV_PAPU_GPOFCUR0_VALUE);
+        if end <= base {
+            return;
+        }
+        if cur >= end {
+            cur %= end - base;
+        }
+        if cur < base {
+            cur = base;
+        }
+
+        let sge_base = u64::from(self.shared.reg_load(NV_PAPU_EPFADDR));
+        let max_sge = self.shared.reg_load(NV_PAPU_EPFMAXSGE);
+        cur = circular_scatter_gather_rw(
+            self.shared,
+            FifoRange { sge_base, max_sge, base, end },
+            buf,
+            cur,
+            false,
         );
         self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }

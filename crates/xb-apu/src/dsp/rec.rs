@@ -432,10 +432,22 @@ mod imp {
         JsetReg,
         JclrPp,
         JsetPp,
+        JclrAa,
+        JsetAa,
+        JclrQq,
+        JsetQq,
+        JclrEa,
+        JsetEa,
         BrclrReg,
         BrsetReg,
         BrclrPp,
         BrsetPp,
+        BrclrAa,
+        BrsetAa,
+        BrclrQq,
+        BrsetQq,
+        BrclrEa,
+        BrsetEa,
         MoveXImm,
         MoveYImm,
         MoveXLong,
@@ -482,10 +494,22 @@ mod imp {
         ("0000101011DDDDDD001bbbbb", TKind::JsetReg),
         ("0000101010pppppp1S0bbbbb", TKind::JclrPp),
         ("0000101010pppppp1S1bbbbb", TKind::JsetPp),
+        ("0000101000aaaaaa1S0bbbbb", TKind::JclrAa),
+        ("0000101000aaaaaa1S1bbbbb", TKind::JsetAa),
+        ("0000000110qqqqqq1S0bbbbb", TKind::JclrQq),
+        ("0000000110qqqqqq1S1bbbbb", TKind::JsetQq),
+        ("0000101001MMMRRR1S0bbbbb", TKind::JclrEa),
+        ("0000101001MMMRRR1S1bbbbb", TKind::JsetEa),
         ("0000110011DDDDDD100bbbbb", TKind::BrclrReg),
         ("0000110011DDDDDD101bbbbb", TKind::BrsetReg),
         ("0000110011pppppp0S0bbbbb", TKind::BrclrPp),
         ("0000110011pppppp0S1bbbbb", TKind::BrsetPp),
+        ("0000110010aaaaaa1S0bbbbb", TKind::BrclrAa),
+        ("0000110010aaaaaa1S1bbbbb", TKind::BrsetAa),
+        ("0000010010qqqqqq0S0bbbbb", TKind::BrclrQq),
+        ("0000010010qqqqqq0S1bbbbb", TKind::BrsetQq),
+        ("0000110010MMMRRR0S0bbbbb", TKind::BrclrEa),
+        ("0000110010MMMRRR0S1bbbbb", TKind::BrsetEa),
         ("0000001aaaaaaRRR1a0WDDDD", TKind::MoveXImm),
         ("0000001aaaaaaRRR1a1WDDDD", TKind::MoveYImm),
         ("0000101001110RRR1WDDDDDD", TKind::MoveXLong),
@@ -670,7 +694,7 @@ mod imp {
         cc: u32,
         space: u32,
         bset: bool,
-        bpp: bool,
+        bmode: u8,
         bbit: u8,
         breg: usize,
         bspace: u32,
@@ -703,7 +727,7 @@ mod imp {
                 cc: 0,
                 space: 0,
                 bset: false,
-                bpp: false,
+                bmode: 0,
                 bbit: 0,
                 breg: 0,
                 bspace: 0,
@@ -893,32 +917,86 @@ mod imp {
             | TKind::JclrPp
             | TKind::JsetPp
             | TKind::BrclrPp
-            | TKind::BrsetPp => {
+            | TKind::BrsetPp
+            | TKind::JclrAa
+            | TKind::JsetAa
+            | TKind::BrclrAa
+            | TKind::BrsetAa
+            | TKind::JclrQq
+            | TKind::JsetQq
+            | TKind::BrclrQq
+            | TKind::BrsetQq
+            | TKind::JclrEa
+            | TKind::JsetEa
+            | TKind::BrclrEa
+            | TKind::BrsetEa => {
                 if ((pc + 1) as usize) >= DSP_PRAM_SIZE {
                     return fallback(ins);
                 }
                 ins.kind = Kind::BitBr;
                 ins.len = 2;
-                ins.bset =
-                    matches!(t, TKind::JsetReg | TKind::BrsetReg | TKind::JsetPp | TKind::BrsetPp);
-                ins.bpp =
-                    matches!(t, TKind::JclrPp | TKind::JsetPp | TKind::BrclrPp | TKind::BrsetPp);
+                ins.bset = matches!(
+                    t,
+                    TKind::JsetReg
+                        | TKind::BrsetReg
+                        | TKind::JsetPp
+                        | TKind::BrsetPp
+                        | TKind::JsetAa
+                        | TKind::BrsetAa
+                        | TKind::JsetQq
+                        | TKind::BrsetQq
+                        | TKind::JsetEa
+                        | TKind::BrsetEa
+                );
                 let rel = matches!(
                     t,
-                    TKind::BrclrReg | TKind::BrsetReg | TKind::BrclrPp | TKind::BrsetPp
+                    TKind::BrclrReg
+                        | TKind::BrsetReg
+                        | TKind::BrclrPp
+                        | TKind::BrsetPp
+                        | TKind::BrclrAa
+                        | TKind::BrsetAa
+                        | TKind::BrclrQq
+                        | TKind::BrsetQq
+                        | TKind::BrclrEa
+                        | TKind::BrsetEa
                 );
                 ins.bbit = (w & 0x1F) as u8;
                 ins.target = if rel { pc.wrapping_add(ins.w2) & 0x00FF_FFFF } else { ins.w2 };
-                if ins.bpp {
-                    ins.bspace = (w >> 6) & 1;
-                    ins.baddr = 0x00FF_FFC0 + ((w >> 8) & 0x3F);
-                } else {
-                    ins.breg = ((w >> 8) & 0x3F) as usize;
-                    if matches!(
-                        ins.breg,
-                        DSP_REG_A0 | DSP_REG_A1 | DSP_REG_A2 | DSP_REG_B0 | DSP_REG_B1 | DSP_REG_B2
-                    ) {
-                        return fallback(ins);
+                match t {
+                    TKind::JclrPp | TKind::JsetPp | TKind::BrclrPp | TKind::BrsetPp => {
+                        ins.bmode = 1;
+                        ins.bspace = (w >> 6) & 1;
+                        ins.baddr = 0x00FF_FFC0 + ((w >> 8) & 0x3F);
+                    }
+                    TKind::JclrQq | TKind::JsetQq | TKind::BrclrQq | TKind::BrsetQq => {
+                        ins.bmode = 1;
+                        ins.bspace = (w >> 6) & 1;
+                        ins.baddr = 0x00FF_FF80 + ((w >> 8) & 0x3F);
+                    }
+                    TKind::JclrAa | TKind::JsetAa | TKind::BrclrAa | TKind::BrsetAa => {
+                        ins.bmode = 1;
+                        ins.bspace = (w >> 6) & 1;
+                        ins.baddr = (w >> 8) & 0x3F;
+                    }
+                    TKind::JclrEa | TKind::JsetEa | TKind::BrclrEa | TKind::BrsetEa => {
+                        ins.bmode = 2;
+                        ins.bspace = (w >> 6) & 1;
+                    }
+                    _ => {
+                        ins.bmode = 0;
+                        ins.breg = ((w >> 8) & 0x3F) as usize;
+                        if matches!(
+                            ins.breg,
+                            DSP_REG_A0
+                                | DSP_REG_A1
+                                | DSP_REG_A2
+                                | DSP_REG_B0
+                                | DSP_REG_B1
+                                | DSP_REG_B2
+                        ) {
+                            return fallback(ins);
+                        }
                     }
                 }
                 ins.fr = 0;
@@ -3570,18 +3648,19 @@ mod imp {
                     self.transfer(ins.target);
                 }
                 Kind::BitBr => {
-                    if ins.bpp {
-                        self.spill();
-                        self.asm.mov_rr64(ARG0, if ins.bspace != 0 { Reg::Rbx } else { Reg::R15 });
-                        self.asm.mov_ri32(ARG1, ins.baddr);
-                        self.call_fn(if ins.bspace != 0 {
-                            h_read_y as *const () as usize
-                        } else {
-                            h_read_x as *const () as usize
-                        });
-                        self.asm.mov_rr32(Reg::R8, Reg::Rax);
-                    } else {
-                        self.src_reg(ins.breg, Reg::R8);
+                    match ins.bmode {
+                        1 => {
+                            self.rd_static(ins.bspace, ins.baddr, Reg::R8);
+                        }
+                        2 => {
+                            let mode = (ins.w >> 11) & 7;
+                            let n = ((ins.w >> 8) & 7) as usize;
+                            let _ = self.ea(mode, n, Reg::R10, 0);
+                            self.rd(ins.bspace, Reg::R10, Reg::R8);
+                        }
+                        _ => {
+                            self.src_reg(ins.breg, Reg::R8);
+                        }
                     }
                     let taken = self.new_label();
                     self.asm.bt_ri32(Reg::R8, ins.bbit);

@@ -209,6 +209,7 @@ impl DspCore {
     }
 
     /// Reads X, Y, or P memory directly without peripheral dispatch (used by the DMA engine).
+    #[inline]
     #[must_use]
     pub fn read_memory_direct(&self, space: u32, address: u32) -> u32 {
         static SAID_X_RD: AtomicBool = AtomicBool::new(false);
@@ -246,6 +247,7 @@ impl DspCore {
 
     /// Writes X, Y, or P memory directly without peripheral dispatch (used by the DMA engine).
     /// Writes to P memory invalidate the corresponding opcode cache slot and increment `pram_gen`.
+    #[inline]
     pub fn write_memory_direct(&mut self, space: u32, address: u32, value: u32) {
         static SAID_X_WR: AtomicBool = AtomicBool::new(false);
         static SAID_Y_WR: AtomicBool = AtomicBool::new(false);

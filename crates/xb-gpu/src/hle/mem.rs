@@ -720,7 +720,6 @@ pub struct Barrier {
     cspan: Box<[AtomicU32]>,
     wseq: Option<Box<[AtomicU32]>>,
     cseq: Option<Box<[AtomicU32]>>,
-    bseq: Option<Box<[AtomicU32]>>,
     wepoch: AtomicU32,
     host_marks: AtomicU32,
     watch: AtomicBool,
@@ -753,17 +752,14 @@ impl Barrier {
         let mut cspan = Vec::with_capacity(npages);
         cspan.resize_with(npages, || AtomicU32::new(0));
 
-        let (wseq, cseq, bseq) = if clean_enabled {
+        let (wseq, cseq) = if clean_enabled {
             let mut w = Vec::with_capacity(npages);
             w.resize_with(npages, || AtomicU32::new(0));
             let mut c = Vec::with_capacity(npages);
             c.resize_with(npages, || AtomicU32::new(0));
-            let nblocks = ((ram_size >> (PAGE_SHIFT + WBLOCK_SHIFT)) as usize) + 1;
-            let mut b = Vec::with_capacity(nblocks);
-            b.resize_with(nblocks, || AtomicU32::new(0));
-            (Some(w.into_boxed_slice()), Some(c.into_boxed_slice()), Some(b.into_boxed_slice()))
+            (Some(w.into_boxed_slice()), Some(c.into_boxed_slice()))
         } else {
-            (None, None, None)
+            (None, None)
         };
 
         Self {
@@ -775,7 +771,6 @@ impl Barrier {
             cspan: cspan.into_boxed_slice(),
             wseq,
             cseq,
-            bseq,
             wepoch: AtomicU32::new(0),
             host_marks: AtomicU32::new(0),
             watch: AtomicBool::new(false),
@@ -800,20 +795,26 @@ impl Barrier {
         len != 0 && u64::from(pa) + u64::from(len) <= self.ram_size
     }
 
-    fn wseq_bump(&self, pa: u32, len: u32) {
-        let (Some(wseq), Some(bseq)) = (&self.wseq, &self.bseq) else {
-            return;
+    #[inline]
+    fn wseq_bump_pages(&self, pa: u32, len: u32) -> bool {
+        let Some(wseq) = &self.wseq else {
+            return false;
         };
         if !self.in_ram(pa, len) {
-            return;
+            return false;
         }
         let first = (u64::from(pa) >> PAGE_SHIFT) as usize;
         let last = ((u64::from(pa) + u64::from(len) - 1) >> PAGE_SHIFT) as usize;
-        for p in first..=last {
-            wseq[p].fetch_add(1, Ordering::Release);
-            bseq[p >> WBLOCK_SHIFT].fetch_add(1, Ordering::Release);
+        for slot in &wseq[first..=last] {
+            slot.fetch_add(1, Ordering::Release);
         }
-        self.wepoch.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn wseq_bump(&self, pa: u32, len: u32) {
+        if self.wseq_bump_pages(pa, len) {
+            self.wepoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn stale_pages(&self, pa: u32, len: u32) -> Option<(u32, u32)> {
@@ -1232,8 +1233,9 @@ impl Barrier {
 
     /// Records that host/device code wrote `[pa, pa + len)` through the RAM
     /// view so cache lines and write sequences are updated.
+    #[inline]
     pub fn host_wrote(&self, pa: u32, len: u32) {
-        self.wseq_bump(pa, len);
+        self.wseq_bump_pages(pa, len);
     }
 
     /// Returns whether `[pa, pa + len)` was written by the CPU since the last
@@ -1306,7 +1308,7 @@ impl Barrier {
     /// Coarse write-sequence sum in 64-page blocks over `[pa, pa + len)`.
     #[must_use]
     pub fn wseq_blocks(&self, pa: u32, len: u32) -> u64 {
-        let Some(bseq) = &self.bseq else {
+        let Some(wseq) = &self.wseq else {
             return 0;
         };
         if !self.in_ram(pa, len) {
@@ -1314,9 +1316,11 @@ impl Barrier {
         }
         let b0 = (u64::from(pa) >> (PAGE_SHIFT + WBLOCK_SHIFT)) as usize;
         let b1 = ((u64::from(pa) + u64::from(len) - 1) >> (PAGE_SHIFT + WBLOCK_SHIFT)) as usize;
+        let p0 = b0 << WBLOCK_SHIFT;
+        let p1 = (((b1 + 1) << WBLOCK_SHIFT) - 1).min(wseq.len() - 1);
         let mut sum = 0u64;
-        for b in b0..=b1 {
-            sum += u64::from(bseq[b].load(Ordering::Acquire));
+        for slot in &wseq[p0..=p1] {
+            sum += u64::from(slot.load(Ordering::Acquire));
         }
         sum
     }
