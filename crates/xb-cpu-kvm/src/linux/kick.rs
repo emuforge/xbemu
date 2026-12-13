@@ -130,7 +130,7 @@ impl KickState {
                     libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, ptr::null_mut());
                     // The system call, not the C library's `gettid`: glibc
                     // has that only since 2.30, above the release build's
-                    // floor (`docker/Dockerfile`).
+                    // glibc 2.28 floor.
                     t.set(libc::syscall(libc::SYS_gettid) as libc::pid_t);
                 }
             }

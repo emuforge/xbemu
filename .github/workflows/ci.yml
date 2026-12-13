@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9].*', 'v[0-9].*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  # Linux (x86_64 and arm64, glibc and musl), macOS (arm64, with MoltenVK),
+  # Windows (x86_64), and Android (arm64) packages and forge-c cores.
+  release:
+    needs: emulator
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+    with:
+      linux_arm64: true
+      linux_musl: true
+      macos: true
+      macos_archs: arm64
+      macos_moltenvk: true
+      windows: true
+    # emuforge's key for the Android app, used only for pushes to main and version tags.
+    secrets: inherit
