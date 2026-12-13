@@ -617,8 +617,9 @@ impl DspPair {
             self.ep_dsp.core.is_idle = false;
             self.ep_dsp.core.cycle_count = 0;
             let mut ep_bus = EpBus { shared: &self.shared, frame_buf: Some(frame_buf) };
+            let step = if self.ep_realtime { 16 * GP_FRAME_CYCLES } else { 1000 };
             loop {
-                self.ep_dsp.run(1000, &mut ep_bus);
+                self.ep_dsp.run(step, &mut ep_bus);
                 if self.ep_dsp.core.is_idle || !self.ep_realtime {
                     break;
                 }

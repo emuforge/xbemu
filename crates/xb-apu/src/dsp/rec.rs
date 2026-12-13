@@ -2855,7 +2855,11 @@ mod imp {
         }
 
         fn transfer_plain(&mut self, to: u32) {
-            if to == self.pc0 {
+            self.transfer_plain_mode(to, self.mode);
+        }
+
+        fn transfer_plain_mode(&mut self, to: u32, target_mode: usize) {
+            if to == self.pc0 && target_mode == self.mode {
                 self.back_edge();
                 return;
             }
@@ -2864,7 +2868,7 @@ mod imp {
             }
             if (to as usize) < DSP_PRAM_SIZE {
                 self.warm_up();
-                let w = self.warm_table[self.mode][to as usize];
+                let w = self.warm_table[target_mode][to as usize];
                 if !w.is_null() {
                     self.asm.jmp_abs(w as usize);
                     return;
@@ -3447,13 +3451,26 @@ mod imp {
                         self.asm.and_mi32(rg(DSP_REG_SR), ((v << 8) | 0xFF) as i32);
                     }
                     if ins.term {
-                        self.flush_state(self.acc);
-                        self.asm.mov_rr64(ARG0, Reg::R15);
-                        self.asm.mov_ri32(ARG1, next);
-                        self.call_fn(h_next as *const () as usize);
-                        self.asm.test_rr64(Reg::Rax, Reg::Rax);
-                        self.asm.jcc_abs(Cc::E, self.exit_code);
-                        self.asm.jmp_r64(Reg::Rax);
+                        let keeps_lf = ins.iop != 0 || (v & 0x80) != 0;
+                        let la = next.wrapping_sub(1) & 0x00FF_FFFF;
+                        let not_la = next == 0 || la > 0xFFFF || self.la_cand[la as usize] == 0;
+                        if keeps_lf && not_la && (next as usize) < DSP_PRAM_SIZE {
+                            let new_scale = if ins.iop != 0 {
+                                (self.mode & 3) | (((v >> 2) & 3) as usize)
+                            } else {
+                                (self.mode & 3) & (((v >> 2) & 3) as usize)
+                            };
+                            let new_mode = (self.mode & 4) | new_scale;
+                            self.transfer_plain_mode(next, new_mode);
+                        } else {
+                            self.flush_state(self.acc);
+                            self.asm.mov_rr64(ARG0, Reg::R15);
+                            self.asm.mov_ri32(ARG1, next);
+                            self.call_fn(h_next as *const () as usize);
+                            self.asm.test_rr64(Reg::Rax, Reg::Rax);
+                            self.asm.jcc_abs(Cc::E, self.exit_code);
+                            self.asm.jmp_r64(Reg::Rax);
+                        }
                     }
                 }
                 Kind::Fallback => {

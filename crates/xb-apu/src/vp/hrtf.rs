@@ -35,6 +35,10 @@ const HRTF_MIRROR_BUF_LEN: usize = 2 * HRTF_BUFLEN + 2;
 pub struct HrtfEntry {
     /// 31-tap HRIR filter coefficients for `[left, right]` ears.
     pub hrir: [[f32; HRTF_NUM_TAPS]; 2],
+    /// Precomputed autocorrelation weights of `hrir` (`acf[0] = sum h[k]^2`,
+    /// `acf[m] = 2 * sum h[k] * h[k + m]` for `1 <= m < HRTF_NUM_TAPS`, zero-padded
+    /// to 32) for O(N) HRTF-off power-gain evaluation.
+    pub(crate) hrir_acf: [[f32; HRTF_TAPS_PADDED]; 2],
     /// Interaural time difference in samples (positive delays left, negative delays right).
     pub itd: f32,
 }
@@ -43,13 +47,41 @@ impl HrtfEntry {
     /// Creates a zero-initialized HRTF table entry.
     #[must_use]
     pub const fn new() -> Self {
-        Self { hrir: [[0.0; HRTF_NUM_TAPS]; 2], itd: 0.0 }
+        Self { hrir: [[0.0; HRTF_NUM_TAPS]; 2], hrir_acf: [[0.0; HRTF_TAPS_PADDED]; 2], itd: 0.0 }
+    }
+
+    /// Recomputes [`Self::hrir_acf`] for a single ear channel (`0` or `1`).
+    pub(crate) fn recompute_acf_channel(&mut self, ch: usize) {
+        let h = &self.hrir[ch];
+        let out = &mut self.hrir_acf[ch];
+        let mut s0 = 0.0_f32;
+        for &v in h {
+            s0 += v * v;
+        }
+        out[0] = s0;
+        for m in 1..HRTF_NUM_TAPS {
+            let mut s = 0.0_f32;
+            for k in 0..(HRTF_NUM_TAPS - m) {
+                s += h[k] * h[k + m];
+            }
+            out[m] = 2.0 * s;
+        }
+        out[HRTF_NUM_TAPS] = 0.0;
+    }
+
+    /// Recomputes [`Self::hrir_acf`] for both ear channels.
+    pub(crate) fn recompute_acf(&mut self) {
+        self.recompute_acf_channel(0);
+        self.recompute_acf_channel(1);
     }
 
     /// Saves or loads the HRTF entry through `io`.
     pub fn state(&mut self, io: &mut StateIo) {
         io.io(&mut self.hrir);
         io.io(&mut self.itd);
+        if io.loading() {
+            self.recompute_acf();
+        }
     }
 }
 
@@ -445,6 +477,46 @@ fn hrtf_dot(
     acc
 }
 
+/// Computes the 32-element dot product of `a` and `b` using AVX2/FMA when available.
+#[inline]
+pub(crate) fn dot_f32_32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert!(a.len() >= 32 && b.len() >= 32);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && a.len() >= 32 && b.len() >= 32 {
+        // SAFETY: `has_avx2_fma()` verified AVX2/FMA and both slices have at least 32 floats.
+        return unsafe { dot_f32_32_avx2(a.as_ptr(), b.as_ptr()) };
+    }
+    let mut acc = 0.0_f32;
+    for i in 0..32 {
+        acc += a[i] * b[i];
+    }
+    acc
+}
+
+/// # Safety
+/// Caller must guarantee AVX2 and FMA are supported and both pointers are valid
+/// for reading 32 `f32` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_32_avx2(ap: *const f32, bp: *const f32) -> f32 {
+    use core::arch::x86_64::*;
+    // SAFETY: Caller guarantees 32 readable `f32`s at `ap` and `bp` and AVX2+FMA.
+    unsafe {
+        let mut acc0 = _mm256_mul_ps(_mm256_loadu_ps(ap), _mm256_loadu_ps(bp));
+        let mut acc1 = _mm256_mul_ps(_mm256_loadu_ps(ap.add(8)), _mm256_loadu_ps(bp.add(8)));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(16)), _mm256_loadu_ps(bp.add(16)), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(24)), _mm256_loadu_ps(bp.add(24)), acc1);
+        let sum = _mm256_add_ps(acc0, acc1);
+        let lo = _mm256_castps256_ps128(sum);
+        let hi = _mm256_extractf128_ps(sum, 1);
+        let s128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(s128);
+        let s64 = _mm_add_ps(s128, shuf);
+        let hi64 = _mm_movehl_ps(shuf, s64);
+        _mm_cvtss_f32(_mm_add_ss(s64, hi64))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +615,32 @@ mod tests {
         restored.state(&mut load);
         assert!(load.failed().is_none());
         assert_eq!(restored, filter);
+    }
+
+    #[test]
+    fn hrir_acf_dot_matches_toeplitz_quadratic_form() {
+        let mut entry = HrtfEntry::new();
+        for (ch, taps) in entry.hrir.iter_mut().enumerate() {
+            for (k, tap) in taps.iter_mut().enumerate() {
+                *tap = (((k * 7 + ch * 13) as f32) * 0.19).sin() * 0.5;
+            }
+        }
+        entry.recompute_acf();
+        let mut acf = [0.0_f32; 32];
+        for (m, slot) in acf.iter_mut().enumerate().take(HRTF_NUM_TAPS) {
+            *slot = (-(m as f32) * 0.15).exp() * ((m as f32) * 0.4).cos();
+        }
+        for ch in 0..2 {
+            let mut ref_p = 0.0_f32;
+            for k in 0..HRTF_NUM_TAPS {
+                let mut hr = 0.0_f32;
+                for j in 0..HRTF_NUM_TAPS {
+                    hr += entry.hrir[ch][j] * acf[k.abs_diff(j)];
+                }
+                ref_p += entry.hrir[ch][k] * hr;
+            }
+            let fast_p = dot_f32_32(&entry.hrir_acf[ch], &acf);
+            assert!((fast_p - ref_p).abs() < 1e-5, "ch {ch}: fast={fast_p} ref={ref_p}");
+        }
     }
 }

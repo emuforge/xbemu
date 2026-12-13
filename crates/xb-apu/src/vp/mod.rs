@@ -772,6 +772,7 @@ impl VoiceProcessor {
                         *tap = hrir_tap_to_float(b);
                     }
                 }
+                entry.recompute_acf();
             }
             hrtf.hrir_sm = 2;
         }
@@ -1385,6 +1386,7 @@ impl VoiceProcessor {
         let entry = hrtf.current_entry as usize;
         if entry < HRTF_ENTRY_COUNT && channel < 2 && coeff_idx < HRTF_NUM_TAPS {
             hrtf.entries[entry].hrir[channel][coeff_idx] = hrir_tap_to_float(value);
+            hrtf.entries[entry].recompute_acf_channel(channel);
             hrtf.hrir_sm = 2;
         }
     }
@@ -1746,6 +1748,7 @@ impl VoiceProcessor {
                 if entry < HRTF_ENTRY_COUNT {
                     hrtf.entries[entry].hrir[0][30] = hrir_tap_to_float(left30);
                     hrtf.entries[entry].hrir[1][30] = hrir_tap_to_float(right30);
+                    hrtf.entries[entry].recompute_acf();
                     hrtf.entries[entry].itd = s6p9_to_float(itd);
                     hrtf.hrir_sm = 2;
                 }
@@ -2779,25 +2782,19 @@ impl VoiceProcessor {
                     }
                     vf.ear_hist.copy_from_slice(&x[NUM_SAMPLES_PER_FRAME..]);
 
+                    let cur = &x[HRTF_NUM_TAPS..HRTF_NUM_TAPS + NUM_SAMPLES_PER_FRAME];
                     for m in 0..HRTF_NUM_TAPS {
-                        let mut r = 0.0_f32;
-                        for i in HRTF_NUM_TAPS..(HRTF_NUM_TAPS + NUM_SAMPLES_PER_FRAME) {
-                            r += x[i] * x[i - m];
-                        }
+                        let lag = &x[HRTF_NUM_TAPS - m..HRTF_NUM_TAPS + NUM_SAMPLES_PER_FRAME - m];
+                        let r = hrtf::dot_f32_32(cur, lag);
                         vf.ear_acf[m] += (r - vf.ear_acf[m]) * (1.0 / 16.0);
                     }
 
+                    let mut ear_acf_pad = [0.0_f32; 32];
+                    ear_acf_pad[..HRTF_NUM_TAPS].copy_from_slice(&vf.ear_acf);
                     for ch in 0..2 {
                         let mut to = if vf.ear_level_set { vf.ear_level[ch] } else { 0.0 };
                         if vf.ear_acf[0] > 1e-20 {
-                            let mut p = 0.0_f32;
-                            for k in 0..HRTF_NUM_TAPS {
-                                let mut hr = 0.0_f32;
-                                for j in 0..HRTF_NUM_TAPS {
-                                    hr += entry.hrir[ch][j] * vf.ear_acf[k.abs_diff(j)];
-                                }
-                                p += entry.hrir[ch][k] * hr;
-                            }
+                            let p = hrtf::dot_f32_32(&entry.hrir_acf[ch], &ear_acf_pad);
                             to = (p.max(0.0) / vf.ear_acf[0]).sqrt();
                         }
                         let from = if vf.ear_level_set { vf.ear_level[ch] } else { to };
