@@ -2290,7 +2290,7 @@ struct LastPipeKey {
 
 struct LastPipeCache {
     key: LastPipeKey,
-    built: BuiltDrawState,
+    built: Arc<BuiltDrawState>,
     key_hash: u64,
     pipe: vk::Pipeline,
 }
@@ -2435,7 +2435,7 @@ pub struct DrawEngine {
     st_valid: bool,
     state_gen: u64,
     stage_smp_cache: [(u64, u16, bool, u32, vk::Sampler); HLE_TSS_STAGES],
-    pipe_cache: [Option<LastPipeCache>; 4],
+    pipe_cache: [Option<Box<LastPipeCache>>; 8],
     last_draw: Option<HleCmdDraw>,
     more_valid: bool,
     more_vfirst: u32,
@@ -2703,7 +2703,7 @@ impl DrawEngine {
             st_valid: false,
             state_gen: 1,
             stage_smp_cache: [(0, 0, false, 0, default_sampler); HLE_TSS_STAGES],
-            pipe_cache: [None, None, None, None],
+            pipe_cache: [const { None }; 8],
             last_draw: None,
             more_valid: false,
             more_vfirst: 0,
@@ -3801,7 +3801,7 @@ impl DrawEngine {
         }
         self.active_snap = None;
         self.fb_last = FbLast::default();
-        self.pipe_cache = [None, None, None, None];
+        self.pipe_cache = [const { None }; 8];
         self.state_lost();
         self.more_reset();
     }
@@ -3991,7 +3991,7 @@ impl DrawEngine {
                 self.pipe_cache.swap(0, hit_idx);
             }
             let entry = self.pipe_cache[0].as_ref().expect("cache hit");
-            (entry.built.clone(), entry.key_hash, entry.pipe)
+            (Arc::clone(&entry.built), entry.key_hash, entry.pipe)
         } else {
             let built = self.build_draw_state(
                 ctx.surf_pool,
@@ -4215,12 +4215,15 @@ impl DrawEngine {
                     }
                 }
             };
+            let built = Arc::new(built);
             if !using_uber && !vsh_has_pending {
-                self.pipe_cache[3] = self.pipe_cache[2].take();
-                self.pipe_cache[2] = self.pipe_cache[1].take();
-                self.pipe_cache[1] = self.pipe_cache[0].take();
-                self.pipe_cache[0] =
-                    Some(LastPipeCache { key: fast_key, built: built.clone(), key_hash, pipe });
+                self.pipe_cache.rotate_right(1);
+                self.pipe_cache[0] = Some(Box::new(LastPipeCache {
+                    key: fast_key,
+                    built: Arc::clone(&built),
+                    key_hash,
+                    pipe,
+                }));
             }
             (built, key_hash, pipe)
         };

@@ -304,6 +304,9 @@ pub(crate) struct SpinState {
     pub run_at: Option<std::time::Instant>,
     /// The last proof, if the last look was one.
     pub proof: Option<crate::spin::Proof>,
+    /// Recently proven wait loops kept across transient misses so returning
+    /// to the same loop hits `Proof::holds` instead of re-walking.
+    pub proof_cache: [Option<Box<crate::spin::Proof>>; 4],
     /// What the samples said, while the census runs. It decides nothing.
     pub census: crate::spin::SpinCensus,
     /// A proof that holds until a reading of the clock, being checked
@@ -1544,27 +1547,98 @@ impl Kernel {
         true
     }
 
-    /// [`Kernel::walk_here`], with the last proof in place of the walk while
-    /// it holds: a wait is proven again up to a thousand times a second, and
-    /// a walk can have 2,000 instructions.
+    /// [`Kernel::walk_here`], with the last proof (and recent proof cache) in
+    /// place of the walk while it holds: a wait is proven again up to a
+    /// thousand times a second, and a walk can have 2,000 instructions.
     fn look_here(&mut self, p: &mut dyn Platform) -> Result<(), crate::spin::Miss> {
-        let walk = self.walk_here(self.spin.proof.as_ref(), p);
+        let regs = self.frame.regs;
+        let running =
+            self.current.is_some_and(|t| self.threads[t].state == ps::ThreadState::Running);
+        let not_walked = if !running || self.stop.is_some() {
+            Some(Why::NoThread)
+        } else if regs.eflags & eflags::IF == 0 {
+            Some(Why::Masked)
+        } else if self.irql() >= 2 {
+            Some(Why::Irql)
+        } else {
+            None
+        };
+        if let Some(why) = not_walked {
+            let miss = crate::spin::Miss { why, at: regs.eip };
+            if census_on() {
+                *self.spin.census.look_misses.entry((miss.why, miss.at)).or_default() += 1;
+            }
+            self.stash_current_proof();
+            return Err(miss);
+        }
+        self.look_here_inner(regs, p)
+    }
+
+    fn stash_current_proof(&mut self) {
+        if let Some(old) = self.spin.proof.take() {
+            self.spin.proof_cache.rotate_right(1);
+            self.spin.proof_cache[0] = Some(Box::new(old));
+        }
+    }
+
+    fn look_here_inner(
+        &mut self,
+        regs: xb_cpu::Regs,
+        p: &mut dyn Platform,
+    ) -> Result<(), crate::spin::Miss> {
+        enum Hit {
+            Current,
+            Cached(usize),
+            Proven(Box<crate::spin::Proof>),
+        }
+        let res: Result<Hit, crate::spin::Miss> = {
+            let gm = &self.gm;
+            let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+            let alone = self.yield_finds_none();
+            let env = crate::spin::Env {
+                read: &read,
+                trap: (TRAP_VA, TRAP_VA + TRAP_LEN),
+                alone,
+                kernel: &SpinView(self, Some(std::cell::RefCell::new(p))),
+            };
+            if self.spin.proof.as_ref().is_some_and(|last| last.holds(&regs, &env)) {
+                Ok(Hit::Current)
+            } else if let Some(idx) = self
+                .spin
+                .proof_cache
+                .iter()
+                .position(|c| c.as_deref().is_some_and(|pr| pr.holds(&regs, &env)))
+            {
+                Ok(Hit::Cached(idx))
+            } else {
+                crate::spin::prove_wait_loop_for(&regs, &env, census_on())
+                    .map(|pr| Hit::Proven(Box::new(pr)))
+            }
+        };
         if census_on() {
             let c = &mut self.spin.census;
-            match &walk {
-                Ok(None) => c.look_held += 1,
-                Ok(Some(_)) => c.look_proven += 1,
+            match &res {
+                Ok(Hit::Current | Hit::Cached(_)) => c.look_held += 1,
+                Ok(Hit::Proven(_)) => c.look_proven += 1,
                 Err(m) => *c.look_misses.entry((m.why, m.at)).or_default() += 1,
             }
         }
-        match walk {
-            Ok(None) => Ok(()),
-            Ok(proof) => {
-                self.spin.proof = proof;
+        match res {
+            Ok(Hit::Current) => Ok(()),
+            Ok(Hit::Cached(idx)) => {
+                let hit = self.spin.proof_cache[idx].take();
+                if let Some(old) = self.spin.proof.replace(*hit.expect("cached hit")) {
+                    self.spin.proof_cache[idx] = Some(Box::new(old));
+                }
+                Ok(())
+            }
+            Ok(Hit::Proven(proof)) => {
+                self.stash_current_proof();
+                self.spin.proof = Some(*proof);
                 Ok(())
             }
             Err(miss) => {
-                self.spin.proof = None;
+                self.stash_current_proof();
                 Err(miss)
             }
         }

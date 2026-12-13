@@ -363,24 +363,24 @@ impl Proof {
     /// Whether every byte the walk read is RAM, with the value it used:
     /// runs of addresses (they are in order) read at once.
     fn read_holds(&self, env: &Env) -> bool {
-        let mut buf = Vec::new();
+        let mut buf = [0u8; 256];
         let mut i = 0;
         while i < self.read.len() {
             let start = self.read[i].0;
             let mut n = 1;
             while i + n < self.read.len()
-                && n < 4096
+                && n < buf.len()
                 && self.read[i + n].0 == start.wrapping_add(n as u32)
             {
                 n += 1;
             }
-            buf.resize(n, 0);
-            if !(env.read)(start, &mut buf) {
+            let slice = &mut buf[..n];
+            if !(env.read)(start, slice) {
                 return false;
             }
             if !self.read[i..i + n]
                 .iter()
-                .zip(&buf)
+                .zip(slice.iter())
                 .all(|(&(_, was), &b)| was.is_none_or(|w| w == b))
             {
                 return false;
@@ -414,7 +414,7 @@ impl Proof {
 /// Bytes of RAM the walk reads at once, and lines it keeps, by address
 /// ([`Walk::byte`]).
 const LINE: u32 = 64;
-const LINES: usize = 32;
+const LINES: usize = 64;
 
 /// Device registers are from here up (`docs/architecture.md`).
 const DEVICES: u32 = 0xFD00_0000;
@@ -601,7 +601,7 @@ struct Walk<'a> {
     /// Lines of RAM read, by address, [`LINES`] of them ([`Walk::byte`]):
     /// `(line_addr, recorded_read_mask, bytes)`.
     lines: RefCell<[(u32, u64, [u8; LINE as usize]); LINES]>,
-    lines_valid: Cell<u32>,
+    lines_valid: Cell<u64>,
     /// Device registers read ([`KernelView::device_read`]), and the device
     /// state written: key, at the start, now, and the instruction that first
     /// changed it.
@@ -1093,7 +1093,7 @@ impl<'a> Walk<'a> {
     fn byte(&self, a: u32, out: &mut u8) -> bool {
         let line = a & !(LINE - 1);
         let slot = ((line / LINE) as usize) & (LINES - 1);
-        let bit = 1u32 << slot;
+        let bit = 1u64 << slot;
         let mut lines = self.lines.borrow_mut();
         if (self.lines_valid.get() & bit) == 0 || lines[slot].0 != line {
             let mut bytes = [0u8; LINE as usize];
@@ -1119,7 +1119,7 @@ impl<'a> Walk<'a> {
         let line = a & !(LINE - 1);
         let off = (a - line) as usize;
         let slot = ((line / LINE) as usize) & (LINES - 1);
-        let slot_bit = 1u32 << slot;
+        let slot_bit = 1u64 << slot;
         let byte_bit = 1u64 << off;
         let mut lines = self.lines.borrow_mut();
         if (self.lines_valid.get() & slot_bit) == 0 || lines[slot].0 != line {

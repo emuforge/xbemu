@@ -7841,7 +7841,9 @@ impl PbDraw {
         // Fog carry-over state: only consumed on programmable draws.
         cmd.fog_carry_on = 0;
         if is_prog {
-            if self.shared.fogc_idle.swap(false, Ordering::AcqRel) {
+            if self.shared.fogc_idle.load(Ordering::Relaxed)
+                && self.shared.fogc_idle.swap(false, Ordering::AcqRel)
+            {
                 self.fogc.next = 0;
             }
             let fog_en = self.reg(0x02A4) != 0;
