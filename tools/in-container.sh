@@ -28,7 +28,6 @@ exec "$engine" run --rm \
     -e CARGO_NET_RETRY=10 \
     -e CARGO_HOME=/src/target/docker/cargo-home \
     -e CARGO_TARGET_DIR=/src/target/docker \
-    -e XBEMU_DEPS_DIR=/src/target/docker/deps \
     -e EMUFORGE_BUILD_COMMIT="$commit" \
     -e FILE_PREFIX="${FILE_PREFIX:-}" \
     "$image" "$@"

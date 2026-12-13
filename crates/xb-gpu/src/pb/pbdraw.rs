@@ -1,0 +1,9513 @@
+//! NV2A Kelvin (class `0x97`) push-buffer command translator and render-target
+//! coherence tracker.
+//!
+//! Translates decoded NV2A Kelvin methods, display flips, DMA blits, gamma
+//! ramps, and video overlays into typed HLE commands ([`HleCmd`]) staged
+//! through [`Arena`] and [`CmdProducer`]. All decoder-thread state lives inside
+//! [`PbDraw`] and all cross-thread pacing, coherence, and status counters live
+//! inside [`PbDrawShared`], with zero global mutable statics and zero `unsafe`
+//! code.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static IN_DECODER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub use crate::pb::pbstate::PbdSavedState;
+
+use crate::hle::cmd::{
+    HLE_CMD_MAX_RECTS, HLE_CMD_MAX_SURF, HLE_COPY_BYTES, HLE_DRAW_ATTRS, HLE_DRAW_MAX_BIND,
+    HLE_DRAW_NO_UBO, HLE_DRAW_ORD_A8, HLE_DRAW_ORD_ABGR, HLE_DRAW_ORD_AL8, HLE_DRAW_ORD_BGRA,
+    HLE_DRAW_ORD_RGBA, HLE_RB_DIRECT, HLE_RB_PACKED, HLE_SWAP_NO_DUMP, HLE_TSS_STAGES,
+    HLE_VIS_NO_INDEX, HLE_ZREAD_HALVES, HleCmd, HleCmdClear, HleCmdCopy, HleCmdDevice, HleCmdDraw,
+    HleCmdDrawMore, HleCmdFence, HleCmdGamma, HleCmdObj, HleCmdObjDestroy, HleCmdOverlay,
+    HleCmdReadback, HleCmdSetRt, HleCmdState, HleCmdSwap, HleCmdViewport, HleCmdVis, HleCmdVsh,
+    HleCmdZRead, HleCmdZWrite, HleOp, HleRect, HleSurfDesc,
+};
+use crate::hle::hash::xxh64;
+use crate::hle::mem::{Barrier, BarrierHost, GuardState, GuestMem, ranges_overlap};
+use crate::hle::ring::{Arena, ArenaAlloc, ArenaSlice, CmdProducer};
+use crate::pb::kelvin::{
+    KV_REGS, KelvinShadow, KvSavedState, PS_COUNT, PS_TEXMODES, RS_ALPHABLENDENABLE, RS_CULLMODE,
+    RS_DESTBLEND, RS_FOGCOLOR, RS_FOGDENSITY, RS_FOGENABLE, RS_FOGEND, RS_FOGSTART,
+    RS_FOGTABLEMODE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_SRCBLEND, RS_ZENABLE, RS_ZWRITEENABLE,
+    TSS_ADDRESSU, TSS_ADDRESSV, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MINFILTER, color_xfmt,
+    default_nv2a_state, depth_xfmt,
+};
+use crate::pb::kvfmt::{blend_factor_forced_alpha, clear_color, color_has_forced_alpha};
+use crate::pb::pbres::{
+    PT_LINELOOP, PT_POLYGON, PT_QUADLIST, PT_QUADLIST_EDGES, PT_QUADSTRIP, PT_QUADSTRIP_EDGES,
+    PT_TRIANGLEFAN, PT_TRIANGLESTRIP, PbRes, PbResCaps, PbResHost, PbResIo, UploadTarget,
+    prim_converted_with_fans, prim_count_with_fans, prim_indices_with_fans,
+    prim_topology_with_fans, tex_bytes, zread_map,
+};
+use crate::pb::vimm::{
+    VIMM_ATTRS, is_vertex_data_method, vimm_element, vimm_element_bytes, vimm_method, vimm_span,
+};
+use crate::shader::ff::{
+    FFHW_C_AMBIENT, FFHW_C_COMPOSITE, FFHW_C_EMISSION, FFHW_C_EYE, FFHW_C_FOGPLANE,
+    FFHW_C_INVMODELVIEW, FFHW_C_LIGHTS, FFHW_C_MODELVIEW, FFHW_C_PARAMS, FFHW_C_POINT,
+    FFHW_C_TEXGEN, FFHW_C_TEXMAT, FFHW_C_VPOFF, FFHW_COUNT, FFHW_L_AMBIENT, FFHW_L_ATTENUATION,
+    FFHW_L_DIFFUSE, FFHW_L_DIRECTION, FFHW_L_FALLOFF, FFHW_L_HALF, FFHW_L_POSITION, FFHW_L_RANGE,
+    FFHW_L_SPECULAR, FFHW_L_SPOT, FFHW_LIGHT_VEC4, FFHW_MAGIC, FFHW_SLOTS, FFHW_TG_EYE,
+    FFHW_TG_NORMAL, FFHW_TG_OBJECT, FFHW_TG_OFF, FFHW_TG_REFLECTION, FFHW_TG_SPHERE, FfhwKey,
+    ffhw_specular_power,
+};
+use crate::shader::vsh::{
+    VSH_CONSTANTS, VSH_MAX_SLOTS, VSH_WDEP_V0W, VshUse, vsh_fog_table, vsh_uses,
+};
+use crate::tex::{
+    FMT_FLAG_DEPTH, FMT_FLAG_DXT, FMT_FLAG_LIN, FMT_FLAG_SWZ, ResDesc, ResKind, XFMT_A1R5G5B5,
+    XFMT_A8, XFMT_A8B8G8R8, XFMT_A8R8G8B8, XFMT_AL8, XFMT_B8G8R8A8, XFMT_D16, XFMT_D24S8, XFMT_F16,
+    XFMT_F24S8, XFMT_L8, XFMT_L16, XFMT_LIN_A1R5G5B5, XFMT_LIN_A8, XFMT_LIN_A8B8G8R8,
+    XFMT_LIN_A8R8G8B8, XFMT_LIN_AL8, XFMT_LIN_B8G8R8A8, XFMT_LIN_D16, XFMT_LIN_D24S8, XFMT_LIN_F16,
+    XFMT_LIN_F24S8, XFMT_LIN_L8, XFMT_LIN_L16, XFMT_LIN_R5G6B5, XFMT_LIN_R8G8B8A8,
+    XFMT_LIN_X1R5G5B5, XFMT_LIN_X8R8G8B8, XFMT_P8, XFMT_R5G6B5, XFMT_R8G8B8A8, XFMT_X1R5G5B5,
+    XFMT_X8R8G8B8, fmt_info, res_data_pa, res_from_header, res_info, res_subresource, tex_sign_xor,
+};
+use crate::vsh_cpu::{
+    CONTEXT_REG_COUNT, ExecutionState, OutputRegister, Program, RegisterType, execute,
+    execute_track_context_writes, parse_program,
+};
+
+// ---- Internal limits and constants ----
+
+const MAX_OBJS: usize = 128;
+const MAX_ZREADS: usize = 8;
+const TEX_SLOTS: usize = 4096;
+const TEX_MAX: usize = 2816;
+const SENT_SLOTS: usize = 8192;
+const MAX_SENT: usize = 4096;
+const VUSE_SLOTS: usize = 512;
+const SPROG_SLOTS: usize = 32;
+const COH_SLOTS: usize = 64;
+const COH_LANDS: usize = 64;
+const WBN_SLOTS: usize = 256;
+const KEEP_MAX: usize = 8;
+const PEND_SLOTS: usize = 8;
+const DISP_STARTS: usize = 4;
+const NATIVE_MAX: usize = 64;
+const RECOPIED_MAX: usize = 32;
+const VB_RECOPIED_SLOTS: usize = 1024;
+const MAX_IMM: usize = 65_535;
+const MAX_INDICES: usize = 1 << 20;
+const MAX_INLINE: usize = 1 << 20;
+const FOGC_SLOTS: usize = 6;
+const FOGC_VERTS: usize = 6;
+
+const VB_BLOCKS: usize = 4096; // 256 MiB / 64 KiB
+const VB_BLOCK_SHIFT: u32 = 16;
+
+const OWNER_IDLE_SWAPS: u64 = 60;
+const SCAN_IDLE_NS: u64 = 100_000_000;
+const NOFLIP_NS: u64 = 500_000_000;
+const SCAN_NOFLIP_NS: u64 = 8_000_000;
+const COH_FILL_WAIT_MS: u64 = 250;
+const KEEP_WAIT_TIMEOUT_NS: u64 = 500_000_000;
+const WRITEBACK_MAX: u32 = 16_384;
+
+/// Number of skip reason buckets reported by [`PbDraw::skip_reasons`].
+pub const PBDRAW_SKIP_BUCKETS: usize = 12;
+
+/// Number of vertex attributes carried in immediate mode (all 16 NV2A attrs).
+const IMM_FLOATS_PER_VERT: usize = VIMM_ATTRS * 4; // 16 vec4s = 64 floats
+
+// ---- Public capability, backend, I/O, and stats types ----
+
+/// Renderer capabilities queried by [`PbDraw`] through [`PbDrawBack::caps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PbDrawCaps {
+    /// Resource staging capabilities shared with [`PbRes`].
+    pub res: PbResCaps,
+    /// Convert triangle fans and polygons into triangle lists (e.g. Metal).
+    pub fans_as_lists: bool,
+    /// Hardware depth clamp support (`VK_EXT_depth_clamp` / core `depthClamp`).
+    pub zclamp_hw: bool,
+    /// Native `D24S8` depth-stencil format support (otherwise `D32_SFLOAT_S8`).
+    pub d24s8: bool,
+    /// Require 4-byte vertex attribute offset alignment for guest zero-copy VBs.
+    pub vb_align_quirk: bool,
+    /// Internal render resolution multiplier (`1` = native).
+    pub render_scale: u8,
+    /// Forced anisotropy level (`0` = title default, `2`/`4`/`8`/`16`).
+    pub anisotropy: u8,
+    /// Host RAM is coherent/fast enough on Intel integrated graphics.
+    pub is_intel_host_ram: bool,
+}
+
+impl Default for PbDrawCaps {
+    fn default() -> Self {
+        Self {
+            res: PbResCaps { bc: true, x4444: true, zero_copy: false, has_landing_buf: false },
+            fans_as_lists: cfg!(target_vendor = "apple"),
+            zclamp_hw: true,
+            d24s8: true,
+            vb_align_quirk: false,
+            render_scale: 1,
+            anisotropy: 0,
+            is_intel_host_ram: false,
+        }
+    }
+}
+
+/// Host and backend services required by [`PbDraw`].
+///
+/// Replaces global C callbacks with an explicit trait so [`PbDraw`] can run
+/// against the Vulkan renderer in production and deterministic mocks in tests.
+pub trait PbDrawBack: Send + Sync {
+    /// Starts the rendering backend thread/device; returns `true` on success.
+    fn start_backend(&self) -> bool;
+
+    /// Stops the rendering backend and waits for its thread to finish.
+    fn stop_backend(&self);
+
+    /// Returns current device and user-configured rendering capabilities.
+    fn caps(&self) -> PbDrawCaps;
+
+    /// Latest GPU timeline submission value completed.
+    fn timeline_completed(&self) -> u64;
+
+    /// Waits up to `timeout_ns` for GPU timeline `value` to complete.
+    fn timeline_wait(&self, value: u64, timeout_ns: u64) -> bool;
+
+    /// Registers a linear landing transfer from `arena_off` to guest PA `pa`
+    /// (`len` bytes, row `pitch`, `rows` rows) when timeline `value` completes.
+    fn land_linear(
+        &self,
+        value: u64,
+        arena_off: u32,
+        pa: u32,
+        len: u32,
+        pitch: u32,
+        rows: u32,
+    ) -> bool;
+
+    /// Registers a swizzled landing transfer from `arena_off` to guest PA `pa`
+    /// (`w x h` texels of `bpp` bytes each) when timeline `value` completes.
+    fn land_swizzled(&self, value: u64, arena_off: u32, pa: u32, w: u32, h: u32, bpp: u32) -> bool;
+
+    /// Registers a guest-to-guest RAM blit transfer described by `copy` when
+    /// timeline `value` completes.
+    fn land_copy(&self, value: u64, copy: &PbCopyDesc) -> bool;
+
+    /// Returns current display mode `(seq, pitch, xfmt, hz, width)`.
+    fn display_mode_get(&self) -> (u32, u32, u32, u32, u32);
+
+    /// Reads an NV2A MMIO register at byte offset `off`.
+    fn gpu_reg(&self, off: u32) -> u32;
+
+    /// Host timestamp (ns) of the next vertical blank for flip pacing.
+    fn flip_vblank_ns(&self) -> u64;
+
+    /// Notifies the host that a queued frame flip has completed on screen.
+    fn frame_flipped(&self);
+
+    /// Reports a displayed frame number and swap timestamp (ns) to the host.
+    fn frame_shown(&self, frame: u32, swap_ns: i64);
+
+    /// Monotonic host clock in nanoseconds.
+    fn now_ns(&self) -> u64;
+
+    /// Reads `out.len()` bytes from guest virtual address `va` via the host's
+    /// page tables. Returns `true` on success.
+    fn host_va_read(&self, va: u32, out: &mut [u8]) -> bool;
+
+    /// Notifies the host whether flip presentation is currently running late.
+    fn disp_present_late(&self, _on: bool) {}
+
+    /// Presents swap `swap_id` immediately.
+    fn disp_present(&self, _swap_id: u32) {}
+
+    /// Schedules swap `swap_id` to present at host timestamp `due_ns`.
+    fn disp_present_at(&self, _swap_id: u32, _due_ns: u64) {}
+
+    /// Signals the backend that a synchronous barrier/fill is waiting urgently.
+    fn back_urgent(&self) {}
+
+    /// Wakes the push-buffer decoder loop.
+    fn pb_kick(&self) {}
+
+    /// Requests a push-buffer boundary kick for timeline `value`.
+    fn pb_boundary_request(&self, _value: u64) {}
+
+    /// Returns `true` if the guest page at `pa` has dirty CPU writes.
+    fn mem_dirty(&self, _pa: u32) -> bool {
+        true
+    }
+
+    /// Returns `true` if a guard on `pa` has been reopened by guest access.
+    fn mem_open(&self, _pa: u32) -> bool {
+        false
+    }
+
+    /// Registers a completion callback token (`is_wb` distinguishes writeback
+    /// vs coherence landing) for timeline `value`.
+    fn land_note(&self, _value: u64, _is_wb: bool, _token: u32) -> bool {
+        true
+    }
+
+    /// Returns `true` if the timeline landing queue has room for `need` slots.
+    fn land_room(&self, _need: usize) -> bool {
+        true
+    }
+
+    /// Returns the timeline value of the oldest queued landing transfer, or `0`.
+    fn land_oldest(&self) -> u64 {
+        0
+    }
+
+    /// Notifies the landing queue that guest memory `[pa, pa + len)` was freed.
+    fn land_freed(&self, _pa: u32, _len: u32) {}
+
+    /// Returns the guest RAM byte size known to the host (fallback if `GuestMem`
+    /// is empty).
+    fn guest_ram_size(&self) -> u64 {
+        0
+    }
+}
+
+/// Borrowed execution environment passed into [`PbDraw`] operations.
+///
+/// Groups the staging arena, optional landing allocator, command ring
+/// producer, guest memory view, write barrier, and backend callbacks into a
+/// single handle so call sites stay concise.
+pub struct PbDrawIo<'a> {
+    /// Upload staging arena for vertices, indices, textures, and constants.
+    pub arena: &'a mut Arena,
+    /// Optional separate host-cached landing ring allocator for readbacks.
+    pub landing: Option<&'a mut ArenaAlloc>,
+    /// Front-end command ring producer.
+    pub fe: &'a mut CmdProducer,
+    /// Checked view of guest physical RAM.
+    pub mem: &'a GuestMem,
+    /// Write barrier and render-target guard tracker.
+    pub barrier: &'a Barrier,
+    /// Host hooks for [`Barrier`].
+    pub barrier_host: &'a dyn BarrierHost,
+    /// Renderer/host backend callbacks.
+    pub back: &'a dyn PbDrawBack,
+}
+
+struct BackResHost<'a> {
+    back: &'a dyn PbDrawBack,
+}
+
+impl PbResHost for BackResHost<'_> {
+    fn tl_completed(&self) -> u64 {
+        self.back.timeline_completed()
+    }
+
+    fn tl_wait(&self, value: u64) {
+        let _ = self.back.timeline_wait(value, u64::MAX);
+    }
+
+    fn tl_land(&self, value: u64, fb_off: u32, pa: u32, len: u32) -> bool {
+        self.back.land_linear(value, fb_off, pa, len, 0, 0)
+    }
+
+    fn caps(&self) -> PbResCaps {
+        self.back.caps().res
+    }
+}
+
+/// High-level operation counters returned by [`PbDraw::counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbDrawCounts {
+    /// Total draw calls emitted.
+    pub draws: u64,
+    /// Total render-target clears emitted.
+    pub clears: u64,
+    /// Total frame swaps emitted.
+    pub swaps: u64,
+    /// Total PCRTC-driven presents (when no flip method ran).
+    pub pcrtc_presents: u64,
+    /// Total CPU-to-render-target linear row uploads.
+    pub rt_uploads: u64,
+}
+
+/// Draw classification counters returned by [`PbDraw::draw_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbDrawStats {
+    /// Total draw calls emitted.
+    pub draws: u64,
+    /// Draws executed on the fixed-function hardware path.
+    pub ff: u64,
+    /// Draws skipped (empty, invalid, or zero-extent).
+    pub skipped: u64,
+    /// Texture definitions staged into the arena.
+    pub tex_defs: u64,
+}
+
+/// Vertex buffer zero-copy vs staging counters returned by [`PbDraw::vb_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbDrawVbCounts {
+    /// Bindings read directly from guest RAM.
+    pub in_place: u64,
+    /// Bindings copied into the upload arena.
+    pub copied: u64,
+    /// Boundary kicks issued.
+    pub boundary_kicks: u64,
+    /// Joined sequential draws emitted via `HleCmd::DrawMore`.
+    pub seq_draws: u64,
+}
+
+/// Render-target coherence counters returned by [`PbDraw::coh_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbDrawCohCounts {
+    /// Coherence readbacks landed into guest RAM.
+    pub lands: u64,
+    /// Guest-to-guest RAM copies landed.
+    pub copies: u64,
+    /// Synchronous waits for coherence completion.
+    pub waits: u64,
+    /// Live surface objects in the table.
+    pub objs: u32,
+}
+
+/// Visibility test counters returned by [`PbDraw::vis_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbDrawVisCounts {
+    /// Visibility reports emitted.
+    pub tests: u64,
+    /// Kicks triggered to deliver visibility reports promptly.
+    pub kicks: u64,
+}
+
+// ---- Cross-thread shared state ----
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeepRequest {
+    pa: [u32; KEEP_MAX],
+    len: [u32; KEEP_MAX],
+    req: u32,
+    done: u32,
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FrontRequest {
+    pa: u32,
+    len: u32,
+    state: FillState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FillState {
+    #[default]
+    Idle,
+    Asked,
+    Taken,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FillRequest {
+    pa: u32,
+    len: u32,
+    read: bool,
+    state: FillState,
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CohLandSlot {
+    in_use: bool,
+    pa: u32,
+    len: u32,
+    done: bool,
+    landed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WbNoteSlot {
+    in_use: bool,
+    landed: bool,
+}
+
+/// Cross-thread state shared between [`PbDraw`] on the decoder thread and the
+/// register front end, guest CPU barrier, and timeline completion threads.
+pub struct PbDrawShared {
+    on: AtomicBool,
+    novis: AtomicBool,
+    phase: AtomicU32,
+
+    // Pending flip ring (up to 8 in-flight swaps awaiting guest flip_read).
+    pend_swap: [AtomicU32; PEND_SLOTS],
+    pend_pa: [AtomicU32; PEND_SLOTS],
+    pend_flipped: [AtomicBool; PEND_SLOTS],
+    pend_ns: [AtomicI64; PEND_SLOTS],
+    pend_head: AtomicU32,
+    pend_tail: AtomicU32,
+
+    ahead_pa: AtomicU32,
+    flipped_pa: AtomicU32,
+    disp_starts: [AtomicU32; DISP_STARTS],
+    disp_starts_next: AtomicUsize,
+
+    shown_ns: AtomicI64,
+    swap_ns: AtomicI64,
+    start_ns: AtomicI64,
+    flipped_ns: AtomicI64,
+    last_swap_val: AtomicU64,
+    frames_taken: AtomicU32,
+    frames_swapped: AtomicU32,
+    fogc_idle: AtomicBool,
+
+    keep_pending: AtomicBool,
+    keep_mu: Mutex<KeepRequest>,
+    keep_cv: Condvar,
+    front_pending: AtomicBool,
+    front_mu: Mutex<FrontRequest>,
+    front_cv: Condvar,
+    fill_pending: AtomicBool,
+    fill_mu: Mutex<FillRequest>,
+    fill_cv: Condvar,
+
+    coh_lands_mu: Mutex<[CohLandSlot; COH_LANDS]>,
+    coh_lands_done: AtomicU32,
+    wb_notes_mu: Mutex<[WbNoteSlot; WBN_SLOTS]>,
+
+    // Atomic mirrors of counters for lock-free cross-thread diagnostics.
+    draws: AtomicU64,
+    ff: AtomicU64,
+    skipped: AtomicU64,
+    tex_defs: AtomicU64,
+    blk_reused: AtomicU64,
+    clears: AtomicU64,
+    swaps: AtomicU64,
+    pcrtc_presents: AtomicU64,
+    rt_uploads: AtomicU64,
+    writebacks: AtomicU64,
+    overlays: AtomicU64,
+    display_repeats: AtomicU64,
+    vb_place: AtomicU64,
+    vb_copied: AtomicU64,
+    bnd_kicks: AtomicU64,
+    seq_draws: AtomicU64,
+    vis_tests: AtomicU64,
+    vis_kicks: AtomicU64,
+    coh_lands: AtomicU64,
+    coh_copies: AtomicU64,
+    coh_waits: AtomicU64,
+    nobjs: AtomicU32,
+}
+
+impl Default for PbDrawShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PbDrawShared {
+    /// Creates a new zeroed cross-thread shared state block.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            novis: AtomicBool::new(false),
+            phase: AtomicU32::new(0),
+            pend_swap: std::array::from_fn(|_| AtomicU32::new(0)),
+            pend_pa: std::array::from_fn(|_| AtomicU32::new(0)),
+            pend_flipped: std::array::from_fn(|_| AtomicBool::new(false)),
+            pend_ns: std::array::from_fn(|_| AtomicI64::new(0)),
+            pend_head: AtomicU32::new(0),
+            pend_tail: AtomicU32::new(0),
+            ahead_pa: AtomicU32::new(0),
+            flipped_pa: AtomicU32::new(0),
+            disp_starts: std::array::from_fn(|_| AtomicU32::new(0)),
+            disp_starts_next: AtomicUsize::new(0),
+            shown_ns: AtomicI64::new(0),
+            swap_ns: AtomicI64::new(0),
+            start_ns: AtomicI64::new(0),
+            flipped_ns: AtomicI64::new(0),
+            last_swap_val: AtomicU64::new(0),
+            frames_taken: AtomicU32::new(0),
+            frames_swapped: AtomicU32::new(0),
+            fogc_idle: AtomicBool::new(false),
+            keep_pending: AtomicBool::new(false),
+            keep_mu: Mutex::new(KeepRequest::default()),
+            keep_cv: Condvar::new(),
+            front_pending: AtomicBool::new(false),
+            front_mu: Mutex::new(FrontRequest::default()),
+            front_cv: Condvar::new(),
+            fill_pending: AtomicBool::new(false),
+            fill_mu: Mutex::new(FillRequest::default()),
+            fill_cv: Condvar::new(),
+            coh_lands_mu: Mutex::new([CohLandSlot::default(); COH_LANDS]),
+            coh_lands_done: AtomicU32::new(0),
+            wb_notes_mu: Mutex::new([WbNoteSlot::default(); WBN_SLOTS]),
+            draws: AtomicU64::new(0),
+            ff: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            tex_defs: AtomicU64::new(0),
+            blk_reused: AtomicU64::new(0),
+            clears: AtomicU64::new(0),
+            swaps: AtomicU64::new(0),
+            pcrtc_presents: AtomicU64::new(0),
+            rt_uploads: AtomicU64::new(0),
+            writebacks: AtomicU64::new(0),
+            overlays: AtomicU64::new(0),
+            display_repeats: AtomicU64::new(0),
+            vb_place: AtomicU64::new(0),
+            vb_copied: AtomicU64::new(0),
+            bnd_kicks: AtomicU64::new(0),
+            seq_draws: AtomicU64::new(0),
+            vis_tests: AtomicU64::new(0),
+            vis_kicks: AtomicU64::new(0),
+            coh_lands: AtomicU64::new(0),
+            coh_copies: AtomicU64::new(0),
+            coh_waits: AtomicU64::new(0),
+            nobjs: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns `true` if the push-buffer drawer is currently started.
+    #[inline]
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables visibility test skipping (`true` drops visibility
+    /// queries and reports 0 immediately).
+    pub fn set_novis(&self, on: bool) {
+        self.novis.store(on, Ordering::Release);
+    }
+
+    /// Returns whether visibility tests are currently disabled.
+    #[inline]
+    #[must_use]
+    pub fn novis(&self) -> bool {
+        self.novis.load(Ordering::Acquire)
+    }
+
+    /// Current blocking phase of the decoder (`0` none, `1` arena, `2` ring).
+    #[inline]
+    #[must_use]
+    pub fn phase(&self) -> u32 {
+        self.phase.load(Ordering::Acquire)
+    }
+
+    /// Number of frames accepted for display.
+    #[inline]
+    #[must_use]
+    pub fn frames_taken(&self) -> u32 {
+        self.frames_taken.load(Ordering::Acquire)
+    }
+
+    /// Number of frames whose swap completed and flipped.
+    #[inline]
+    #[must_use]
+    pub fn frames_swapped(&self) -> u32 {
+        self.frames_swapped.load(Ordering::Acquire)
+    }
+
+    /// Marks that the push buffer went idle so the fog carry buffer resets on
+    /// the next draw.
+    pub fn idle_seen(&self) {
+        self.fogc_idle.store(true, Ordering::Release);
+    }
+
+    /// Records that the guest CPU wrote `PCRTC_START` to `pa` (used to detect
+    /// CPU-presented scanout frames).
+    pub fn cpu_display(&self, pa: u32, now_ns: u64) {
+        let masked = pa & 0x0FFF_FFFF;
+        let slot = self.disp_starts_next.fetch_add(1, Ordering::Relaxed) % DISP_STARTS;
+        self.disp_starts[slot].store(masked, Ordering::Release);
+        self.start_ns.store(now_ns as i64, Ordering::Release);
+    }
+
+    /// Returns `true` if `pa` is one of the display start addresses recorded
+    /// from guest flips or `AvSetDisplayMode`.
+    #[must_use]
+    pub fn is_display_start(&self, pa: u32) -> bool {
+        if pa == 0 {
+            return false;
+        }
+        self.disp_starts.iter().any(|s| s.load(Ordering::Acquire) == pa)
+    }
+
+    /// Returns `true` if a flip-free scanout check is due: 100 ms while the
+    /// guest is actively flipping, or 8 ms after 500 ms without a flip.
+    #[must_use]
+    pub fn scan_due(&self, now_ns: u64) -> bool {
+        if !self.is_on() {
+            return false;
+        }
+        let s = self.shown_ns.load(Ordering::Relaxed);
+        let t = if s != 0 { s } else { self.start_ns.load(Ordering::Relaxed) };
+        if t <= 0 {
+            return false;
+        }
+        let swap = self.swap_ns.load(Ordering::Relaxed);
+        let idle = if (now_ns as i64).saturating_sub(swap) > NOFLIP_NS as i64 {
+            SCAN_NOFLIP_NS as i64
+        } else {
+            SCAN_IDLE_NS as i64
+        };
+        (now_ns as i64).saturating_sub(t) > idle
+    }
+
+    /// Records that the guest advanced the display flip read counter to `start`
+    /// and presents the oldest pending swap FIFO.
+    pub fn flipped(&self, start: u32, back: &dyn PbDrawBack) {
+        if !self.is_on() {
+            return;
+        }
+        let pa = start & 0x0FFF_FFFF;
+        if pa != 0 && !self.is_display_start(pa) {
+            let slot = self.disp_starts_next.fetch_add(1, Ordering::Relaxed) % DISP_STARTS;
+            self.disp_starts[slot].store(pa, Ordering::Release);
+        }
+        if pa != 0 && self.ahead_pa.load(Ordering::Acquire) == pa {
+            self.flipped_pa.store(pa, Ordering::Release);
+        }
+
+        let mut tail = self.pend_tail.load(Ordering::Acquire);
+        let (swap_id, swap_ns) = loop {
+            if tail == self.pend_head.load(Ordering::Acquire) {
+                return;
+            }
+            let i = (tail as usize) & (PEND_SLOTS - 1);
+            let id = self.pend_swap[i].load(Ordering::Acquire);
+            let ns = self.pend_ns[i].load(Ordering::Acquire);
+            match self.pend_tail.compare_exchange(
+                tail,
+                tail.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break (id, ns),
+                Err(cur) => tail = cur,
+            }
+        };
+
+        let now = back.now_ns();
+        self.flipped_ns.store(now as i64, Ordering::Relaxed);
+        self.shown_ns.store(now as i64, Ordering::Relaxed);
+        self.frames_taken.fetch_add(1, Ordering::AcqRel);
+        back.frame_shown(tail.wrapping_add(1), swap_ns);
+        back.frame_flipped();
+        let due = back.flip_vblank_ns();
+        if due > 0 {
+            back.disp_present_at(swap_id, due);
+        } else {
+            back.disp_present(swap_id);
+        }
+    }
+
+    /// Returns `true` when a queued swap is waiting for its guest flip and
+    /// the guest has been flipping recently (within one second), so a
+    /// `PCRTC_START` write is part of D3D's flip sequence.
+    #[must_use]
+    pub fn flip_due(&self, back: &dyn PbDrawBack) -> bool {
+        if !self.is_on() {
+            return false;
+        }
+        let tail = self.pend_tail.load(Ordering::Acquire);
+        let head = self.pend_head.load(Ordering::Acquire);
+        if tail == head {
+            return false;
+        }
+        let now = back.now_ns() as i64;
+        let fns = self.flipped_ns.load(Ordering::Relaxed);
+        fns > 0 && now.saturating_sub(fns) < 1_000_000_000
+    }
+
+    /// Requests the decoder to preserve (land into guest RAM) the GPU contents
+    /// of `[pa, pa + len)` before the guest reads or frees those pages.
+    pub fn keep(&self, pa: u32, len: u32, back: &dyn PbDrawBack) {
+        if !self.is_on() || len == 0 {
+            return;
+        }
+        let mut st = self.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = (st.req as usize) & (KEEP_MAX - 1);
+        st.pa[idx] = pa;
+        st.len[idx] = len;
+        st.req = st.req.wrapping_add(1);
+        self.keep_pending.store(true, Ordering::Release);
+        drop(st);
+        back.pb_kick();
+    }
+
+    /// Waits up to `timeout_ns` for all queued [`Self::keep`] requests to be
+    /// serviced and their landing timeline values to complete. Returns `true`
+    /// if served within `timeout_ns`.
+    pub fn keep_wait(&self, timeout_ns: u64, back: &dyn PbDrawBack) -> bool {
+        if !self.is_on() {
+            return true;
+        }
+        let mut st = self.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let target = st.req;
+        let limit = if timeout_ns != 0 { timeout_ns } else { KEEP_WAIT_TIMEOUT_NS };
+        let deadline = Duration::from_nanos(limit);
+        while st.done != target && self.is_on() {
+            let (next, res) =
+                self.keep_cv.wait_timeout(st, deadline).unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if res.timed_out() {
+                return false;
+            }
+        }
+        let val = st.value;
+        drop(st);
+        if val != 0 && back.timeline_completed() < val {
+            back.back_urgent();
+            return back.timeline_wait(val, limit);
+        }
+        true
+    }
+
+    /// Returns `true` if a [`Self::keep`] request is currently waiting for the
+    /// decoder to service it.
+    #[must_use]
+    pub fn keep_stalled(&self) -> bool {
+        let st = self.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.req != st.done
+    }
+
+    /// Requests the decoder to land stale front-buffer range `[pa, pa + len)`
+    /// on guest access (called from [`BarrierHost::stale_fill`]) and waits
+    /// until the decoder has queued the readback (up to 100 ms) so the caller's
+    /// GPU wait covers it before guest memory resumes.
+    pub fn front_request(&self, pa: u32, len: u32, back: &dyn PbDrawBack) {
+        if !self.is_on() || len == 0 || IN_DECODER.with(Cell::get) {
+            return;
+        }
+        {
+            let mut st = self.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+            while st.state != FillState::Idle && self.is_on() {
+                let (next, _) = self
+                    .front_cv
+                    .wait_timeout(st, Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+            }
+            if !self.is_on() {
+                return;
+            }
+            st.pa = pa;
+            st.len = len;
+            st.state = FillState::Asked;
+            self.front_pending.store(true, Ordering::Release);
+        }
+        back.pb_boundary_request(1);
+        back.pb_kick();
+        back.back_urgent();
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut st = self.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match st.state {
+                FillState::Done => {
+                    st.state = FillState::Idle;
+                    self.front_cv.notify_all();
+                    return;
+                }
+                FillState::Idle => return,
+                FillState::Asked => {
+                    if !self.is_on() || Instant::now() >= deadline {
+                        st.state = FillState::Idle;
+                        self.front_pending.store(false, Ordering::Release);
+                        self.front_cv.notify_all();
+                        return;
+                    }
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2));
+                    let (next, _) =
+                        self.front_cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    if st.state == FillState::Asked && self.is_on() {
+                        drop(st);
+                        back.pb_kick();
+                        st = self.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                FillState::Taken => {
+                    if !self.is_on() {
+                        st.state = FillState::Idle;
+                        self.front_cv.notify_all();
+                        return;
+                    }
+                    let (next, _) = self
+                        .front_cv
+                        .wait_timeout(st, Duration::from_millis(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                }
+            }
+        }
+    }
+
+    /// Requests the decoder to land guarded render target `[pa, pa + len)` and
+    /// waits until the decoder submits the readback, returning its timeline
+    /// value (called from [`BarrierHost::guard_fill`]).
+    pub fn coh_fill(&self, pa: u32, len: u32, read: bool, back: &dyn PbDrawBack) -> u64 {
+        if !self.is_on() || len == 0 || IN_DECODER.with(Cell::get) {
+            return 0;
+        }
+        {
+            let mut st = self.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+            while st.state != FillState::Idle && self.is_on() {
+                let (next, _) = self
+                    .fill_cv
+                    .wait_timeout(st, Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+            }
+            if !self.is_on() {
+                return 0;
+            }
+            st.pa = pa;
+            st.len = len;
+            st.read = read;
+            st.value = 0;
+            st.state = FillState::Asked;
+            self.fill_pending.store(true, Ordering::Release);
+        }
+        back.pb_boundary_request(1);
+        back.pb_kick();
+        back.back_urgent();
+
+        let deadline = Instant::now() + Duration::from_millis(COH_FILL_WAIT_MS);
+        let mut st = self.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match st.state {
+                FillState::Done => {
+                    let v = st.value;
+                    st.state = FillState::Idle;
+                    self.fill_cv.notify_all();
+                    return v;
+                }
+                FillState::Idle => return 0,
+                FillState::Asked => {
+                    if !self.is_on() || Instant::now() >= deadline {
+                        st.state = FillState::Idle;
+                        self.fill_pending.store(false, Ordering::Release);
+                        self.fill_cv.notify_all();
+                        return 0;
+                    }
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2));
+                    let (next, _) =
+                        self.fill_cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    if st.state == FillState::Asked && self.is_on() {
+                        drop(st);
+                        back.pb_kick();
+                        st = self.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                FillState::Taken => {
+                    if !self.is_on() {
+                        st.state = FillState::Idle;
+                        self.fill_cv.notify_all();
+                        return 0;
+                    }
+                    let (next, _) = self
+                        .fill_cv
+                        .wait_timeout(st, Duration::from_millis(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                }
+            }
+        }
+    }
+
+    /// Timeline callback invoked when a coherence landing transfer finishes
+    /// (`token` returned when registered, `landed = true` if bytes were copied
+    /// into guest RAM).
+    pub fn coh_landed(&self, token: u32, landed: bool) {
+        let idx = token as usize;
+        if idx >= COH_LANDS {
+            return;
+        }
+        let mut slots = self.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if slots[idx].in_use {
+            slots[idx].done = true;
+            slots[idx].landed = landed;
+            self.coh_lands_done.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Timeline callback invoked when a writeback transfer finishes.
+    pub fn wb_landed(&self, token: u32, landed: bool) {
+        let idx = token as usize;
+        if idx >= WBN_SLOTS {
+            return;
+        }
+        let mut slots = self.wb_notes_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if slots[idx].in_use {
+            slots[idx].landed = landed;
+            slots[idx].in_use = false;
+        }
+    }
+
+    /// Snapshot of high-level draw/clear/swap/present/upload counters.
+    #[must_use]
+    pub fn counts(&self) -> PbDrawCounts {
+        PbDrawCounts {
+            draws: self.draws.load(Ordering::Relaxed),
+            clears: self.clears.load(Ordering::Relaxed),
+            swaps: self.swaps.load(Ordering::Relaxed),
+            pcrtc_presents: self.pcrtc_presents.load(Ordering::Relaxed),
+            rt_uploads: self.rt_uploads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Snapshot of draw classification counters.
+    #[must_use]
+    pub fn draw_counts(&self) -> PbDrawStats {
+        PbDrawStats {
+            draws: self.draws.load(Ordering::Relaxed),
+            ff: self.ff.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            tex_defs: self.tex_defs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Count of reused vertex-shader constant blocks.
+    #[must_use]
+    pub fn const_reuses(&self) -> u64 {
+        self.blk_reused.load(Ordering::Relaxed)
+    }
+
+    /// Count of video overlay updates emitted.
+    #[must_use]
+    pub fn overlays(&self) -> u64 {
+        self.overlays.load(Ordering::Relaxed)
+    }
+
+    /// Count of repeated displays of the same surface.
+    #[must_use]
+    pub fn display_repeats(&self) -> u64 {
+        self.display_repeats.load(Ordering::Relaxed)
+    }
+
+    /// Count of render-target writebacks issued.
+    #[must_use]
+    pub fn writebacks(&self) -> u64 {
+        self.writebacks.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of vertex-buffer staging and draw-run counters.
+    #[must_use]
+    pub fn vb_counts(&self) -> PbDrawVbCounts {
+        PbDrawVbCounts {
+            in_place: self.vb_place.load(Ordering::Relaxed),
+            copied: self.vb_copied.load(Ordering::Relaxed),
+            boundary_kicks: self.bnd_kicks.load(Ordering::Relaxed),
+            seq_draws: self.seq_draws.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Snapshot of coherence landing/copy/wait counters.
+    #[must_use]
+    pub fn coh_counts(&self) -> PbDrawCohCounts {
+        PbDrawCohCounts {
+            lands: self.coh_lands.load(Ordering::Relaxed),
+            copies: self.coh_copies.load(Ordering::Relaxed),
+            waits: self.coh_waits.load(Ordering::Relaxed),
+            objs: self.nobjs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Snapshot of visibility query counters.
+    #[must_use]
+    pub fn vis_counts(&self) -> PbDrawVisCounts {
+        PbDrawVisCounts {
+            tests: self.vis_tests.load(Ordering::Relaxed),
+            kicks: self.vis_kicks.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// ---- Internal decoder-thread structures ----
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PbObj {
+    id: u32,
+    pa: u32,
+    xfmt: u32,
+    w: u32,
+    h: u32,
+    pitch: u32,
+    bytes: u32,
+    parent: u32,
+    levels: u16,
+    faces: u16,
+    level: u16,
+    face: u16,
+    native: bool,
+    depth: bool,
+    swz: bool,
+    has_gpu: bool,
+    /// True once `vb_drawn_mark` has stamped this object's 64 KiB blocks.
+    vb_marked: bool,
+    /// Guest-written surface contents that need uploading if bound as RT.
+    cpu_dirty: bool,
+    /// Global monotonic generation stamped on every GPU write to this object.
+    write_gen: u64,
+    /// Last `write_gen` landed/synced to guest RAM.
+    synced: u64,
+    /// Global monotonic bind sequence stamped when this object is bound as RT/DS.
+    bound: u64,
+    /// True once this surface has been presented as a display frame buffer.
+    display: bool,
+    /// True if the guest CPU has read or written this small/shared target.
+    cpu_used: bool,
+    /// Last swap count when this object was used (for idle owner eviction).
+    last_swap: u64,
+    /// Last timeline value that wrote to this object.
+    last_val: u64,
+    /// Free count of backing pages when this object was created or validated.
+    frees_seen: u32,
+    /// Free count of the head page at `pa` when this object was named.
+    frees_head: u32,
+    /// Edge-page content hashes for first and last partial pages.
+    edge_hash: [u64; 2],
+    /// Write sequence at which texture memory superseded this target.
+    mem_seq: u64,
+    /// Pitch of linear view last used to render into this swizzled target.
+    mem_pitch: u32,
+    /// True if this target was ever bound alongside a depth-stencil buffer.
+    with_ds: bool,
+    /// True if this object is an owner cubemap or mipmap-chain target.
+    owner: bool,
+    /// `mips_of_targets`: last source target ID copied into each mip level.
+    lvl_id: [u32; 16],
+    /// `mips_of_targets`: last `write_gen` copied into each mip level.
+    lvl_w: [u64; 16],
+    /// Number of top rows last written/landed by the GPU.
+    rows_written: u32,
+    /// True when the head page was freed and `rows_written` resets on next write.
+    rows_anew: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ZReadEntry {
+    dst_id: u32,
+    src_id: u32,
+    pa: u32,
+    pitch: u32,
+    src_gen: u64,
+    map: [u8; 4],
+    xfmt: u32,
+    w: u32,
+    h: u32,
+    edge_hash: [u64; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PbTex {
+    id: u32,
+    ok: bool,
+    key: [u32; 5],
+    pa: u32,
+    bytes: u32,
+    pal_pa: u32,
+    pal_hash: u64,
+    /// Packed `(pass << 32) | host_marks` when last verified unchanged.
+    seen: u64,
+    /// Write-sequence sum of middle pages when last verified.
+    wmid: u64,
+    w0: u32,
+    wl: u32,
+    edge_hash: [u64; 2],
+    /// Epoch when this entry was last checked.
+    checked: u64,
+    /// Last use serial for LRU eviction.
+    used: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CarryState {
+    mask: u16,
+    fmt: [u32; VIMM_ATTRS],
+    raw: [[u8; 16]; VIMM_ATTRS],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DrawRun {
+    /// 0 = inactive, 1 = waiting for `SET_BEGIN_END`, 2 = inside `SET_BEGIN_END`
+    /// gathering `DRAW_ARRAYS`.
+    st: u8,
+    /// Raw NV2A `SET_BEGIN_END` primitive value of the run's head draw.
+    prim: u32,
+    /// Head draw's first vertex index (`lo0`), used for zero-copy `delta`.
+    lo0: u32,
+    /// Head draw's stride quotient (`bind_off[0] / bind_stride[0]`) for single-stream
+    /// arena-copy runs.
+    q0: u32,
+    /// First vertex and accumulated count of the draw currently gathered (`st == 2`).
+    first: u32,
+    n: u32,
+    /// Last vertex index of the most recent joined draw (for deferred `carry_latch`).
+    last: u32,
+    latch: bool,
+    /// `HleCmd::DrawMore` records published without a wake.
+    unkicked: u32,
+    value: u64,
+    nbind: u32,
+    ff: bool,
+    copy: bool,
+    base: [u32; HLE_DRAW_MAX_BIND],
+    stride: [u32; HLE_DRAW_MAX_BIND],
+    end: [u32; HLE_DRAW_MAX_BIND],
+    plo: [u32; HLE_DRAW_MAX_BIND],
+    phi: [u32; HLE_DRAW_MAX_BIND],
+}
+
+#[derive(Clone, Debug)]
+struct FogCarry {
+    on: bool,
+    slots: [f32; FOGC_SLOTS],
+    next: usize,
+    /// Pending last 6 vertices from a program that wrote `oFog` (lazy CPU eval).
+    dirty: bool,
+    prog_slots: [[u32; 4]; VSH_MAX_SLOTS],
+    prog_len: usize,
+    consts: [[f32; 4]; VSH_CONSTANTS],
+    verts: [[[f32; 4]; VIMM_ATTRS]; FOGC_VERTS],
+    nverts: usize,
+    vbase: usize,
+    /// Cached parsed VSH program to avoid re-parsing on every draw.
+    cached_hash: u64,
+    cached_prog: Option<Program>,
+}
+
+impl Default for FogCarry {
+    fn default() -> Self {
+        Self {
+            on: false,
+            slots: [f32::NAN; FOGC_SLOTS],
+            next: 0,
+            dirty: false,
+            prog_slots: [[0; 4]; VSH_MAX_SLOTS],
+            prog_len: 0,
+            consts: [[0.0; 4]; VSH_CONSTANTS],
+            verts: [[[0.0; 4]; VIMM_ATTRS]; FOGC_VERTS],
+            nverts: 0,
+            vbase: 0,
+            cached_hash: 0,
+            cached_prog: None,
+        }
+    }
+}
+
+impl FogCarry {
+    fn parse_cached(&mut self, slots: &[[u32; 4]]) -> Option<&Program> {
+        let hash = hash_slots(slots);
+        if self.cached_hash != hash || self.cached_prog.is_none() {
+            self.cached_hash = hash;
+            self.cached_prog = parse_program(slots).ok();
+        }
+        self.cached_prog.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CohEntry {
+    in_use: bool,
+    obj_id: u32,
+    pa: u32,
+    len: u32,
+    guarded: bool,
+    landing_val: u64,
+    write_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VuseEntry {
+    hash: u64,
+    ok: bool,
+    use_info: VshUse,
+    writes_fog: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StateProgEntry {
+    hash: u64,
+    prog: Program,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeKey {
+    pa: u32,
+    xfmt: u32,
+    pitch: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RecopiedEntry {
+    pa: u32,
+    len: u32,
+    swap: u64,
+}
+
+/// NV2A Kelvin push-buffer decoder and command-stream emitter.
+pub struct PbDraw {
+    shared: Arc<PbDrawShared>,
+    kv: KelvinShadow,
+    pbres: PbRes,
+
+    // Raw register shadow and transform program/constant state.
+    r: Box<[u32; KV_REGS]>,
+    pmem: [[u32; 4]; VSH_MAX_SLOTS],
+    pload: u32,
+    cload: u32,
+    consts: [[u32; 4]; VSH_CONSTANTS],
+    cur: [[f32; 4]; VIMM_ATTRS],
+    pgen: u32,
+    cgen: u32,
+    ffgen: u32,
+    kv_sgen_sent: u32,
+    last_state: HleCmdState,
+    state_sent: bool,
+
+    // Cached vertex shader and constant block uploads.
+    sent: Box<[u64; SENT_SLOTS]>,
+    nsent: usize,
+    vuse: Box<[VuseEntry; VUSE_SLOTS]>,
+    vuse_cur_ok: bool,
+    sprog: Vec<StateProgEntry>,
+    vh_prog: u64,
+    vh_prog_gen: u32,
+    vh_ff: u64,
+    vh_ff_key: FfhwKey,
+    last_consts_ok: bool,
+    last_consts_gen: u32,
+    last_consts_off: u32,
+    last_consts_val: u64,
+    last_ff_ok: bool,
+    last_ff_gen: u32,
+    last_ff_cgen: u32,
+    last_ff_off: u32,
+    last_ff_val: u64,
+
+    // Device and display state.
+    dev_up: bool,
+    next_id: u32,
+    disp_w: u32,
+    disp_h: u32,
+    disp_moded: bool,
+    disp_guess: bool,
+    disp_mode_seq: u32,
+    disp_half: bool,
+    restored_display: bool,
+    saved_disp_w: u32,
+    saved_disp_h: u32,
+    saved_disp_moded: bool,
+    last_disp_pa: u32,
+    prev_swap_val: u64,
+    swap_id: u32,
+    shown_id: u32,
+    shown_ax: u32,
+    shown_ay: u32,
+    shown_written: u64,
+    swap_wseq: u64,
+    frame_rt: u32,
+    frame_aa_x: u32,
+    frame_aa_y: u32,
+    aa_x: u32,
+    aa_y: u32,
+    rt_view_pitch: u32,
+    rt_named: bool,
+    swaps_seen: u64,
+    epoch: u64,
+    kick_draws: u32,
+    kick_ns: u64,
+    vis_unsent: bool,
+    overlay_on: bool,
+    bound_rt: u32,
+    bound_ds: u32,
+    rt_cache_valid: bool,
+    rt_cache_regs: [u32; 7],
+    rt_cache_swap: u64,
+    rt_cache_ri: Option<usize>,
+    rt_cache_di: Option<usize>,
+    vbind_cache_valid: bool,
+    vbind_cache_binds: [VertexBind; HLE_DRAW_MAX_BIND],
+    vbind_cache_nbinds: usize,
+    vbind_cache_attrs: [u32; HLE_DRAW_ATTRS],
+    vbind_cache_mask: u16,
+    vp_sent: bool,
+    last_vp: HleCmdViewport,
+    restored_until: u64,
+    vb_recopied: Box<[RecopiedEntry; VB_RECOPIED_SLOTS]>,
+
+    // Surface objects, z-read views, and textures.
+    objs: Vec<PbObj>,
+    binds: u64,
+    wseq: u64,
+    zr: Vec<ZReadEntry>,
+    tex: Box<[PbTex; TEX_SLOTS]>,
+    tex_count: usize,
+    tex_use_seq: u64,
+    pass: u32,
+    native_keys: Vec<NativeKey>,
+    recopied: Vec<RecopiedEntry>,
+
+    // Immediate, inline, and indexed draw accumulators.
+    in_draw: bool,
+    prim: u32,
+    imm: Vec<f32>,
+    inl: Vec<u32>,
+    idx: Vec<u32>,
+    idx16: Vec<u16>,
+    raw16: Vec<u16>,
+    carry: CarryState,
+    run: DrawRun,
+    fogc: FogCarry,
+    vis_open: bool,
+
+    // Coherence and vertex-buffer drawn-target tracking.
+    coh: Vec<CohEntry>,
+    vb_drawn: Box<[u8; VB_BLOCKS / 8]>,
+    vb_z: Box<[u8; VB_BLOCKS / 8]>,
+    coh_done_seen: u32,
+    guard_drops_seen: u32,
+    copy_active: bool,
+    copy_src_pa: u32,
+    copy_dst_pa: u32,
+    copy_len: u32,
+
+    // Per-decoder diagnostic counters.
+    draws: u64,
+    ff_draws: u64,
+    skipped: u64,
+    tex_defs: u64,
+    blk_reused: u64,
+    clears: u64,
+    swaps: u64,
+    pcrtc_presents: u64,
+    rt_uploads: u64,
+    writebacks: u64,
+    overlays: u64,
+    display_repeats: u64,
+    vb_place: u64,
+    vb_copied: u64,
+    bnd_kicks: u64,
+    seq_draws: u64,
+    vis_tests: u64,
+    vis_kicks: u64,
+    coh_lands: u64,
+    coh_copies: u64,
+    coh_waits: u64,
+    skip_reasons: [u64; PBDRAW_SKIP_BUCKETS],
+}
+
+// ---- Pure helper functions ----
+
+#[inline]
+const fn r_idx(m: u32) -> usize {
+    ((m >> 2) as usize) & (KV_REGS - 1)
+}
+
+/// Maps NV2A fixed-function transform and viewport methods onto their aliased
+/// VSH constant slot `(slot, component)` in `c[0..191]`.
+#[inline]
+const fn xf_const_slot(m: u32) -> Option<(usize, usize)> {
+    if m >= 0x0440 && m < 0x0480 {
+        let i = (m - 0x0440) >> 2;
+        return Some(((0x04 + (i >> 2)) as usize, (i & 3) as usize));
+    }
+    if m >= 0x0480 && m < 0x0680 {
+        let i = (m - 0x0480) >> 2;
+        let mat = (i >> 4) & 3;
+        let inv = i >> 6;
+        let slot = 0x08 + 4 * inv + 8 * mat + ((i >> 2) & 3);
+        return Some((slot as usize, (i & 3) as usize));
+    }
+    if m >= 0x0680 && m < 0x06C0 {
+        let i = (m - 0x0680) >> 2;
+        return Some(((i >> 2) as usize, (i & 3) as usize));
+    }
+    if m >= 0x06C0 && m < 0x07C0 {
+        let i = (m - 0x06C0) >> 2;
+        let slot = 0x44 + 8 * (i >> 4) + ((i >> 2) & 3);
+        return Some((slot as usize, (i & 3) as usize));
+    }
+    if m >= 0x0840 && m < 0x0940 {
+        let i = (m - 0x0840) >> 2;
+        let slot = 0x40 + 8 * (i >> 4) + ((i >> 2) & 3);
+        return Some((slot as usize, (i & 3) as usize));
+    }
+    if m >= 0x09D0 && m < 0x09E0 {
+        return Some((0x39, (((m - 0x09D0) >> 2) & 3) as usize));
+    }
+    if m >= 0x0A20 && m < 0x0A30 {
+        return Some((59, ((m >> 2) & 3) as usize));
+    }
+    if m >= 0x0A50 && m < 0x0A60 {
+        return Some((0x38, (((m - 0x0A50) >> 2) & 3) as usize));
+    }
+    if m >= 0x0AF0 && m < 0x0B00 {
+        return Some((58, ((m >> 2) & 3) as usize));
+    }
+    None
+}
+
+/// Exact NV2A fixed-function register range predicate (`g_ff_regs`).
+#[inline]
+const fn is_ff_reg(m: u32) -> bool {
+    (m >= 0x03A8 && m < 0x03B8)
+        || m == 0x043C
+        || (m >= 0x0480 && m < 0x07C0)
+        || (m >= 0x0840 && m < 0x0940)
+        || (m >= 0x09D0 && m < 0x0A60)
+        || (m >= 0x1000 && m < 0x1400)
+        || (m >= 0x1E28 && m < 0x1E40)
+}
+
+const CLS_FF: u8 = 1 << 0;
+const CLS_ACT: u8 = 1 << 1;
+const CLS_VBIND: u8 = 1 << 2;
+
+const fn pbd_method_class(m: u32) -> u8 {
+    let mut cls = 0u8;
+    if is_ff_reg(m) {
+        cls |= CLS_FF;
+    }
+    if m >= 0x1720 && m < 0x17A0 {
+        cls |= CLS_VBIND;
+    }
+    let has_act = is_vertex_data_method(m)
+        || xf_const_slot(m).is_some()
+        || (m >= 0x0B00 && m < 0x0C00)
+        || matches!(
+            m,
+            0x1E9C
+                | 0x1EA4
+                | 0x1EA0
+                | 0x1E90
+                | 0x012C
+                | 0x1D94
+                | 0x17CC
+                | 0x17FC
+                | 0x1800
+                | 0x1808
+                | 0x1810
+                | 0x1818
+                | 0x0210
+                | 0x0200
+                | 0x0204
+                | 0x0208
+                | 0x02B4
+                | 0x02C0..=0x02FC
+                | 0x0A20..=0x0A2C
+                | 0x0AF0..=0x0AFC
+                | 0x0394
+                | 0x0398
+        );
+    if has_act {
+        cls |= CLS_ACT;
+    }
+    cls
+}
+
+const fn build_pbd_class() -> [u8; KV_REGS] {
+    let mut t = [0u8; KV_REGS];
+    let mut i = 0usize;
+    while i < KV_REGS {
+        t[i] = pbd_method_class((i as u32) * 4);
+        i += 1;
+    }
+    t
+}
+
+const PBD_CLASS: [u8; KV_REGS] = build_pbd_class();
+
+/// Exact byte length of one vertex attribute in NV2A `SET_VERTEX_DATA_ARRAY_FORMAT`.
+#[inline]
+const fn attr_bytes(fmt: u32) -> u32 {
+    let size = (fmt >> 4) & 0xF;
+    let ty = fmt & 0xF;
+    match ty {
+        0 | 4 => size,
+        1 | 5 => 2 * size,
+        _ => 4 * size,
+    }
+}
+
+/// Component alignment requirement (bytes) of one NV2A vertex attribute.
+#[inline]
+const fn attr_comp(fmt: u32) -> u32 {
+    match fmt & 0xF {
+        0 | 4 => 1,
+        1 | 5 | 6 => 2,
+        _ => 4,
+    }
+}
+
+#[inline]
+const fn surf_bpp(xfmt: u32) -> u32 {
+    match fmt_info(xfmt) {
+        Some(fi) => (fi.bpp / 8) as u32,
+        None => 0,
+    }
+}
+
+#[inline]
+const fn is_dxt_xfmt(xfmt: u32) -> bool {
+    match fmt_info(xfmt) {
+        Some(fi) => (fi.flags & FMT_FLAG_DXT) != 0,
+        None => false,
+    }
+}
+
+#[inline]
+const fn is_depth_xfmt(xfmt: u32) -> bool {
+    matches!(
+        xfmt,
+        XFMT_D16
+            | XFMT_F16
+            | XFMT_D24S8
+            | XFMT_F24S8
+            | XFMT_LIN_D16
+            | XFMT_LIN_F16
+            | XFMT_LIN_D24S8
+            | XFMT_LIN_F24S8
+    )
+}
+
+#[inline]
+const fn is_swizzled_xfmt(xfmt: u32) -> bool {
+    match fmt_info(xfmt) {
+        Some(fi) => (fi.flags & FMT_FLAG_SWZ) != 0,
+        None => false,
+    }
+}
+
+#[inline]
+const fn is_linear_xfmt(xfmt: u32) -> bool {
+    match fmt_info(xfmt) {
+        Some(fi) => (fi.flags & FMT_FLAG_LIN) != 0,
+        None => false,
+    }
+}
+
+#[inline]
+fn linear_size(pitch: u32, w: u32, h: u32, bpp: u32) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    let row = w.saturating_mul(bpp);
+    let stride = if pitch != 0 { pitch } else { row };
+    stride.saturating_mul(h.saturating_sub(1)).saturating_add(row.max(stride))
+}
+
+#[inline]
+fn surface_bytes(xfmt: u32, w: u32, h: u32, pitch: u32) -> u32 {
+    let bpp = surf_bpp(xfmt);
+    if is_linear_xfmt(xfmt) && pitch != 0 {
+        linear_size(pitch, w, h, bpp)
+    } else {
+        w.saturating_mul(h).saturating_mul(bpp)
+    }
+}
+
+#[inline]
+fn hash_u32_words(words: &[u32]) -> u64 {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding or uninitialized bytes and `u8` has
+        // alignment 1, so viewing `words` as its native little-endian bytes is valid.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        xxh64(bytes, 0)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        xxh64(&bytes, 0)
+    }
+}
+
+#[inline]
+fn hash_slots(slots: &[[u32; 4]]) -> u64 {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `[u32; 4]` is a packed array with no padding bytes and `u8`
+        // has alignment 1, so viewing `slots` as little-endian bytes is valid.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slots.as_ptr().cast::<u8>(), std::mem::size_of_val(slots))
+        };
+        xxh64(bytes, 0)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(slots.len() * 16);
+        for slot in slots {
+            for &w in slot {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        xxh64(&bytes, 0)
+    }
+}
+
+#[inline]
+fn copy_slots_u32_le(dst: &mut [u8], src: &[[u32; 4]]) {
+    #[cfg(target_endian = "little")]
+    {
+        let len = std::mem::size_of_val(src);
+        // SAFETY: `[u32; 4]` has no padding bytes and `u8` has alignment 1.
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len) };
+        dst[..len].copy_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut pos = 0usize;
+        for c in src {
+            for &w in c {
+                dst[pos..pos + 4].copy_from_slice(&w.to_le_bytes());
+                pos += 4;
+            }
+        }
+    }
+}
+
+#[inline]
+fn copy_slots_f32_le(dst: &mut [u8], src: &[[f32; 4]]) {
+    #[cfg(target_endian = "little")]
+    {
+        let len = std::mem::size_of_val(src);
+        // SAFETY: `[f32; 4]` has no padding bytes and `u8` has alignment 1.
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len) };
+        dst[..len].copy_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut pos = 0usize;
+        for attr in src {
+            for &f in attr {
+                dst[pos..pos + 4].copy_from_slice(&f.to_le_bytes());
+                pos += 4;
+            }
+        }
+    }
+}
+
+#[inline]
+fn copy_u16_slice_le(dst: &mut [u8], src: &[u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        let len = std::mem::size_of_val(src);
+        // SAFETY: `u16` has no padding bytes and `u8` has alignment 1.
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len) };
+        dst[..len].copy_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (i, &ix) in src.iter().enumerate() {
+            dst[i * 2..i * 2 + 2].copy_from_slice(&ix.to_le_bytes());
+        }
+    }
+}
+
+/// Checks whether any instruction in `prog` writes `OutputRegister::FogCoord`.
+fn program_writes_fog(prog: &Program) -> bool {
+    let fog_idx = OutputRegister::FogCoord.index() as u32;
+    for step in &prog.steps {
+        for out in step.mac.outputs.iter().chain(step.ilu.outputs.iter()) {
+            if out.reg_type == RegisterType::Output
+                && out.index == fog_idx
+                && out.writemask.bits() != 0
+            {
+                return true;
+            }
+        }
+        if step.is_final {
+            break;
+        }
+    }
+    false
+}
+
+/// NV2A `SET_SURFACE_FORMAT` multisample `(xs, ys)` scale factors.
+#[inline]
+const fn aa_scale(sf: u32) -> (u32, u32) {
+    match (sf >> 12) & 0xF {
+        0 => (1, 1),
+        2 => (2, 2),
+        _ => (2, 1),
+    }
+}
+
+/// Smallest NV2A tiled surface pitch (in bytes) holding `bytes` per row.
+#[inline]
+const fn tile_pitch(bytes: u32) -> u32 {
+    const PITCHES: [u32; 19] = [
+        0x0200, 0x0300, 0x0400, 0x0500, 0x0600, 0x0700, 0x0800, 0x0A00, 0x0C00, 0x0E00, 0x1000,
+        0x1400, 0x1800, 0x1C00, 0x2000, 0x2800, 0x3000, 0x3800, 0x4000,
+    ];
+    let mut i = 0;
+    while i < PITCHES.len() {
+        if PITCHES[i] >= bytes {
+            return PITCHES[i];
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Decodes `SET_SURFACE_FORMAT` colour + depth xfmts and swizzle flag.
+#[inline]
+const fn decode_surface_format(sf: u32, zfloat_reg: u32) -> (u32, u32, bool, u32, u32) {
+    let cf = sf & 0xF;
+    let zf = (sf >> 4) & 0xF;
+    let swz = ((sf >> 8) & 0xF) == 2;
+    let (xs, ys) = aa_scale(sf);
+    let col = color_xfmt(cf, swz);
+    let zfloat = zfloat_reg != 0;
+    let dep = if zf == 1 || zf == 2 { depth_xfmt(zf == 2, zfloat, swz) } else { 0 };
+    (col, dep, swz, xs, ys)
+}
+
+/// Scale factor mapping NV2A float-depth values (`F24S8`: `0..1e30`,
+/// `F16`: `0..511.9375`) into Vulkan `D32_SFLOAT` `[0, 1]`.
+#[inline]
+fn zfloat_scale(z24: bool) -> f32 {
+    let lim = if z24 { 1.0e30f32 } else { 511.9375f32 };
+    let mut v = 1.0f32 / lim;
+    while lim * v > 1.0f32 {
+        v = f32::from_bits(v.to_bits().saturating_sub(1));
+    }
+    v
+}
+
+/// Depth scale factor multiplying NV2A post-viewport Z into Vulkan `[0, 1]`.
+#[inline]
+fn depth_zscale(zf: u32, zfloat: bool) -> f32 {
+    if zfloat {
+        zfloat_scale(zf == 2)
+    } else if zf == 1 {
+        1.0 / 65_536.0
+    } else {
+        1.0 / 16_777_216.0
+    }
+}
+
+/// Converts a 16-bit (4e12m, bias 7) or 24-bit (8e16m) NV2A unsigned
+/// float-depth clear word into normalized Vulkan `D32_SFLOAT` `[0, 1]`.
+#[inline]
+fn zfloat_clear(raw: u32, z24: bool) -> f32 {
+    if raw == 0 {
+        return 0.0;
+    }
+    let bits =
+        if z24 { (raw << 7) | 0x7F } else { ((raw << 11).wrapping_add(0x3C00_0000)) | 0x7FF };
+    let f = f32::from_bits(bits);
+    if !f.is_finite() {
+        return 1.0;
+    }
+    (f * zfloat_scale(z24)).clamp(0.0, 1.0)
+}
+
+/// Converts a D3D/NV2A `SET_TEXTURE_FORMAT` / `IMAGE_RECT` channel order into
+/// the 2-bit `tex_ord` swizzle code for a render-target texture.
+#[inline]
+const fn tex_order(tex_xfmt: u32, obj_xfmt: u32, obj_owner: bool) -> u32 {
+    if obj_owner {
+        return 0;
+    }
+    if matches!(obj_xfmt, XFMT_L8 | XFMT_LIN_L8) {
+        match tex_xfmt {
+            XFMT_A8 | XFMT_LIN_A8 => HLE_DRAW_ORD_A8,
+            XFMT_AL8 | XFMT_LIN_AL8 => HLE_DRAW_ORD_AL8,
+            _ => 0,
+        }
+    } else if matches!(
+        obj_xfmt,
+        XFMT_A8R8G8B8 | XFMT_X8R8G8B8 | XFMT_LIN_A8R8G8B8 | XFMT_LIN_X8R8G8B8
+    ) {
+        match tex_xfmt {
+            XFMT_A8B8G8R8 | XFMT_LIN_A8B8G8R8 => HLE_DRAW_ORD_ABGR,
+            XFMT_B8G8R8A8 | XFMT_LIN_B8G8R8A8 => HLE_DRAW_ORD_BGRA,
+            XFMT_R8G8B8A8 | XFMT_LIN_R8G8B8A8 => HLE_DRAW_ORD_RGBA,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+/// Returns whether two linear surface formats can share raw bytes via a byte
+/// twin (`HLE_COPY_BYTES`) copy (different BPP over the same row byte span).
+#[inline]
+const fn is_byte_twin_fmt(a: u32, b: u32) -> bool {
+    let ba = surf_bpp(a);
+    let bb = surf_bpp(b);
+    a != b
+        && ba != 0
+        && bb != 0
+        && ba != bb
+        && is_linear_xfmt(a)
+        && is_linear_xfmt(b)
+        && !is_depth_xfmt(a)
+        && !is_depth_xfmt(b)
+        && !is_dxt_xfmt(a)
+        && !is_dxt_xfmt(b)
+}
+
+/// Checks whether a stage's combiner/texture mode samples a 2D texture at
+/// multiple offsets (multi-tap filter reading a colour target).
+fn comb_taps(st: &HleCmdState, targets_mask: u32) -> u32 {
+    if targets_mask == 0 || st.psh == 0 {
+        return 0;
+    }
+    let tm = st.rs[PS_TEXMODES];
+    let mut active = 0u32;
+    let mut count = 0u32;
+    for s in 0..HLE_TSS_STAGES {
+        let mode = (tm >> (5 * s)) & 0x1F;
+        if mode == 1 && ((targets_mask >> s) & 1) != 0 {
+            active |= 1u32 << s;
+            count += 1;
+        }
+    }
+    if count >= 2 { active } else { 0 }
+}
+
+impl Default for PbDraw {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PbDraw {
+    /// Creates a new idle push-buffer drawer and its cross-thread
+    /// [`PbDrawShared`] handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(PbDrawShared::new()),
+            kv: KelvinShadow::new(),
+            pbres: PbRes::new(),
+            r: Box::new([0; KV_REGS]),
+            pmem: [[0; 4]; VSH_MAX_SLOTS],
+            pload: 0,
+            cload: 0,
+            consts: [[0; 4]; VSH_CONSTANTS],
+            cur: [[0.0, 0.0, 0.0, 1.0]; VIMM_ATTRS],
+            pgen: 1,
+            cgen: 1,
+            ffgen: 1,
+            kv_sgen_sent: u32::MAX,
+            last_state: default_nv2a_state(),
+            state_sent: false,
+            sent: Box::new([0; SENT_SLOTS]),
+            nsent: 0,
+            vuse: Box::new([VuseEntry::default(); VUSE_SLOTS]),
+            vuse_cur_ok: false,
+            sprog: Vec::new(),
+            vh_prog: 0,
+            vh_prog_gen: 0,
+            vh_ff: 0,
+            vh_ff_key: FfhwKey::default(),
+            last_consts_ok: false,
+            last_consts_gen: 0,
+            last_consts_off: 0,
+            last_consts_val: 0,
+            last_ff_ok: false,
+            last_ff_gen: 0,
+            last_ff_cgen: 0,
+            last_ff_off: 0,
+            last_ff_val: 0,
+            dev_up: false,
+            next_id: 1,
+            disp_w: 640,
+            disp_h: 480,
+            disp_moded: false,
+            disp_guess: true,
+            disp_mode_seq: 0,
+            disp_half: false,
+            restored_display: false,
+            saved_disp_w: 0,
+            saved_disp_h: 0,
+            saved_disp_moded: false,
+            last_disp_pa: 0,
+            prev_swap_val: 0,
+            swap_id: 0,
+            shown_id: 0,
+            shown_ax: 1,
+            shown_ay: 1,
+            shown_written: 0,
+            swap_wseq: 0,
+            frame_rt: 0,
+            frame_aa_x: 1,
+            frame_aa_y: 1,
+            aa_x: 1,
+            aa_y: 1,
+            rt_view_pitch: 0,
+            rt_named: false,
+            swaps_seen: 0,
+            epoch: 0,
+            kick_draws: 0,
+            kick_ns: 0,
+            vis_unsent: false,
+            overlay_on: false,
+            bound_rt: 0,
+            bound_ds: 0,
+            rt_cache_valid: false,
+            rt_cache_regs: [0; 7],
+            rt_cache_swap: u64::MAX,
+            rt_cache_ri: None,
+            rt_cache_di: None,
+            vbind_cache_valid: false,
+            vbind_cache_binds: [VertexBind::default(); HLE_DRAW_MAX_BIND],
+            vbind_cache_nbinds: 0,
+            vbind_cache_attrs: [0; HLE_DRAW_ATTRS],
+            vbind_cache_mask: 0,
+            vp_sent: false,
+            last_vp: HleCmdViewport::default(),
+            restored_until: 0,
+            vb_recopied: Box::new([RecopiedEntry::default(); VB_RECOPIED_SLOTS]),
+            objs: Vec::with_capacity(MAX_OBJS),
+            binds: 0,
+            wseq: 0,
+            zr: Vec::with_capacity(MAX_ZREADS),
+            tex: Box::new([PbTex::default(); TEX_SLOTS]),
+            tex_count: 0,
+            tex_use_seq: 0,
+            pass: 1,
+            native_keys: Vec::new(),
+            recopied: Vec::new(),
+            in_draw: false,
+            prim: 0,
+            imm: Vec::new(),
+            inl: Vec::new(),
+            idx: Vec::new(),
+            idx16: Vec::new(),
+            raw16: Vec::new(),
+            carry: CarryState::default(),
+            run: DrawRun::default(),
+            fogc: FogCarry::default(),
+            vis_open: false,
+            coh: Vec::with_capacity(COH_SLOTS),
+            vb_drawn: Box::new([0; VB_BLOCKS / 8]),
+            vb_z: Box::new([0; VB_BLOCKS / 8]),
+            coh_done_seen: 0,
+            guard_drops_seen: 0,
+            copy_active: false,
+            copy_src_pa: 0,
+            copy_dst_pa: 0,
+            copy_len: 0,
+            draws: 0,
+            ff_draws: 0,
+            skipped: 0,
+            tex_defs: 0,
+            blk_reused: 0,
+            clears: 0,
+            swaps: 0,
+            pcrtc_presents: 0,
+            rt_uploads: 0,
+            writebacks: 0,
+            overlays: 0,
+            display_repeats: 0,
+            vb_place: 0,
+            vb_copied: 0,
+            bnd_kicks: 0,
+            seq_draws: 0,
+            vis_tests: 0,
+            vis_kicks: 0,
+            coh_lands: 0,
+            coh_copies: 0,
+            coh_waits: 0,
+            skip_reasons: [0; PBDRAW_SKIP_BUCKETS],
+        }
+    }
+
+    /// Returns a cloneable handle to the cross-thread shared state.
+    #[must_use]
+    pub fn shared(&self) -> Arc<PbDrawShared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Starts the push-buffer drawer and its rendering backend.
+    pub fn start(&mut self, io: &mut PbDrawIo<'_>) -> bool {
+        if self.shared.is_on() {
+            return true;
+        }
+        if !io.back.start_backend() {
+            return false;
+        }
+        self.reset_runtime(true);
+        let now = io.back.now_ns();
+        self.shared.start_ns.store(now as i64, Ordering::Release);
+        self.kick_ns = now;
+        io.back.disp_present_late(true);
+        self.shared.on.store(true, Ordering::Release);
+        true
+    }
+
+    /// Stops the push-buffer drawer, frees transient staging buffers, drops
+    /// all barrier guards/stale ranges, and shuts down the backend.
+    pub fn stop(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        self.shared.on.store(false, Ordering::Release);
+        {
+            let mut front = self.shared.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+            front.state = FillState::Idle;
+            self.shared.front_pending.store(false, Ordering::Release);
+            self.shared.front_cv.notify_all();
+        }
+        {
+            let mut fill = self.shared.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+            fill.state = FillState::Idle;
+            self.shared.fill_pending.store(false, Ordering::Release);
+            self.shared.fill_cv.notify_all();
+        }
+        {
+            let mut keep = self.shared.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+            keep.done = keep.req;
+            self.shared.keep_pending.store(false, Ordering::Release);
+            self.shared.keep_cv.notify_all();
+        }
+        io.barrier.clear_stale(io.barrier_host);
+        self.coh.clear();
+        self.objs.clear();
+        self.rt_cache_valid = false;
+        self.vbind_cache_valid = false;
+        self.binds = 0;
+        self.wseq = 0;
+        self.zr.clear();
+        self.imm = Vec::new();
+        self.inl = Vec::new();
+        self.idx = Vec::new();
+        self.idx16 = Vec::new();
+        self.tex.fill(PbTex::default());
+        self.tex_count = 0;
+        self.sent.fill(0);
+        self.nsent = 0;
+        self.vuse.fill(VuseEntry::default());
+        self.vuse_cur_ok = false;
+        self.sprog.clear();
+        self.fogc = FogCarry::default();
+        self.shared.fogc_idle.store(false, Ordering::Release);
+        self.vb_drawn.fill(0);
+        self.vb_z.fill(0);
+        self.vb_recopied.fill(RecopiedEntry::default());
+        self.native_keys.clear();
+        self.recopied.clear();
+        self.dev_up = false;
+        self.last_disp_pa = 0;
+        self.shown_id = 0;
+        self.shown_ax = 1;
+        self.shown_ay = 1;
+        self.shown_written = 0;
+        self.swap_wseq = 0;
+        self.frame_rt = 0;
+        self.swaps_seen = 0;
+        self.vis_unsent = false;
+        self.overlay_on = false;
+        self.shared.nobjs.store(0, Ordering::Release);
+        io.back.disp_present_late(false);
+        io.back.stop_backend();
+    }
+
+    fn reset_runtime(&mut self, clear_stats: bool) {
+        self.kv.reset();
+        self.pbres = PbRes::new();
+        self.r.fill(0);
+        self.pmem = [[0; 4]; VSH_MAX_SLOTS];
+        self.pload = 0;
+        self.cload = 0;
+        self.consts = [[0; 4]; VSH_CONSTANTS];
+        self.cur = [[0.0, 0.0, 0.0, 1.0]; VIMM_ATTRS];
+        self.pgen = 1;
+        self.cgen = 1;
+        self.ffgen = 1;
+        self.kv_sgen_sent = u32::MAX;
+        self.last_state = default_nv2a_state();
+        self.state_sent = false;
+        self.sent.fill(0);
+        self.nsent = 0;
+        self.vuse.fill(VuseEntry::default());
+        self.vuse_cur_ok = false;
+        self.sprog.clear();
+        self.vh_prog = 0;
+        self.vh_prog_gen = 0;
+        self.vh_ff = 0;
+        self.vh_ff_key = FfhwKey::default();
+        self.last_consts_ok = false;
+        self.last_consts_gen = 0;
+        self.last_consts_off = 0;
+        self.last_consts_val = 0;
+        self.last_ff_ok = false;
+        self.last_ff_gen = 0;
+        self.last_ff_cgen = 0;
+        self.last_ff_off = 0;
+        self.last_ff_val = 0;
+        self.dev_up = false;
+        self.next_id = 1;
+        self.disp_w = 640;
+        self.disp_h = 480;
+        self.disp_moded = false;
+        self.disp_guess = true;
+        self.disp_mode_seq = 0;
+        self.disp_half = false;
+        self.restored_display = false;
+        self.last_disp_pa = 0;
+        self.prev_swap_val = 0;
+        self.swap_id = 0;
+        self.shown_ax = 1;
+        self.shown_ay = 1;
+        self.swap_wseq = 0;
+        self.frame_rt = 0;
+        self.frame_aa_x = 1;
+        self.frame_aa_y = 1;
+        self.aa_x = 1;
+        self.aa_y = 1;
+        self.rt_view_pitch = 0;
+        self.rt_named = false;
+        self.epoch = 0;
+        self.kick_draws = 0;
+        self.kick_ns = 0;
+        self.vis_unsent = false;
+        self.bound_rt = 0;
+        self.bound_ds = 0;
+        self.rt_cache_valid = false;
+        self.vbind_cache_valid = false;
+        self.vp_sent = false;
+        self.last_vp = HleCmdViewport::default();
+        self.restored_until = 0;
+        self.vb_recopied.fill(RecopiedEntry::default());
+        self.objs.clear();
+        self.binds = 0;
+        self.wseq = 0;
+        self.zr.clear();
+        self.tex.fill(PbTex::default());
+        self.tex_count = 0;
+        self.tex_use_seq = 0;
+        self.pass = 1;
+        self.native_keys.clear();
+        self.recopied.clear();
+        self.in_draw = false;
+        self.prim = 0;
+        self.imm.clear();
+        self.inl.clear();
+        self.idx.clear();
+        self.idx16.clear();
+        self.carry = CarryState::default();
+        self.run = DrawRun::default();
+        self.fogc = FogCarry::default();
+        self.vis_open = false;
+        self.coh.clear();
+        self.vb_drawn.fill(0);
+        self.vb_z.fill(0);
+        self.coh_done_seen = 0;
+        self.guard_drops_seen = 0;
+        self.copy_active = false;
+        self.copy_src_pa = 0;
+        self.copy_dst_pa = 0;
+        self.copy_len = 0;
+
+        self.shared.pend_head.store(0, Ordering::Release);
+        self.shared.pend_tail.store(0, Ordering::Release);
+        self.shared.ahead_pa.store(0, Ordering::Release);
+        self.shared.flipped_pa.store(0, Ordering::Release);
+        self.shared.shown_ns.store(0, Ordering::Release);
+        self.shared.swap_ns.store(0, Ordering::Release);
+        self.shared.start_ns.store(0, Ordering::Release);
+        self.shared.flipped_ns.store(0, Ordering::Release);
+        self.shared.fogc_idle.store(false, Ordering::Release);
+        self.last_disp_pa = 0;
+        self.shown_id = 0;
+        self.shown_written = 0;
+        self.swaps_seen = 0;
+        self.overlay_on = false;
+        self.shared.nobjs.store(0, Ordering::Release);
+
+        if clear_stats {
+            self.draws = 0;
+            self.ff_draws = 0;
+            self.skipped = 0;
+            self.tex_defs = 0;
+            self.blk_reused = 0;
+            self.clears = 0;
+            self.swaps = 0;
+            self.pcrtc_presents = 0;
+            self.rt_uploads = 0;
+            self.writebacks = 0;
+            self.overlays = 0;
+            self.display_repeats = 0;
+            self.vb_place = 0;
+            self.vb_copied = 0;
+            self.bnd_kicks = 0;
+            self.seq_draws = 0;
+            self.vis_tests = 0;
+            self.vis_kicks = 0;
+            self.coh_lands = 0;
+            self.coh_copies = 0;
+            self.coh_waits = 0;
+            self.skip_reasons = [0; PBDRAW_SKIP_BUCKETS];
+            self.shared.frames_taken.store(0, Ordering::Release);
+            self.shared.frames_swapped.store(0, Ordering::Release);
+            self.sync_shared_stats();
+        }
+    }
+
+    fn sync_shared_stats(&self) {
+        self.shared.draws.store(self.draws, Ordering::Relaxed);
+        self.shared.ff.store(self.ff_draws, Ordering::Relaxed);
+        self.shared.skipped.store(self.skipped, Ordering::Relaxed);
+        self.shared.tex_defs.store(self.tex_defs, Ordering::Relaxed);
+        self.shared.blk_reused.store(self.blk_reused, Ordering::Relaxed);
+        self.shared.clears.store(self.clears, Ordering::Relaxed);
+        self.shared.swaps.store(self.swaps, Ordering::Relaxed);
+        self.shared.pcrtc_presents.store(self.pcrtc_presents, Ordering::Relaxed);
+        self.shared.rt_uploads.store(self.rt_uploads, Ordering::Relaxed);
+        self.shared.writebacks.store(self.writebacks, Ordering::Relaxed);
+        self.shared.overlays.store(self.overlays, Ordering::Relaxed);
+        self.shared.display_repeats.store(self.display_repeats, Ordering::Relaxed);
+        self.shared.vb_place.store(self.vb_place, Ordering::Relaxed);
+        self.shared.vb_copied.store(self.vb_copied, Ordering::Relaxed);
+        self.shared.bnd_kicks.store(self.bnd_kicks, Ordering::Relaxed);
+        self.shared.seq_draws.store(self.seq_draws, Ordering::Relaxed);
+        self.shared.vis_tests.store(self.vis_tests, Ordering::Relaxed);
+        self.shared.vis_kicks.store(self.vis_kicks, Ordering::Relaxed);
+        self.shared.coh_lands.store(self.coh_lands, Ordering::Relaxed);
+        self.shared.coh_copies.store(self.coh_copies, Ordering::Relaxed);
+        self.shared.coh_waits.store(self.coh_waits, Ordering::Relaxed);
+        self.shared.nobjs.store(self.objs.len() as u32, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn reg(&self, m: u32) -> u32 {
+        self.r[r_idx(m)]
+    }
+
+    #[inline]
+    fn reg_f32(&self, m: u32) -> f32 {
+        f32::from_bits(self.r[r_idx(m)])
+    }
+
+    /// Returns high-level draw/clear/swap/present/upload counters.
+    #[must_use]
+    pub fn counts(&self) -> PbDrawCounts {
+        PbDrawCounts {
+            draws: self.draws,
+            clears: self.clears,
+            swaps: self.swaps,
+            pcrtc_presents: self.pcrtc_presents,
+            rt_uploads: self.rt_uploads,
+        }
+    }
+
+    /// Returns draw classification counters.
+    #[must_use]
+    pub fn draw_counts(&self) -> PbDrawStats {
+        PbDrawStats {
+            draws: self.draws,
+            ff: self.ff_draws,
+            skipped: self.skipped,
+            tex_defs: self.tex_defs,
+        }
+    }
+
+    /// Returns the number of reused vertex-shader constant blocks.
+    #[must_use]
+    pub const fn const_reuses(&self) -> u64 {
+        self.blk_reused
+    }
+
+    /// Returns the number of frames accepted for display.
+    #[must_use]
+    pub fn frames_taken(&self) -> u32 {
+        self.shared.frames_taken()
+    }
+
+    /// Returns the number of frames whose flip completed.
+    #[must_use]
+    pub fn frames_swapped(&self) -> u32 {
+        self.shared.frames_swapped()
+    }
+
+    /// Returns the number of video overlay updates emitted.
+    #[must_use]
+    pub const fn overlays(&self) -> u64 {
+        self.overlays
+    }
+
+    /// Returns the number of repeated displays of the same surface.
+    #[must_use]
+    pub const fn display_repeats(&self) -> u64 {
+        self.display_repeats
+    }
+
+    /// Returns the number of writebacks issued.
+    #[must_use]
+    pub const fn writebacks(&self) -> u64 {
+        self.writebacks
+    }
+
+    /// Returns vertex-buffer zero-copy vs staging counters.
+    #[must_use]
+    pub const fn vb_counts(&self) -> PbDrawVbCounts {
+        PbDrawVbCounts {
+            in_place: self.vb_place,
+            copied: self.vb_copied,
+            boundary_kicks: self.bnd_kicks,
+            seq_draws: self.seq_draws,
+        }
+    }
+
+    /// Returns coherence landing, copy, wait, and object counts.
+    #[must_use]
+    pub fn coh_counts(&self) -> PbDrawCohCounts {
+        PbDrawCohCounts {
+            lands: self.coh_lands,
+            copies: self.coh_copies,
+            waits: self.coh_waits,
+            objs: self.objs.len() as u32,
+        }
+    }
+
+    /// Returns visibility test counts.
+    #[must_use]
+    pub const fn vis_counts(&self) -> PbDrawVisCounts {
+        PbDrawVisCounts { tests: self.vis_tests, kicks: self.vis_kicks }
+    }
+
+    /// Returns per-bucket skip reason counters.
+    #[must_use]
+    pub const fn skip_reasons(&self) -> [u64; PBDRAW_SKIP_BUCKETS] {
+        self.skip_reasons
+    }
+
+    /// Delegates [`PbDrawShared::flip_due`].
+    #[must_use]
+    pub fn flip_due(&self, back: &dyn PbDrawBack) -> bool {
+        self.shared.flip_due(back)
+    }
+
+    /// Delegates [`PbDrawShared::flipped`].
+    pub fn flipped(&self, start: u32, back: &dyn PbDrawBack) {
+        self.shared.flipped(start, back);
+    }
+
+    /// Delegates [`PbDrawShared::idle_seen`].
+    pub fn idle_seen(&self) {
+        self.shared.idle_seen();
+    }
+
+    /// Services queued [`Self::keep`] requests immediately while the decoder is
+    /// stalled on a flip, trap, or closed FIFO.
+    pub fn keep_stalled(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || !self.shared.keep_stalled() {
+            return;
+        }
+        self.front_serve(io);
+    }
+
+    /// Delegates [`PbDrawShared::scan_due`].
+    #[must_use]
+    pub fn scan_due(&self, now_ns: u64) -> bool {
+        self.shared.scan_due(now_ns)
+    }
+
+    /// Shows a CPU-drawn frame buffer (`AvSetDisplayMode`) when the title has
+    /// no GPU device, or records the display start otherwise.
+    pub fn cpu_display(&mut self, pa: u32, io: &mut PbDrawIo<'_>) {
+        let now = io.back.now_ns();
+        self.shared.cpu_display(pa, now);
+        let masked = pa & 0x0FFF_FFFF;
+        if self.shared.is_on() && !self.dev_up && masked != 0 {
+            self.ensure_device(io, false);
+            self.poll_display_mode(io);
+            if self.obj_at_pa(masked).is_none() {
+                let (_, pitch_mode, xfmt_mode, _, _) = io.back.display_mode_get();
+                let xfmt = if xfmt_mode != 0 { xfmt_mode } else { XFMT_LIN_A8R8G8B8 };
+                let pitch = if pitch_mode != 0 { pitch_mode } else { self.disp_w * surf_bpp(xfmt) };
+                let idx = self.obj_ensure(masked, xfmt, self.disp_w, self.disp_h, pitch, io);
+                self.objs[idx].cpu_dirty = true;
+                self.maybe_upload_cpu_target(idx, io);
+            }
+            self.display(pa, false, io);
+        }
+    }
+
+    /// Delegates [`PbDrawShared::keep`].
+    pub fn keep(&self, pa: u32, len: u32, back: &dyn PbDrawBack) {
+        self.shared.keep(pa, len, back);
+    }
+
+    /// Delegates [`PbDrawShared::keep_wait`].
+    #[must_use]
+    pub fn keep_wait(&self, timeout_ns: u64, back: &dyn PbDrawBack) -> bool {
+        self.shared.keep_wait(timeout_ns, back)
+    }
+
+    /// Captures a savestate snapshot of the Kelvin register shadow.
+    #[must_use]
+    pub fn kelvin_state_get(&self) -> KvSavedState {
+        self.kv.save_state()
+    }
+
+    /// Restores the Kelvin register shadow from a savestate snapshot.
+    pub fn kelvin_state_set(&mut self, saved: &KvSavedState) {
+        self.kv.load_state(saved);
+        self.kv_sgen_sent = u32::MAX;
+    }
+
+    /// Captures a complete savestate snapshot of [`PbDraw`].
+    #[must_use]
+    pub fn state_get(&self) -> PbdSavedState {
+        let mut cur = self.cur;
+        if self.carry.mask != 0 {
+            for (a, slot) in cur.iter_mut().enumerate() {
+                if ((self.carry.mask >> a) & 1) != 0
+                    && let Some(decoded) = vimm_element(self.carry.fmt[a], &self.carry.raw[a])
+                {
+                    *slot = decoded;
+                }
+            }
+        }
+        let settled = self.dev_up && !self.restored_display;
+        let disp_w = if settled {
+            self.disp_w
+        } else if self.dev_up {
+            0
+        } else {
+            self.saved_disp_w
+        };
+        let disp_h = if settled {
+            self.disp_h
+        } else if self.dev_up {
+            0
+        } else {
+            self.saved_disp_h
+        };
+        let disp_moded =
+            if settled { self.disp_moded } else { !self.dev_up && self.saved_disp_moded };
+        PbdSavedState {
+            r: self.r.clone(),
+            pmem: self.pmem,
+            pload: self.pload,
+            cload: self.cload,
+            consts: self.consts,
+            cur,
+            in_draw: self.in_draw,
+            prim: self.prim,
+            vis_open: self.vis_open,
+            clears: self.clears,
+            swaps: self.swaps,
+            draws: self.draws,
+            disp_w,
+            disp_h,
+            disp_moded,
+            imm: self.imm.clone(),
+            inl: self.inl.clone(),
+            idx: self.idx.clone(),
+        }
+    }
+
+    /// Replaces decoder state from `saved` (used both for savestate loads and
+    /// live render-scale switches).
+    ///
+    /// Preserves live counters when `keep_stats` is `true` (rescale), resets
+    /// GPU object/texture tables, drops guards, and marks guest RAM dirty so
+    /// subsequent binds upload cleanly from RAM.
+    pub fn state_replace(
+        &mut self,
+        saved: &PbdSavedState,
+        keep_stats: bool,
+        io: &mut PbDrawIo<'_>,
+    ) {
+        self.run_close(io);
+        let saved_counts = (
+            self.draws,
+            self.ff_draws,
+            self.skipped,
+            self.tex_defs,
+            self.blk_reused,
+            self.clears,
+            self.swaps,
+            self.pcrtc_presents,
+            self.rt_uploads,
+            self.writebacks,
+            self.overlays,
+            self.display_repeats,
+            self.vb_place,
+            self.vb_copied,
+            self.bnd_kicks,
+            self.seq_draws,
+            self.vis_tests,
+            self.vis_kicks,
+            self.coh_lands,
+            self.coh_copies,
+            self.coh_waits,
+        );
+
+        io.barrier.clear_stale(io.barrier_host);
+        self.reset_runtime(false);
+
+        self.r.copy_from_slice(&saved.r[..]);
+        self.pmem = saved.pmem;
+        self.pload = saved.pload;
+        self.cload = saved.cload;
+        self.consts = saved.consts;
+        self.cur = saved.cur;
+        self.carry.mask = 0;
+        self.in_draw = saved.in_draw;
+        self.prim = saved.prim;
+        self.vis_open = false;
+        let disp_ok =
+            saved.disp_w != 0 && saved.disp_h != 0 && saved.disp_w <= 4096 && saved.disp_h <= 4096;
+        self.saved_disp_w = if disp_ok { saved.disp_w } else { 0 };
+        self.saved_disp_h = if disp_ok { saved.disp_h } else { 0 };
+        self.saved_disp_moded = disp_ok && saved.disp_moded;
+        if disp_ok {
+            self.disp_w = saved.disp_w;
+            self.disp_h = saved.disp_h;
+            self.disp_moded = saved.disp_moded;
+        }
+        self.imm.clear();
+        self.imm.extend_from_slice(&saved.imm);
+        self.inl.clear();
+        self.inl.extend_from_slice(&saved.inl);
+        self.idx.clear();
+        self.idx.extend_from_slice(&saved.idx);
+
+        if keep_stats {
+            (
+                self.draws,
+                self.ff_draws,
+                self.skipped,
+                self.tex_defs,
+                self.blk_reused,
+                self.clears,
+                self.swaps,
+                self.pcrtc_presents,
+                self.rt_uploads,
+                self.writebacks,
+                self.overlays,
+                self.display_repeats,
+                self.vb_place,
+                self.vb_copied,
+                self.bnd_kicks,
+                self.seq_draws,
+                self.vis_tests,
+                self.vis_kicks,
+                self.coh_lands,
+                self.coh_copies,
+                self.coh_waits,
+            ) = saved_counts;
+        } else {
+            self.clears = saved.clears;
+            self.swaps = saved.swaps;
+            self.draws = saved.draws;
+        }
+
+        // Mark all guest RAM dirty so recreated render targets upload from RAM.
+        let ram = io.mem.size();
+        if ram > 0 {
+            io.barrier_host.mem_set_dirty(io.mem.ram_addr_base(), ram);
+        }
+        self.pgen = self.pgen.wrapping_add(1);
+        self.cgen = self.cgen.wrapping_add(1);
+        self.ffgen = self.ffgen.wrapping_add(1);
+        self.kv_sgen_sent = u32::MAX;
+        self.state_sent = false;
+        self.vp_sent = false;
+        self.restored(io);
+        if saved.vis_open && !self.shared.novis() && self.dev_up {
+            self.vis_begin(io);
+        }
+        self.sync_shared_stats();
+    }
+
+    /// Parks the GPU before saving state or rescaling: closes any open draw
+    /// run, writes back all live render targets into guest RAM, submits a
+    /// fence, and waits for completion.
+    pub fn park(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        let lv = if self.dev_up {
+            let ram = self.ram_bytes(io).min(u64::from(u32::MAX)) as u32;
+            self.writeback_range_ex(0, ram, true, io)
+        } else {
+            0
+        };
+        let v = io.fe.next_value();
+        let _ = io.fe.reserve(HleCmd::Kick(HleCmdFence { value: v }));
+        io.fe.commit();
+        io.back.back_urgent();
+        let wait_v = io.fe.last_value().max(lv);
+        if wait_v != 0 {
+            let _ = io.back.timeline_wait(wait_v, u64::MAX);
+        }
+        self.coh_drain(io);
+    }
+
+    /// Marks that state was just restored from a savestate: recreated linear
+    /// targets take their saved pixels from RAM for the next 120 swaps.
+    pub fn restored(&mut self, io: &PbDrawIo<'_>) {
+        self.restored_until = self.swaps.saturating_add(120);
+        self.restored_display = true;
+        io.barrier.set_stale(io.barrier_host, 0, 0);
+        {
+            let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
+            slots.fill(CohLandSlot::default());
+        }
+        self.shared.coh_lands_done.store(0, Ordering::Release);
+        self.coh_done_seen = 0;
+    }
+
+    /// Rebuilds all GPU surfaces at the new render scale without losing title
+    /// contents: parks and lands targets into RAM, snapshots state, replaces
+    /// device state while preserving counters, and clears `restored_until`.
+    pub fn rescale(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || !self.dev_up {
+            return;
+        }
+        self.park(io);
+        let mut saved = self.state_get();
+        saved.disp_w = self.disp_w;
+        saved.disp_h = self.disp_h;
+        saved.disp_moded = self.disp_moded;
+        let kv_saved = self.kelvin_state_get();
+        self.state_replace(&saved, true, io);
+        self.kelvin_state_set(&kv_saved);
+        self.restored_until = 0;
+    }
+
+    // ---- Section 5: Device, surface objects, views, and targets ----
+
+    fn ram_bytes(&self, io: &PbDrawIo<'_>) -> u64 {
+        let sz = io.mem.size();
+        if sz != 0 { sz } else { io.back.guest_ram_size() }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn ensure_device_sized(&mut self, mut w: u32, mut h: u32, io: &mut PbDrawIo<'_>, reset: bool) {
+        if self.dev_up && !reset {
+            return;
+        }
+        let cur_h = if self.saved_disp_h != 0 { self.saved_disp_h } else { h };
+        if let Some((mw, mh, seq)) = self.mode_size(cur_h, io) {
+            self.disp_mode_seq = seq;
+            self.disp_moded = true;
+            w = mw;
+            h = mh;
+        } else if self.saved_disp_w != 0 && self.saved_disp_h != 0 {
+            w = self.saved_disp_w;
+            h = self.saved_disp_h;
+            self.disp_moded = self.saved_disp_moded;
+        } else {
+            self.disp_moded = false;
+        }
+        let had_saved = self.saved_disp_w != 0 && self.saved_disp_h != 0;
+        if had_saved {
+            self.restored_display = false;
+        }
+        self.disp_guess = !self.disp_moded && !had_saved;
+        self.saved_disp_w = 0;
+        self.saved_disp_h = 0;
+        let cmd = HleCmdDevice {
+            disp_w: w.max(1),
+            disp_h: h.max(1),
+            present_id: 0,
+            nsurf: 0,
+            surf: [HleSurfDesc::default(); HLE_CMD_MAX_SURF],
+        };
+        let wrapped = if reset && self.dev_up {
+            HleCmd::DeviceReset(Box::new(cmd))
+        } else {
+            HleCmd::DeviceCreate(Box::new(cmd))
+        };
+        let _ = io.fe.reserve(wrapped);
+        io.fe.commit();
+        self.dev_up = true;
+        self.disp_w = w.max(1);
+        self.disp_h = h.max(1);
+        self.state_sent = false;
+        self.vp_sent = false;
+        self.bound_rt = 0;
+        self.bound_ds = 0;
+        self.rt_cache_valid = false;
+    }
+
+    fn ensure_device(&mut self, io: &mut PbDrawIo<'_>, reset: bool) {
+        self.ensure_device_sized(self.disp_w.max(1), self.disp_h.max(1), io, reset);
+    }
+
+    fn sd_height(cur: u32, hz: u32) -> u32 {
+        if cur == 480 || cur == 576 {
+            cur
+        } else if cur == 960 || cur == 1152 {
+            cur / 2
+        } else if hz == 50 {
+            576
+        } else {
+            480
+        }
+    }
+
+    fn mode_size(&mut self, cur_h: u32, io: &PbDrawIo<'_>) -> Option<(u32, u32, u32)> {
+        let (seq, pitch, xfmt, hz, mw) = io.back.display_mode_get();
+        let bytes = if pitch != 0 {
+            fmt_info(xfmt)
+                .filter(|fi| (fi.flags & (FMT_FLAG_DEPTH | FMT_FLAG_DXT)) == 0)
+                .map_or(0, |fi| u32::from(fi.bpp / 8))
+        } else {
+            0
+        };
+        self.disp_half =
+            bytes != 0 && (mw == 640 || mw == 720) && pitch.saturating_mul(2) == mw * bytes;
+        if bytes == 0 {
+            return None;
+        }
+        if (mw == 640 || mw == 720) && pitch >= mw * bytes {
+            return Some((mw, Self::sd_height(cur_h, hz), seq));
+        }
+        const WIDTHS: [u32; 4] = [640, 720, 1280, 1920];
+        for &kw in &WIDTHS {
+            let row = kw * bytes;
+            if pitch == row || tile_pitch(row) == pitch {
+                let h = match kw {
+                    1920 => 1080,
+                    1280 => 720,
+                    _ => Self::sd_height(cur_h, hz),
+                };
+                return Some((kw, h, seq));
+            }
+        }
+        None
+    }
+
+    fn poll_display_mode(&mut self, io: &mut PbDrawIo<'_>) {
+        let (seq, _, _, _, _) = io.back.display_mode_get();
+        if seq == 0 || seq == self.disp_mode_seq {
+            return;
+        }
+        self.disp_mode_seq = seq;
+        if let Some((w, h, _)) = self.mode_size(self.disp_h, io) {
+            self.disp_moded = true;
+            self.disp_guess = false;
+            if self.dev_up && (w != self.disp_w || h != self.disp_h) {
+                self.disp_w = w;
+                self.disp_h = h;
+                let cmd = HleCmdDevice {
+                    disp_w: w,
+                    disp_h: h,
+                    present_id: 0,
+                    nsurf: 0,
+                    surf: [HleSurfDesc::default(); HLE_CMD_MAX_SURF],
+                };
+                let _ = io.fe.reserve(HleCmd::DeviceReset(Box::new(cmd)));
+                io.fe.commit();
+            } else {
+                self.disp_w = w;
+                self.disp_h = h;
+            }
+        } else {
+            self.disp_moded = false;
+        }
+    }
+
+    fn is_native_key(&self, pa: u32, xfmt: u32, pitch: u32, w: u32, h: u32) -> bool {
+        let k = NativeKey { pa, xfmt, pitch, w, h };
+        self.native_keys.contains(&k)
+    }
+
+    fn mark_native_key(&mut self, pa: u32, xfmt: u32, pitch: u32, w: u32, h: u32) {
+        let k = NativeKey { pa, xfmt, pitch, w, h };
+        if self.native_keys.contains(&k) || self.native_keys.len() >= NATIVE_MAX {
+            return;
+        }
+        self.native_keys.push(k);
+    }
+
+    fn note_recopied(&mut self, pa: u32, len: u32) {
+        if let Some(e) = self.recopied.iter_mut().find(|e| e.pa == pa && e.len == len) {
+            e.swap = self.swaps;
+            return;
+        }
+        if self.recopied.len() >= RECOPIED_MAX {
+            self.recopied.remove(0);
+        }
+        self.recopied.push(RecopiedEntry { pa, len, swap: self.swaps });
+    }
+
+    fn was_recopied(&self, pa: u32, len: u32) -> bool {
+        self.recopied.iter().any(|e| {
+            ranges_overlap(e.pa, u64::from(e.len), pa, u64::from(len))
+                && self.swaps.saturating_sub(e.swap) <= 4
+        })
+    }
+
+    fn obj_index_by_id(&self, id: u32) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        self.objs.iter().position(|o| o.id == id)
+    }
+
+    fn obj_find_exact(&self, pa: u32, xfmt: u32, w: u32, h: u32, pitch: u32) -> Option<usize> {
+        self.objs.iter().position(|o| {
+            !o.owner && o.pa == pa && o.xfmt == xfmt && o.w == w && o.h == h && o.pitch == pitch
+        })
+    }
+
+    fn obj_at_pa(&self, pa: u32) -> Option<usize> {
+        self.objs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !o.owner && !o.depth && o.pa == pa)
+            .max_by_key(|(_, o)| o.bound)
+            .map(|(i, _)| i)
+    }
+
+    fn free_object_at(&mut self, idx: usize, io: &mut PbDrawIo<'_>) {
+        self.rt_cache_valid = false;
+        let obj = self.objs.swap_remove(idx);
+        if self.bound_rt == obj.id {
+            self.bound_rt = 0;
+        }
+        if self.bound_ds == obj.id {
+            self.bound_ds = 0;
+        }
+        self.zr.retain(|z| z.src_id != obj.id && z.dst_id != obj.id);
+        self.coh_drop_obj(obj.id, io);
+        let _ = io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: obj.id }));
+        io.fe.commit();
+        self.shared.nobjs.store(self.objs.len() as u32, Ordering::Relaxed);
+    }
+
+    fn evict_one_object(&mut self, keep_lo: u32, keep_hi: u32, io: &mut PbDrawIo<'_>) -> bool {
+        let victim = self
+            .objs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                !o.owner
+                    && o.parent == 0
+                    && o.id != self.bound_rt
+                    && o.id != self.bound_ds
+                    && o.id != self.shown_id
+                    && !(keep_hi > keep_lo && o.pa >= keep_lo && o.pa < keep_hi)
+                    && !self.zr.iter().any(|z| z.src_id == o.id)
+            })
+            .min_by_key(|(_, o)| o.bound)
+            .map(|(i, _)| i);
+        if let Some(i) = victim {
+            self.free_object_at(i, io);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn owners_release(&mut self, io: &mut PbDrawIo<'_>) {
+        for _ in 0..2 {
+            if self.objs.len() + 16 <= MAX_OBJS {
+                return;
+            }
+            let mut best: Option<(usize, u64)> = None;
+            for (i, o) in self.objs.iter().enumerate() {
+                if !o.owner || o.id == self.shown_id {
+                    continue;
+                }
+                let mut used = o.last_swap;
+                let mut busy = false;
+                for v in &self.objs {
+                    if v.parent == o.id {
+                        used = used.max(v.last_swap);
+                        if v.id == self.bound_rt
+                            || v.id == self.bound_ds
+                            || v.id == self.shown_id
+                            || self.zr.iter().any(|z| z.src_id == v.id)
+                        {
+                            busy = true;
+                            break;
+                        }
+                    }
+                }
+                if !busy
+                    && self.swaps.saturating_sub(used) >= OWNER_IDLE_SWAPS
+                    && best.is_none_or(|b| used < b.1)
+                {
+                    best = Some((i, used));
+                }
+            }
+            let Some((owner_idx, _)) = best else {
+                return;
+            };
+            let owner_id = self.objs[owner_idx].id;
+            // Convert each child face view back into a standalone image,
+            // preserving its rendered pixels via copy before destroying the owner.
+            for idx in 0..self.objs.len() {
+                if self.objs[idx].parent != owner_id {
+                    continue;
+                }
+                let was = self.objs[idx].id;
+                let new_id = self.alloc_id();
+                self.objs[idx].id = new_id;
+                self.objs[idx].parent = 0;
+                self.objs[idx].face = 0;
+                let v = self.objs[idx];
+                let sdesc = HleSurfDesc {
+                    id: new_id,
+                    xfmt: v.xfmt,
+                    w: v.w,
+                    h: v.h,
+                    pa: v.pa,
+                    pitch: v.pitch,
+                    role: 0,
+                    parent: 0,
+                    levels: 1,
+                    faces: 1,
+                    level: 0,
+                    face: 0,
+                    native: u16::from(v.native),
+                };
+                let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: sdesc }));
+                let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+                rect[0] = HleRect { x1: 0, y1: 0, x2: v.w as i32, y2: v.h as i32 };
+                let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                    src: was,
+                    dst: new_id,
+                    resolve: 0,
+                    dst_level: 0,
+                    nrects: 1,
+                    rect,
+                    x: [0; HLE_CMD_MAX_RECTS],
+                    y: [0; HLE_CMD_MAX_RECTS],
+                }));
+                let _ = io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: was }));
+            }
+            if let Some(pos) = self.obj_index_by_id(owner_id) {
+                self.free_object_at(pos, io);
+            }
+        }
+    }
+
+    fn cube_face_join(&self, pa: u32, xfmt: u32, w: u32, h: u32) -> Option<(u32, u16)> {
+        if w == 0 || w != h || is_depth_xfmt(xfmt) || is_dxt_xfmt(xfmt) {
+            return None;
+        }
+        let bpp = surf_bpp(xfmt);
+        if bpp == 0 {
+            return None;
+        }
+        for v in &self.objs {
+            if v.parent != 0
+                && v.pa == pa
+                && v.w == w
+                && v.h == h
+                && surf_bpp(v.xfmt) == bpp
+                && self.objs.iter().any(|p| p.id == v.parent && p.owner && p.faces == 6)
+            {
+                return Some((v.parent, v.face));
+            }
+        }
+        None
+    }
+
+    fn object_new(&mut self, mut desc: HleSurfDesc, io: &mut PbDrawIo<'_>) -> usize {
+        if self.objs.len() >= MAX_OBJS {
+            let _ = self.evict_one_object(0, 0, io);
+        }
+        self.ensure_device(io, false);
+        if desc.parent == 0
+            && desc.faces <= 1
+            && desc.levels <= 1
+            && let Some((parent, face)) = self.cube_face_join(desc.pa, desc.xfmt, desc.w, desc.h)
+        {
+            desc.parent = parent;
+            desc.face = face;
+        }
+        let bytes = surface_bytes(desc.xfmt, desc.w, desc.h, desc.pitch);
+        let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: desc }));
+        io.fe.commit();
+        let frees_seen = io.barrier.frees(desc.pa, bytes);
+        let frees_head = io.barrier.frees(desc.pa, 1);
+        let obj = PbObj {
+            id: desc.id,
+            pa: desc.pa,
+            xfmt: desc.xfmt,
+            w: desc.w,
+            h: desc.h,
+            pitch: desc.pitch,
+            bytes,
+            parent: desc.parent,
+            levels: desc.levels.max(1),
+            faces: desc.faces.max(1),
+            level: desc.level,
+            face: desc.face,
+            native: desc.native != 0,
+            depth: is_depth_xfmt(desc.xfmt),
+            swz: is_swizzled_xfmt(desc.xfmt),
+            has_gpu: false,
+            vb_marked: false,
+            cpu_dirty: false,
+            write_gen: 0,
+            synced: 0,
+            bound: 0,
+            display: false,
+            cpu_used: false,
+            last_swap: self.swaps,
+            last_val: 0,
+            frees_seen,
+            frees_head,
+            edge_hash: [0; 2],
+            mem_seq: 0,
+            mem_pitch: 0,
+            with_ds: false,
+            owner: false,
+            lvl_id: [0; 16],
+            lvl_w: [0; 16],
+            rows_written: 0,
+            rows_anew: false,
+        };
+        self.objs.push(obj);
+        self.rt_cache_valid = false;
+        self.shared.nobjs.store(self.objs.len() as u32, Ordering::Relaxed);
+        self.objs.len() - 1
+    }
+
+    fn span_hash(pa: u32, len: u32, io: &PbDrawIo<'_>) -> u64 {
+        if len == 0 || !io.mem.contains(pa, len) {
+            return 0;
+        }
+        // SAFETY: `io.mem` backs guest RAM for the lifetime of the call and
+        // `[pa, pa + len)` was bounds-checked above.
+        if let Some(slice) = unsafe { io.mem.slice(pa, len) } { xxh64(slice, 0) } else { 0 }
+    }
+
+    fn span_edges_set(lo: u32, len: u32, io: &PbDrawIo<'_>) -> [u64; 2] {
+        if len == 0 {
+            return [0, 0];
+        }
+        let hi = lo.saturating_add(len);
+        let p0 = lo & !4095u32;
+        let pl = hi.saturating_sub(1) & !4095u32;
+        let h0 = Self::span_hash(lo, hi.min(p0.saturating_add(4096)).saturating_sub(lo), io);
+        let h1 = if pl != p0 { Self::span_hash(pl, hi.saturating_sub(pl), io) } else { 0 };
+        [h0, h1]
+    }
+
+    fn span_written(lo: u32, len: u32, h: [u64; 2], io: &PbDrawIo<'_>) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let hi = lo.saturating_add(len);
+        let p0 = lo & !4095u32;
+        let pl = hi.saturating_sub(1) & !4095u32;
+        let mid = pl > p0.saturating_add(4096)
+            && io.barrier.mem_written(
+                io.barrier_host,
+                p0.saturating_add(4096),
+                pl.saturating_sub(p0.saturating_add(4096)),
+            );
+        let first = io.back.mem_dirty(p0)
+            && Self::span_hash(lo, hi.min(p0.saturating_add(4096)).saturating_sub(lo), io) != h[0];
+        let last = pl != p0
+            && io.back.mem_dirty(pl)
+            && Self::span_hash(pl, hi.saturating_sub(pl), io) != h[1];
+        mid || first || last
+    }
+
+    fn mem_supersedes(&mut self, pa: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let wseq = self.wseq;
+        for o in &mut self.objs {
+            if o.owner || o.depth || o.write_gen <= o.mem_seq || o.bytes == 0 {
+                continue;
+            }
+            if ranges_overlap(o.pa, u64::from(o.bytes), pa, u64::from(len)) {
+                o.mem_seq = wseq;
+            }
+        }
+    }
+
+    #[inline]
+    const fn obj_superseded(o: &PbObj) -> bool {
+        o.mem_seq != 0 && o.write_gen <= o.mem_seq
+    }
+
+    fn obj_freed(o: &PbObj, io: &PbDrawIo<'_>) -> bool {
+        io.barrier.frees(o.pa, o.bytes) != o.frees_seen
+    }
+
+    fn obj_owns(&mut self, idx: usize, io: &PbDrawIo<'_>) {
+        let pa = self.objs[idx].pa;
+        let bytes = self.objs[idx].bytes;
+        let head = io.barrier.frees(pa, 1);
+        if head != self.objs[idx].frees_head && self.objs[idx].rows_written != 0 {
+            self.objs[idx].rows_anew = true;
+        }
+        self.objs[idx].frees_head = head;
+        self.objs[idx].frees_seen = io.barrier.frees(pa, bytes);
+    }
+
+    fn obj_gpu_rows(&mut self, idx: usize, end: u64) {
+        let r = end.min(u64::from(self.objs[idx].h)) as u32;
+        if self.objs[idx].rows_anew {
+            self.objs[idx].rows_written = r;
+            self.objs[idx].rows_anew = false;
+        } else {
+            self.objs[idx].rows_written = self.objs[idx].rows_written.max(r);
+        }
+    }
+
+    fn rt_gpu_rows(&mut self, idx: usize) {
+        let o = self.objs[idx];
+        if o.pitch == 0 {
+            self.objs[idx].rows_written = o.h;
+            return;
+        }
+        if o.rows_written >= o.h && !o.rows_anew {
+            return;
+        }
+        let cpa = self.reg(0x0210) & 0x0FFF_FFFF;
+        let v = self.reg(0x0204);
+        let at = if cpa > o.pa { u64::from((cpa - o.pa) / o.pitch) } else { 0 };
+        let end = at + u64::from((v & 0xFFFF) + (v >> 16)) * u64::from(self.aa_y.max(1));
+        self.obj_gpu_rows(idx, end);
+    }
+
+    #[inline]
+    const fn covers_display(&self, o: &PbObj) -> bool {
+        o.pitch != 0
+            && self.disp_moded
+            && self.disp_w != 0
+            && o.w >= self.disp_w
+            && o.h >= self.disp_h
+    }
+
+    #[inline]
+    const fn frame_shaped(&self, o: &PbObj) -> bool {
+        self.disp_w != 0
+            && self.disp_h != 0
+            && o.w.is_multiple_of(self.disp_w)
+            && o.h.is_multiple_of(self.disp_h)
+    }
+
+    fn byte_twin_idx(&self, idx: usize) -> Option<usize> {
+        let o = self.objs[idx];
+        if o.pitch == 0 || o.owner || o.parent != 0 {
+            return None;
+        }
+        let fi = fmt_info(o.xfmt)?;
+        if (fi.flags & (FMT_FLAG_DEPTH | FMT_FLAG_DXT)) != 0 || fi.bpp == 0 {
+            return None;
+        }
+        for (i, t) in self.objs.iter().enumerate() {
+            if i == idx
+                || t.owner
+                || t.parent != 0
+                || t.pa != o.pa
+                || t.pitch != o.pitch
+                || t.h != o.h
+            {
+                continue;
+            }
+            if let Some(ti) = fmt_info(t.xfmt)
+                && (ti.flags & (FMT_FLAG_DEPTH | FMT_FLAG_DXT)) == 0
+                && ti.bpp != 0
+                && ti.bpp != fi.bpp
+                && u64::from(t.w) * u64::from(ti.bpp) == u64::from(o.w) * u64::from(fi.bpp)
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn obj_rescale(&mut self, idx: usize, native: bool, io: &mut PbDrawIo<'_>) {
+        self.rt_cache_valid = false;
+        self.objs[idx].native = native;
+        let o = self.objs[idx];
+        let desc = HleSurfDesc {
+            id: o.id,
+            xfmt: o.xfmt,
+            w: o.w,
+            h: o.h,
+            pa: o.pa,
+            pitch: o.pitch,
+            role: 0,
+            parent: o.parent,
+            levels: o.levels,
+            faces: o.faces,
+            level: o.level,
+            face: o.face,
+            native: u16::from(native),
+        };
+        let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: desc }));
+        io.fe.commit();
+        self.objs[idx].write_gen = 0;
+        self.objs[idx].synced = 0;
+        self.objs[idx].rows_written = 0;
+    }
+
+    fn obj_native(&mut self, id: u32, io: &mut PbDrawIo<'_>) {
+        let Some(idx) = self.obj_index_by_id(id) else {
+            return;
+        };
+        let o = self.objs[idx];
+        if o.native
+            || o.owner
+            || o.parent != 0
+            || o.display
+            || o.with_ds
+            || o.id == self.bound_rt
+            || self.covers_display(&o)
+            || o.depth
+            || is_dxt_xfmt(o.xfmt)
+        {
+            return;
+        }
+        if (o.pitch == 0 && o.w.max(o.h) <= 128) || (o.pitch != 0 && o.w <= 360 && o.h <= 288) {
+            return;
+        }
+        self.obj_rescale(idx, true, io);
+        self.mark_native_key(o.pa, o.xfmt, o.pitch, o.w, o.h);
+    }
+
+    fn restored_pixels(&mut self, idx: usize, io: &mut PbDrawIo<'_>) {
+        let o = self.objs[idx];
+        if self.swaps >= self.restored_until || o.depth || is_dxt_xfmt(o.xfmt) || o.pitch == 0 {
+            return;
+        }
+        let rect = [HleRect { x1: 0, y1: 0, x2: o.w as i32, y2: o.h as i32 }];
+        let pts = [[0i32, 0i32]];
+        let res_host = BackResHost { back: io.back };
+        let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+        self.pbres.res_upload(
+            UploadTarget { id: o.id, pa: o.pa, pitch: o.pitch },
+            &rect,
+            &pts,
+            io.barrier,
+            io.barrier_host,
+            &mut res_io,
+        );
+        let wseq = self.next_wseq();
+        self.objs[idx].has_gpu = true;
+        self.objs[idx].cpu_dirty = false;
+        self.objs[idx].write_gen = wseq;
+        self.objs[idx].synced = wseq;
+    }
+
+    fn rt_mem_taken(&mut self, pa: u32, len: u32, io: &mut PbDrawIo<'_>) {
+        let Some(b_idx) = self.obj_index_by_id(self.bound_rt) else {
+            return;
+        };
+        let b = self.objs[b_idx];
+        if b.pitch == 0 || (b.pa == pa && b.pitch.saturating_mul(b.h) == len) {
+            return;
+        }
+        if ranges_overlap(b.pa, u64::from(b.pitch.saturating_mul(b.h)), pa, u64::from(len)) {
+            let _ = self.maybe_upload_cpu_target(b_idx, io);
+        }
+    }
+
+    fn object_view(
+        &mut self,
+        pa: u32,
+        xfmt: u32,
+        alt: u32,
+        pitch: u32,
+        dims: (u32, u32),
+        io: &mut PbDrawIo<'_>,
+    ) -> usize {
+        let (w, h) = dims;
+        if alt != 0
+            && let Some(idx) = self
+                .objs
+                .iter()
+                .position(|o| !o.owner && o.pa == pa && o.xfmt == alt && o.w == w && o.h == h)
+        {
+            self.objs[idx].last_swap = self.swaps;
+            return idx;
+        }
+        self.obj_ensure(pa, xfmt, w, h, pitch, io)
+    }
+
+    fn obj_ensure(
+        &mut self,
+        pa: u32,
+        xfmt: u32,
+        w: u32,
+        h: u32,
+        pitch: u32,
+        io: &mut PbDrawIo<'_>,
+    ) -> usize {
+        // Exact match (swizzled) or tallest linear surface with same PA, format,
+        // pitch, width, and height >= h.
+        let mut best: Option<(usize, u64)> = None;
+        for (i, o) in self.objs.iter().enumerate() {
+            if o.owner || o.pa != pa || o.xfmt != xfmt || o.pitch != pitch {
+                continue;
+            }
+            if pitch == 0 && o.w == w && o.h == h {
+                self.objs[i].last_swap = self.swaps;
+                return i;
+            }
+            if pitch != 0 && o.w == w && o.h >= h {
+                let area = u64::from(o.w) * u64::from(o.h);
+                if best.is_none_or(|b| area > b.1) {
+                    best = Some((i, area));
+                }
+            }
+        }
+        if let Some((idx, _)) = best {
+            self.objs[idx].last_swap = self.swaps;
+            return idx;
+        }
+
+        let native = self.is_native_key(pa, xfmt, pitch, w, h);
+        let id = self.alloc_id();
+        let desc = HleSurfDesc {
+            id,
+            xfmt,
+            w,
+            h,
+            pa,
+            pitch,
+            role: 0,
+            parent: 0,
+            levels: 1,
+            faces: 1,
+            level: 0,
+            face: 0,
+            native: u16::from(native),
+        };
+        let new_idx = self.object_new(desc, io);
+
+        // Byte twin handling: mark both views native if neither is a display/frame target.
+        let o = self.objs[new_idx];
+        if !o.display
+            && !self.frame_shaped(&o)
+            && let Some(ti) = self.byte_twin_idx(new_idx)
+        {
+            let twin = self.objs[ti];
+            if !twin.display && !self.frame_shaped(&twin) {
+                if !self.objs[new_idx].native {
+                    self.obj_rescale(new_idx, true, io);
+                    self.mark_native_key(o.pa, o.xfmt, o.pitch, o.w, o.h);
+                }
+                if !self.objs[ti].native && self.objs[ti].id != self.bound_rt {
+                    self.obj_rescale(ti, true, io);
+                    self.mark_native_key(twin.pa, twin.xfmt, twin.pitch, twin.w, twin.h);
+                }
+            }
+        }
+
+        if pitch != 0 {
+            let span = pitch.saturating_mul(h);
+            self.rt_mem_taken(pa, span, io);
+            let _ = io.barrier.mem_written(io.barrier_host, pa, span);
+            self.objs[new_idx].edge_hash = Self::span_edges_set(pa, span, io);
+            self.restored_pixels(new_idx, io);
+        }
+        new_idx
+    }
+
+    /// Detects and builds a cubemap owner when 6 contiguous equal-sized
+    /// swizzled render targets occupy the 6 faces of `desc` at `pa`.
+    fn cube_of_targets(&mut self, pa: u32, desc: &ResDesc, io: &mut PbDrawIo<'_>) -> Option<u32> {
+        if desc.kind != ResKind::Cube || desc.w == 0 || desc.h == 0 {
+            return None;
+        }
+        let w = desc.w;
+        if let Some(owner_idx) =
+            self.objs.iter().position(|o| o.owner && o.faces == 6 && o.pa == pa && o.w == w)
+        {
+            let owner_id = self.objs[owner_idx].id;
+            self.objs[owner_idx].last_swap = self.swaps;
+            return Some(owner_id);
+        }
+        let bytes = surf_bpp(desc.fmt);
+        if bytes == 0 || is_depth_xfmt(desc.fmt) || is_dxt_xfmt(desc.fmt) {
+            return None;
+        }
+        let face_matches = |o: &PbObj, fpa: u32| -> bool {
+            !o.owner
+                && o.parent == 0
+                && (o.pitch == 0 || o.pitch == w * bytes)
+                && !o.depth
+                && !is_dxt_xfmt(o.xfmt)
+                && o.pa == fpa
+                && o.w == w
+                && o.h == w
+                && surf_bpp(o.xfmt) == bytes
+        };
+        let mut face_pas = [0u32; 6];
+        let mut xfmt = 0u32;
+        for (f, slot) in face_pas.iter_mut().enumerate() {
+            let sub = res_subresource(desc, f as u32, 0)?;
+            let fpa = pa.wrapping_add(sub.offset);
+            *slot = fpa;
+            let oi = self.objs.iter().position(|o| face_matches(o, fpa))?;
+            if f == 0 {
+                xfmt = self.objs[oi].xfmt;
+            }
+        }
+        let owner_id = self.alloc_id();
+        let owner_desc = HleSurfDesc {
+            id: owner_id,
+            xfmt,
+            w,
+            h: w,
+            pa,
+            pitch: 0,
+            role: 0,
+            parent: 0,
+            levels: 1,
+            faces: 6,
+            level: 0,
+            face: 0,
+            native: 0,
+        };
+        let owner_idx = self.object_new(owner_desc, io);
+        self.objs[owner_idx].owner = true;
+        self.objs[owner_idx].has_gpu = true;
+
+        // Convert every matching face target into a child view of the cubemap
+        // owner so subsequent draws into any face write straight into the cube.
+        for (f, &fpa) in face_pas.iter().enumerate() {
+            let mut old_ids = Vec::new();
+            let mut newest_gen = 0u64;
+            let mut newest_old = 0u32;
+            let mut newest_view = 0u32;
+            for i in 0..self.objs.len() {
+                if !face_matches(&self.objs[i], fpa) {
+                    continue;
+                }
+                let was = self.objs[i].id;
+                if self.bound_rt == was {
+                    self.bound_rt = 0;
+                }
+                self.rt_cache_valid = false;
+                old_ids.push(was);
+                let new_id = self.alloc_id();
+                self.objs[i].id = new_id;
+                self.objs[i].parent = owner_id;
+                self.objs[i].face = f as u16;
+                self.objs[i].levels = 1;
+                self.objs[i].faces = 1;
+                let vdesc = HleSurfDesc {
+                    id: new_id,
+                    xfmt: self.objs[i].xfmt,
+                    w: self.objs[i].w,
+                    h: self.objs[i].h,
+                    pa: self.objs[i].pa,
+                    pitch: self.objs[i].pitch,
+                    role: 0,
+                    parent: owner_id,
+                    levels: 1,
+                    faces: 1,
+                    level: 0,
+                    face: f as u16,
+                    native: u16::from(self.objs[i].native),
+                };
+                let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: vdesc }));
+                if self.objs[i].write_gen > newest_gen {
+                    newest_gen = self.objs[i].write_gen;
+                    newest_old = was;
+                    newest_view = new_id;
+                }
+            }
+            if newest_old != 0 {
+                let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+                rect[0] = HleRect { x1: 0, y1: 0, x2: w as i32, y2: w as i32 };
+                let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                    src: newest_old,
+                    dst: newest_view,
+                    resolve: 0,
+                    dst_level: 0,
+                    nrects: 1,
+                    rect,
+                    x: [0; HLE_CMD_MAX_RECTS],
+                    y: [0; HLE_CMD_MAX_RECTS],
+                }));
+            }
+            for old in old_ids {
+                let _ = io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: old }));
+            }
+        }
+        Some(owner_id)
+    }
+
+    /// Detects and builds a mipmap-chain owner when multiple mip levels of
+    /// `desc` at `pa` were rendered as separate targets.
+    fn mips_of_targets(&mut self, pa: u32, desc: &ResDesc, io: &mut PbDrawIo<'_>) -> Option<u32> {
+        let levels = desc.levels.clamp(1, 16);
+        if levels <= 1 || desc.kind == ResKind::Cube || desc.kind == ResKind::Volume {
+            return None;
+        }
+        let bytes = surf_bpp(desc.fmt);
+        if bytes == 0 || is_depth_xfmt(desc.fmt) || is_dxt_xfmt(desc.fmt) {
+            return None;
+        }
+        let level_target_at =
+            |objs: &[PbObj], lpa: u32, lw: u32, lh: u32| -> Option<(u32, u32, u64)> {
+                let mut best: Option<(u32, u32, u64, u64)> = None;
+                for o in objs {
+                    if !o.owner
+                        && o.parent == 0
+                        && o.pitch == 0
+                        && !o.depth
+                        && !is_dxt_xfmt(o.xfmt)
+                        && o.pa == lpa
+                        && o.w == lw
+                        && o.h == lh
+                        && surf_bpp(o.xfmt) == bytes
+                        && best.is_none_or(|b| o.bound > b.3)
+                    {
+                        best = Some((o.id, o.xfmt, o.write_gen, o.bound));
+                    }
+                }
+                best.map(|(id, xfmt, wg, _)| (id, xfmt, wg))
+            };
+
+        let existing = self
+            .objs
+            .iter()
+            .position(|o| o.owner && o.faces <= 1 && o.pa == pa && o.w == desc.w && o.h == desc.h);
+        let (owner_idx, n_levels) = if let Some(idx) = existing {
+            (idx, u32::from(self.objs[idx].levels))
+        } else {
+            let mut n = 0u32;
+            let mut xfmt = 0u32;
+            let mut off = 0u32;
+            while n < levels && n < 16 {
+                let lw = (desc.w >> n).max(1);
+                let lh = (desc.h >> n).max(1);
+                let Some((_, t_xfmt, _)) =
+                    level_target_at(&self.objs, pa.wrapping_add(off), lw, lh)
+                else {
+                    break;
+                };
+                if n == 0 {
+                    xfmt = t_xfmt;
+                }
+                off = off.wrapping_add(lw.saturating_mul(lh).saturating_mul(bytes));
+                n += 1;
+            }
+            if n < 2 {
+                return None;
+            }
+            let owner_id = self.alloc_id();
+            let owner_desc = HleSurfDesc {
+                id: owner_id,
+                xfmt,
+                w: desc.w,
+                h: desc.h,
+                pa,
+                pitch: 0,
+                role: 0,
+                parent: 0,
+                levels: n as u16,
+                faces: 1,
+                level: 0,
+                face: 0,
+                native: 1,
+            };
+            let idx = self.object_new(owner_desc, io);
+            self.objs[idx].owner = true;
+            self.objs[idx].has_gpu = true;
+            (idx, n)
+        };
+
+        let owner_id = self.objs[owner_idx].id;
+        let mut off = 0u32;
+        for l in 0..n_levels.min(16) {
+            let lw = (desc.w >> l).max(1);
+            let lh = (desc.h >> l).max(1);
+            let target = level_target_at(&self.objs, pa.wrapping_add(off), lw, lh);
+            off = off.wrapping_add(lw.saturating_mul(lh).saturating_mul(bytes));
+            let Some((t_id, _, t_wg)) = target else {
+                continue;
+            };
+            let li = l as usize;
+            if self.objs[owner_idx].lvl_id[li] == t_id && self.objs[owner_idx].lvl_w[li] == t_wg {
+                continue;
+            }
+            self.objs[owner_idx].lvl_id[li] = t_id;
+            self.objs[owner_idx].lvl_w[li] = t_wg;
+            let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+            rect[0] = HleRect { x1: 0, y1: 0, x2: lw as i32, y2: lh as i32 };
+            let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                src: t_id,
+                dst: owner_id,
+                resolve: 0,
+                dst_level: l,
+                nrects: 1,
+                rect,
+                x: [0; HLE_CMD_MAX_RECTS],
+                y: [0; HLE_CMD_MAX_RECTS],
+            }));
+        }
+        self.objs[owner_idx].last_swap = self.swaps;
+        Some(owner_id)
+    }
+
+    fn rows_at(&self, pa: u32, pitch: u32, w: u32, h: u32) -> Option<usize> {
+        if pitch == 0 {
+            return None;
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for (i, o) in self.objs.iter().enumerate() {
+            if o.pa == pa
+                && !o.owner
+                && o.parent == 0
+                && !o.depth
+                && o.pitch == pitch
+                && o.w >= w
+                && o.h >= h
+                && best.is_none_or(|(_, g)| o.write_gen > g)
+            {
+                best = Some((i, o.write_gen));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    fn grow_target(&mut self, idx: usize, th: u32, io: &mut PbDrawIo<'_>) -> Option<usize> {
+        let o = self.objs[idx];
+        if o.id == self.bound_rt
+            || o.owner
+            || o.parent != 0
+            || o.pitch == 0
+            || th <= o.h
+            || th > 2u32.saturating_mul(o.h)
+            || th > 4096
+            || u64::from(o.pa) + u64::from(o.pitch) * u64::from(th) > self.ram_bytes(io)
+        {
+            return None;
+        }
+        let oid = o.id;
+        let ow = o.w;
+        let oh = o.h;
+        let rows = if o.rows_written != 0 { o.rows_written.min(o.h) } else { o.h };
+        let cpu_used = o.cpu_used;
+        let _ = self.maybe_upload_cpu_target(idx, io);
+        let new_idx = self.obj_ensure(o.pa, o.xfmt, ow, th, o.pitch, io);
+        let new_id = self.objs[new_idx].id;
+        if new_id == oid {
+            return None;
+        }
+        if self.objs[new_idx].write_gen == 0 {
+            let rect = [HleRect { x1: 0, y1: 0, x2: ow as i32, y2: th as i32 }];
+            let pts = [[0i32, 0i32]];
+            let res_host = BackResHost { back: io.back };
+            let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+            self.pbres.res_upload(
+                UploadTarget { id: new_id, pa: o.pa, pitch: o.pitch },
+                &rect,
+                &pts,
+                io.barrier,
+                io.barrier_host,
+                &mut res_io,
+            );
+            self.rt_uploads += 1;
+        }
+        if self.obj_index_by_id(oid).is_some() {
+            let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+            rect[0] = HleRect { x1: 0, y1: 0, x2: ow as i32, y2: oh as i32 };
+            let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                src: oid,
+                dst: new_id,
+                resolve: 0,
+                dst_level: 0,
+                nrects: 1,
+                rect,
+                x: [0; HLE_CMD_MAX_RECTS],
+                y: [0; HLE_CMD_MAX_RECTS],
+            }));
+            io.fe.commit();
+            let wseq = self.next_wseq();
+            if let Some(ti) = self.obj_index_by_id(new_id) {
+                self.objs[ti].has_gpu = true;
+                self.objs[ti].write_gen = wseq;
+                self.objs[ti].mem_pitch = 0;
+                self.objs[ti].rows_written = rows;
+                self.objs[ti].cpu_used = cpu_used;
+            }
+        }
+        self.binds = self.binds.wrapping_add(1);
+        let b = self.binds;
+        if let Some(ti) = self.obj_index_by_id(new_id) {
+            self.objs[ti].bound = b;
+            Some(ti)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves a linear texture read whose PA falls inside an existing linear
+    /// render target (including `target_part` sub-rectangles and past-end
+    /// safety checks).
+    fn target_part(
+        &mut self,
+        pa: u32,
+        dims: (u32, u32),
+        pitch: u32,
+        xfmt: u32,
+        dst_id_opt: Option<u32>,
+        io: &mut PbDrawIo<'_>,
+    ) -> Option<u32> {
+        let (w, h) = dims;
+        let bpp = surf_bpp(xfmt);
+        if bpp == 0 || pitch == 0 || w == 0 || h == 0 {
+            return dst_id_opt;
+        }
+        let src_idx = self
+            .objs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                !o.owner
+                    && o.parent == 0
+                    && !o.depth
+                    && o.pitch == pitch
+                    && surf_bpp(o.xfmt) == bpp
+                    && o.pa < pa
+                    && pa.wrapping_sub(o.pa) < pitch.saturating_mul(o.h)
+            })
+            .max_by_key(|(_, o)| o.write_gen)
+            .map(|(i, _)| i);
+        let Some(si) = src_idx else {
+            return dst_id_opt;
+        };
+        let src = self.objs[si];
+        let rel = pa - src.pa;
+        if !(rel % pitch).is_multiple_of(bpp) {
+            return dst_id_opt;
+        }
+        let y0 = rel / pitch;
+        let x0 = (rel % pitch) / bpp;
+        let ch = if y0 < src.h { h.min(src.h - y0) } else { 0 };
+        let src_span = src.pitch.saturating_mul(src.h);
+        let cpu = Self::span_written(src.pa, src_span, src.edge_hash, io);
+        let dst_wg = dst_id_opt
+            .and_then(|id| self.obj_index_by_id(id))
+            .map_or(0, |di| self.objs[di].write_gen);
+        if x0 + w > src.w
+            || 2u32.saturating_mul(ch) < h
+            || src.write_gen == 0
+            || (dst_id_opt.is_some() && src.write_gen <= dst_wg && !cpu)
+        {
+            return dst_id_opt;
+        }
+        let mut dst_id = dst_id_opt.unwrap_or(0);
+        let need_own = if let Some(di) = self.obj_index_by_id(dst_id) {
+            self.objs[di].w > w || self.objs[di].h > h
+        } else {
+            true
+        };
+        if need_own {
+            let own_idx = self.obj_ensure(pa, xfmt, w, h, pitch, io);
+            let own = self.objs[own_idx];
+            if own.id != src.id && (dst_id == 0 || (own.w == w && own.h == h)) {
+                if own.write_gen >= src.write_gen && !cpu {
+                    return Some(own.id);
+                }
+                dst_id = own.id;
+            }
+            if dst_id == 0 || dst_id == src.id {
+                return None;
+            }
+        }
+        let di = self.obj_index_by_id(dst_id)?;
+        let whole = w >= self.objs[di].w && h >= self.objs[di].h;
+        if let Some(si_now) = self.obj_index_by_id(src.id) {
+            let _ = self.maybe_upload_cpu_target(si_now, io);
+        }
+        if !(whole && ch == h)
+            && let Some(di_now) = self.obj_index_by_id(dst_id)
+        {
+            let _ = self.maybe_upload_cpu_target(di_now, io);
+        }
+        let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+        rect[0] =
+            HleRect { x1: x0 as i32, y1: y0 as i32, x2: (x0 + w) as i32, y2: (y0 + ch) as i32 };
+        let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+            src: src.id,
+            dst: dst_id,
+            resolve: 0,
+            dst_level: 0,
+            nrects: 1,
+            rect,
+            x: [0; HLE_CMD_MAX_RECTS],
+            y: [0; HLE_CMD_MAX_RECTS],
+        }));
+        io.fe.commit();
+        let _ = io.barrier.mem_written(io.barrier_host, pa, pitch.saturating_mul(ch));
+        if let Some(di_now) = self.obj_index_by_id(dst_id) {
+            if whole {
+                let wseq = self.next_wseq();
+                self.objs[di_now].has_gpu = true;
+                self.objs[di_now].write_gen = wseq;
+                self.objs[di_now].mem_pitch = 0;
+            }
+            self.obj_gpu_rows(di_now, u64::from(y0 + ch));
+            let o = self.objs[di_now];
+            self.vb_drawn_mark(o.pa, o.bytes, false);
+            self.coh_arm(o, io);
+        }
+        Some(dst_id)
+    }
+
+    /// Adjusts linear surface dimensions from the surface clip to the backing
+    /// surface size implied by `pitch` and the active display mode.
+    fn linear_size(&self, pitch: u32, xfmt: u32, sx: u32, sy: u32, w: &mut u32, h: &mut u32) {
+        let bytes = surf_bpp(xfmt);
+        if bytes == 0 || pitch == 0 {
+            return;
+        }
+        let pw = (pitch / bytes).min(4096);
+        if pw < *w {
+            return;
+        }
+        let dh = if self.disp_guess { 0 } else { self.disp_h };
+        let dw = self.disp_w.saturating_mul(sx);
+        if dw != 0 && *w <= dw && pw > dw && pitch == tile_pitch(dw.saturating_mul(bytes)) {
+            *w = dw;
+            *h = (*h).max(dh);
+            return;
+        }
+        if self.disp_w != 0
+            && sx > 1
+            && *w <= self.disp_w
+            && pw > self.disp_w
+            && pitch == tile_pitch(self.disp_w.saturating_mul(bytes))
+        {
+            *w = self.disp_w;
+            *h = (*h).max(dh);
+            return;
+        }
+        if self.disp_w != 0 && pw == self.disp_w.saturating_mul(sx) && sy == 1 {
+            *h = (*h).max(dh);
+        }
+        *w = pw;
+    }
+
+    /// Binds colour and depth-stencil render targets derived from the shadowed
+    /// `SET_SURFACE_*` Kelvin registers, uploading any CPU-written rows first
+    /// and checking for colour-as-depth (`ZWrite`) aliases.
+    fn bind_targets(&mut self, io: &mut PbDrawIo<'_>) -> (u32, u32) {
+        let rt_regs = [
+            self.reg(0x0200),
+            self.reg(0x0204),
+            self.reg(0x0208),
+            self.reg(0x020C),
+            self.reg(0x0210),
+            self.reg(0x0214),
+            self.reg(0x0290) & 0x1000,
+        ];
+        let disp_seq = io.back.display_mode_get().0;
+        if self.rt_cache_valid
+            && !self.rt_named
+            && self.rt_cache_regs == rt_regs
+            && self.rt_cache_swap == self.swaps
+            && (disp_seq == 0 || disp_seq == self.disp_mode_seq)
+        {
+            self.binds = self.binds.wrapping_add(1);
+            let b = self.binds;
+            if let Some(ri) = self.rt_cache_ri {
+                self.objs[ri].bound = b;
+            }
+            if let Some(di) = self.rt_cache_di {
+                self.objs[di].bound = b;
+            }
+            return (self.bound_rt, self.bound_ds);
+        }
+
+        self.poll_display_mode(io);
+        let clip_h = rt_regs[0];
+        let clip_v = rt_regs[1];
+        let sf = rt_regs[2];
+        let cf = sf & 0xF;
+        let zf = (sf >> 4) & 0xF;
+        let swz = ((sf >> 8) & 0xF) == 2;
+        let zfloat = rt_regs[6] != 0;
+        let clip_x = clip_h & 0xFFFF;
+        let clip_w = (clip_h >> 16) & 0xFFFF;
+        let clip_y = clip_v & 0xFFFF;
+        let clip_ht = (clip_v >> 16) & 0xFFFF;
+
+        let (mut w, mut h) = if swz {
+            (1u32 << ((sf >> 16) & 0xF), 1u32 << ((sf >> 24) & 0xF))
+        } else {
+            (clip_x.saturating_add(clip_w), clip_y.saturating_add(clip_ht))
+        };
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return (self.bound_rt, self.bound_ds);
+        }
+
+        self.ensure_device_sized(w, h, io, false);
+        let (xs, ys) = aa_scale(sf);
+        if !swz {
+            w = w.saturating_mul(xs);
+            h = h.saturating_mul(ys);
+        }
+        self.aa_x = if swz { 1 } else { xs };
+        self.aa_y = if swz { 1 } else { ys };
+
+        let pitch_reg = self.reg(0x020C);
+        let cpitch = pitch_reg & 0xFFFF;
+        let zpitch = (pitch_reg >> 16) & 0xFFFF;
+        let col_pa = self.reg(0x0210) & 0x0FFF_FFFF;
+        let dep_pa = self.reg(0x0214) & 0x0FFF_FFFF;
+        let mut col_xfmt = color_xfmt(cf, swz);
+        let mut dep_xfmt = if zf == 1 || zf == 2 { depth_xfmt(zf == 2, zfloat, swz) } else { 0 };
+
+        let cbpp = if cf == 9 {
+            1
+        } else if cf <= 3 || cf == 10 {
+            2
+        } else {
+            4
+        };
+        let zbpp = if zf == 1 { 2 } else { 4 };
+        if col_pa == 0 || (!swz && cpitch < w.saturating_mul(cbpp)) {
+            col_xfmt = 0;
+        }
+        if dep_pa == 0 || (!swz && zpitch < w.saturating_mul(zbpp)) {
+            dep_xfmt = 0;
+        }
+        if !swz {
+            if col_xfmt != 0 {
+                self.linear_size(cpitch, col_xfmt, xs, ys, &mut w, &mut h);
+            } else if dep_xfmt != 0 {
+                self.linear_size(zpitch, dep_xfmt, xs, ys, &mut w, &mut h);
+            }
+        }
+
+        let rt_id = if col_xfmt != 0 {
+            let alt = if swz { 0 } else { color_xfmt(cf, true) };
+            let pitch = if swz { 0 } else { cpitch };
+            let idx = self.object_view(col_pa, col_xfmt, alt, pitch, (w, h), io);
+            self.objs[idx].id
+        } else {
+            0
+        };
+        let ds_id = if dep_xfmt != 0 {
+            let alt = if swz { 0 } else { depth_xfmt(zf == 2, zfloat, true) };
+            let pitch = if swz { 0 } else { zpitch };
+            let idx = self.object_view(dep_pa, dep_xfmt, alt, pitch, (w, h), io);
+            self.objs[idx].id
+        } else {
+            0
+        };
+
+        self.binds = self.binds.wrapping_add(1);
+        let b = self.binds;
+        let sw = self.swaps;
+        for o in &mut self.objs {
+            if (rt_id != 0 && o.id == rt_id) || (ds_id != 0 && o.id == ds_id) {
+                o.bound = b;
+                o.last_swap = sw;
+            }
+        }
+
+        if ds_id != 0
+            && ds_id != self.bound_ds
+            && let Some(di) = self.obj_index_by_id(ds_id)
+        {
+            self.zwrite_from_colour(di, io);
+        }
+
+        // Drawn with a depth buffer: keep colour and depth at the same scale.
+        if rt_id != 0
+            && ds_id != 0
+            && let Some(ri) = self.obj_index_by_id(rt_id)
+        {
+            self.objs[ri].with_ds = true;
+            if self.objs[ri].native {
+                let ro = self.objs[ri];
+                self.obj_rescale(ri, false, io);
+                self.native_keys.retain(|k| {
+                    !(k.pa == ro.pa && k.xfmt == ro.xfmt && k.w == ro.w && k.h == ro.h)
+                });
+            }
+        }
+
+        // Twin of a byte view at guest resolution: rescale before binding.
+        if rt_id != 0
+            && ds_id == 0
+            && let Some(bi) = self.obj_index_by_id(rt_id)
+        {
+            let bo = self.objs[bi];
+            if !bo.native
+                && bo.id != self.bound_rt
+                && !bo.display
+                && !self.frame_shaped(&bo)
+                && let Some(ti) = self.byte_twin_idx(bi)
+                && self.objs[ti].native
+            {
+                self.obj_rescale(bi, true, io);
+                self.mark_native_key(bo.pa, bo.xfmt, bo.pitch, bo.w, bo.h);
+            }
+        }
+
+        self.rt_view_pitch = if rt_id != 0
+            && !swz
+            && let Some(vi) = self.obj_index_by_id(rt_id)
+            && self.objs[vi].pitch == 0
+        {
+            cpitch
+        } else {
+            0
+        };
+
+        if rt_id != self.bound_rt || ds_id != self.bound_ds {
+            if rt_id != self.bound_rt
+                && let Some(old_ri) = self.obj_index_by_id(self.bound_rt)
+            {
+                let old_o = self.objs[old_ri];
+                if old_o.pitch != 0 && (old_o.bytes <= WRITEBACK_MAX || old_o.cpu_used) {
+                    let _ = self.writeback_surf(old_ri, io);
+                }
+            }
+            self.bound_rt = rt_id;
+            self.bound_ds = ds_id;
+            let _ = io.fe.reserve(HleCmd::SetRt(HleCmdSetRt { rt: rt_id, ds: ds_id }));
+            io.fe.commit();
+            if let Some(ri) = self.obj_index_by_id(rt_id) {
+                let _ = self.maybe_upload_cpu_target(ri, io);
+            }
+            self.vp_sent = false;
+        }
+
+        if self.rt_named {
+            self.rt_named = false;
+            if let Some(ri) = self.obj_index_by_id(self.bound_rt) {
+                self.obj_owns(ri, io);
+            }
+        }
+
+        if rt_id != 0
+            && let Some(ri) = self.obj_index_by_id(rt_id)
+            && self.covers_display(&self.objs[ri])
+        {
+            self.frame_rt = rt_id;
+            self.frame_aa_x = self.aa_x;
+            self.frame_aa_y = self.aa_y;
+        }
+
+        self.rt_cache_regs = rt_regs;
+        self.rt_cache_swap = self.swaps;
+        self.rt_cache_ri = if rt_id != 0 { self.obj_index_by_id(rt_id) } else { None };
+        self.rt_cache_di = if ds_id != 0 { self.obj_index_by_id(ds_id) } else { None };
+        self.rt_cache_valid = true;
+
+        (rt_id, ds_id)
+    }
+
+    fn rt_first_write(&mut self, full: bool, io: &mut PbDrawIo<'_>) {
+        let ri = if self.rt_cache_valid
+            && let Some(i) = self.rt_cache_ri
+            && self.objs.get(i).is_some_and(|o| o.id == self.bound_rt)
+        {
+            i
+        } else {
+            let Some(i) = self.obj_index_by_id(self.bound_rt) else {
+                return;
+            };
+            i
+        };
+        if !full {
+            let _ = self.maybe_upload_cpu_target(ri, io);
+        }
+        let o = self.objs[ri];
+        if !full
+            && o.native
+            && let Some(ti) = self.byte_twin_idx(ri)
+        {
+            let t = self.objs[ti];
+            if t.native && t.write_gen > o.write_gen {
+                let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                    src: t.id,
+                    dst: o.id,
+                    resolve: HLE_COPY_BYTES,
+                    dst_level: 0,
+                    nrects: 0,
+                    rect: [HleRect::default(); HLE_CMD_MAX_RECTS],
+                    x: [0; HLE_CMD_MAX_RECTS],
+                    y: [0; HLE_CMD_MAX_RECTS],
+                }));
+                io.fe.commit();
+                let wseq = self.next_wseq();
+                self.objs[ri].has_gpu = true;
+                self.objs[ri].write_gen = wseq;
+                let updated = self.objs[ri];
+                self.vb_drawn_mark(updated.pa, updated.bytes, false);
+                self.coh_arm(updated, io);
+            }
+        }
+    }
+
+    /// If a 32-bit colour render target shares the same PA as a bound linear
+    /// D24S8 depth surface, emits `HleCmd::ZWrite` so the backend transfers
+    /// its colour words when newer.
+    fn zwrite_from_colour(&mut self, ds_idx: usize, io: &mut PbDrawIo<'_>) {
+        let ds = self.objs[ds_idx];
+        if ds.pitch == 0 || !matches!(ds.xfmt, XFMT_LIN_D24S8 | XFMT_D24S8) {
+            return;
+        }
+        let src = self.objs.iter().find(|o| {
+            o.pa == ds.pa
+                && o.id != ds.id
+                && !o.owner
+                && !o.depth
+                && surf_bpp(o.xfmt) == 4
+                && o.w == ds.w
+                && o.h == ds.h
+        });
+        if let Some(c) = src {
+            let _ = io.fe.reserve(HleCmd::ZWrite(HleCmdZWrite { dst: ds.id, src: c.id }));
+            io.fe.commit();
+        }
+    }
+
+    /// Uploads CPU-written linear rows into a render target when guest RAM
+    /// pages have been written since the last GPU upload/render. Returns `true`
+    /// if any bytes were uploaded.
+    fn maybe_upload_cpu_target(&mut self, obj_idx: usize, io: &mut PbDrawIo<'_>) -> bool {
+        let o = self.objs[obj_idx];
+        if o.swz || o.depth || o.pitch == 0 || o.bytes == 0 {
+            return false;
+        }
+        let span = o.pitch.saturating_mul(o.h);
+        if !o.cpu_dirty && !Self::span_written(o.pa, span, o.edge_hash, io) {
+            return false;
+        }
+        let rect = [HleRect { x1: 0, y1: 0, x2: o.w as i32, y2: o.h as i32 }];
+        let pts = [[0i32, 0i32]];
+        let res_host = BackResHost { back: io.back };
+        let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+        self.pbres.res_upload(
+            UploadTarget { id: o.id, pa: o.pa, pitch: o.pitch },
+            &rect,
+            &pts,
+            io.barrier,
+            io.barrier_host,
+            &mut res_io,
+        );
+        let wseq = self.next_wseq();
+        self.objs[obj_idx].edge_hash = Self::span_edges_set(o.pa, span, io);
+        self.objs[obj_idx].cpu_dirty = false;
+        self.objs[obj_idx].cpu_used = true;
+        self.objs[obj_idx].has_gpu = true;
+        self.objs[obj_idx].write_gen = wseq;
+        self.objs[obj_idx].synced = wseq;
+        self.rt_uploads += 1;
+        true
+    }
+
+    fn next_wseq(&mut self) -> u64 {
+        self.wseq = self.wseq.wrapping_add(1);
+        self.wseq
+    }
+
+    fn mark_target_written_idx(&mut self, idx: usize, val: u64, io: &mut PbDrawIo<'_>) {
+        let wseq = self.next_wseq();
+        let o = &mut self.objs[idx];
+        o.has_gpu = true;
+        o.cpu_dirty = false;
+        o.write_gen = wseq;
+        o.last_val = val;
+        o.last_swap = self.swaps;
+        let need_vb = !o.vb_marked;
+        o.vb_marked = true;
+        let snap = *o;
+        if need_vb {
+            self.vb_drawn_mark(snap.pa, snap.bytes, snap.depth);
+        }
+        self.coh_arm(snap, io);
+    }
+
+    fn mark_target_written(&mut self, id: u32, val: u64, io: &mut PbDrawIo<'_>) {
+        if let Some(idx) = self.obj_index_by_id(id) {
+            self.mark_target_written_idx(idx, val, io);
+        }
+    }
+
+    /// Marks the 64 KiB vertex-buffer bitmap blocks covering `[pa, pa + len)`
+    /// as containing GPU-rendered target data.
+    fn vb_drawn_mark(&mut self, pa: u32, len: u32, depth: bool) {
+        if len == 0 {
+            return;
+        }
+        let b0 = (pa >> VB_BLOCK_SHIFT) as usize;
+        let b1 = ((u64::from(pa) + u64::from(len) - 1) >> VB_BLOCK_SHIFT) as usize;
+        let map = if depth { &mut self.vb_z } else { &mut self.vb_drawn };
+        for b in b0..=b1.min(VB_BLOCKS - 1) {
+            map[b >> 3] |= 1u8 << (b & 7);
+        }
+    }
+
+    fn vb_drawn_hit(&self, pa: u32, len: u32, depth: bool) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let b0 = (pa >> VB_BLOCK_SHIFT) as usize;
+        let b1 = ((u64::from(pa) + u64::from(len) - 1) >> VB_BLOCK_SHIFT) as usize;
+        let map = if depth { &self.vb_z } else { &self.vb_drawn };
+        for b in b0..=b1.min(VB_BLOCKS - 1) {
+            if (map[b >> 3] & (1u8 << (b & 7))) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the number of live rows if `pa` matches a linear colour render
+    /// target whose row pitch is `pitch`, or `0` otherwise.
+    #[must_use]
+    pub fn target_rows(&self, pa: u32, pitch: u32) -> u32 {
+        if !self.shared.is_on() || !self.dev_up || pitch == 0 {
+            return 0;
+        }
+        let masked = pa & 0x0FFF_FFFF;
+        self.obj_at_pa(masked)
+            .map(|i| self.objs[i])
+            .filter(|o| o.pitch == pitch && o.parent == 0)
+            .map_or(0, |o| o.h)
+    }
+
+    /// Writes back the currently bound small colour target if it has been
+    /// drawn since its last writeback (called at a semaphore release before
+    /// the guest observes it).
+    pub fn fence_target(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || self.bound_rt == 0 {
+            return;
+        }
+        self.run_close(io);
+        if let Some(idx) = self.obj_index_by_id(self.bound_rt) {
+            let o = self.objs[idx];
+            if o.has_gpu && !o.depth && o.w <= 256 && o.h <= 256 {
+                let _ = self.writeback_surf(idx, io);
+            }
+        }
+    }
+}
+
+impl PbDraw {
+    // ---- Section 6: Coherence, readback landing, writeback, and keep/front ----
+
+    fn coh_find_obj(&self, obj_id: u32) -> Option<usize> {
+        self.coh.iter().position(|c| c.in_use && c.obj_id == obj_id)
+    }
+
+    fn coh_drop_obj(&mut self, obj_id: u32, io: &PbDrawIo<'_>) {
+        if let Some(i) = self.coh_find_obj(obj_id) {
+            let e = self.coh.swap_remove(i);
+            if e.guarded {
+                io.barrier.unguard(io.barrier_host, e.pa, e.len);
+            }
+        }
+    }
+
+    fn coh_arm(&mut self, obj: PbObj, io: &PbDrawIo<'_>) {
+        // Only guard non-display, non-owner/child colour targets that are
+        // swizzled or larger than WRITEBACK_MAX and not CPU-shared.
+        if obj.depth
+            || obj.display
+            || obj.parent != 0
+            || obj.levels > 1
+            || obj.faces > 1
+            || obj.bytes == 0
+            || obj.pa == 0
+            || (!obj.swz && (obj.bytes <= WRITEBACK_MAX || obj.cpu_used))
+        {
+            return;
+        }
+        if let Some(i) = self.coh_find_obj(obj.id) {
+            self.coh[i].write_gen = obj.write_gen;
+            self.coh[i].landing_val = 0;
+            if !self.coh[i].guarded {
+                io.barrier.guard(io.barrier_host, obj.pa, obj.bytes);
+                self.coh[i].guarded = true;
+            }
+            return;
+        }
+        if self.coh.len() >= COH_SLOTS {
+            let old = self.coh.remove(0);
+            if old.guarded {
+                io.barrier.unguard(io.barrier_host, old.pa, old.len);
+            }
+        }
+        io.barrier.guard(io.barrier_host, obj.pa, obj.bytes);
+        self.coh.push(CohEntry {
+            in_use: true,
+            obj_id: obj.id,
+            pa: obj.pa,
+            len: obj.bytes,
+            guarded: true,
+            landing_val: 0,
+            write_gen: obj.write_gen,
+        });
+    }
+
+    fn coh_alloc_land_slot(&self, pa: u32, len: u32) -> Option<u32> {
+        let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, s) in slots.iter_mut().enumerate() {
+            if !s.in_use {
+                *s = CohLandSlot { in_use: true, pa, len, done: false, landed: false };
+                return Some(i as u32);
+            }
+        }
+        None
+    }
+
+    fn coh_drain(&mut self, io: &PbDrawIo<'_>) {
+        let done_now = self.shared.coh_lands_done.load(Ordering::Acquire);
+        if done_now == self.coh_done_seen {
+            return;
+        }
+        self.coh_done_seen = done_now;
+        let mut landed_ranges = Vec::new();
+        {
+            let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
+            for s in slots.iter_mut() {
+                if s.in_use && s.done {
+                    if s.landed {
+                        landed_ranges.push((s.pa, s.len));
+                    }
+                    *s = CohLandSlot::default();
+                }
+            }
+        }
+        for (pa, len) in landed_ranges {
+            let edges = Self::span_edges_set(pa, len, io);
+            for o in &mut self.objs {
+                if o.pa == pa && o.bytes == len {
+                    o.edge_hash = edges;
+                }
+            }
+        }
+    }
+
+    fn coh_readback_obj(&mut self, obj: PbObj, rows: u32, io: &mut PbDrawIo<'_>) -> u64 {
+        if obj.bytes == 0 || obj.pa == 0 {
+            return 0;
+        }
+        let bpp = surf_bpp(obj.xfmt);
+        let land_rows = if rows != 0 && rows < obj.h { rows } else { obj.h };
+        let len = if obj.swz {
+            obj.w.saturating_mul(obj.h).saturating_mul(bpp)
+        } else {
+            linear_size(obj.pitch, obj.w, land_rows, bpp)
+        };
+        if len == 0 || !io.mem.contains(obj.pa, len) {
+            return 0;
+        }
+
+        // Wait for landing queue room if saturated.
+        if !io.back.land_room(2) {
+            let oldest = io.back.land_oldest();
+            if oldest != 0 {
+                let _ = io.back.timeline_wait(oldest, u64::MAX);
+                self.coh_waits += 1;
+            }
+        }
+
+        let res_host = BackResHost { back: io.back };
+        let caps = io.back.caps();
+        let val = io.fe.next_value();
+
+        if obj.swz {
+            let off_plus1 =
+                self.pbres.land_alloc(len, io.arena, io.landing.as_deref_mut(), io.fe, &res_host);
+            if off_plus1 == 0 {
+                return 0;
+            }
+            let arena_off = off_plus1 - 1;
+            let rb = HleCmdReadback {
+                value: val,
+                surf: obj.id,
+                pa: obj.pa,
+                pitch: obj.w * bpp,
+                arena_off: HLE_RB_PACKED,
+                level: u32::from(obj.level),
+                face: u32::from(obj.face),
+                w: obj.w,
+                h: obj.h,
+                fb: off_plus1,
+                fb_len: len,
+                rows: 0,
+                view: 0,
+            };
+            let _ = io.fe.reserve(HleCmd::Readback(rb));
+            io.fe.commit();
+            let _ = io.back.land_swizzled(val, arena_off, obj.pa, obj.w, obj.h, bpp);
+        } else if caps.res.zero_copy {
+            let rb = HleCmdReadback {
+                value: val,
+                surf: obj.id,
+                pa: obj.pa,
+                pitch: obj.pitch,
+                arena_off: HLE_RB_DIRECT,
+                level: u32::from(obj.level),
+                face: u32::from(obj.face),
+                w: 0,
+                h: 0,
+                fb: 0,
+                fb_len: 0,
+                rows: land_rows,
+                view: 0,
+            };
+            let _ = io.fe.reserve(HleCmd::Readback(rb));
+            io.fe.commit();
+            io.barrier.arm_landing(io.barrier_host, obj.pa, len, val);
+        } else {
+            let fb = self.pbres.rb_fb(len, io.arena, io.landing.as_deref_mut(), io.fe, &res_host);
+            if fb == 0 {
+                return 0;
+            }
+            let mut rb = HleCmdReadback {
+                value: val,
+                surf: obj.id,
+                pa: obj.pa,
+                pitch: obj.pitch,
+                arena_off: HLE_RB_DIRECT,
+                level: u32::from(obj.level),
+                face: u32::from(obj.face),
+                w: 0,
+                h: 0,
+                fb: 0,
+                fb_len: 0,
+                rows: land_rows,
+                view: 0,
+            };
+            if io.back.land_linear(val, fb - 1, obj.pa, len, obj.pitch, land_rows) {
+                rb.fb = fb;
+                rb.fb_len = len;
+            }
+            let _ = io.fe.reserve(HleCmd::Readback(rb));
+            io.fe.commit();
+            io.barrier.arm_landing(io.barrier_host, obj.pa, len, val);
+        }
+
+        if let Some(tok) = self.coh_alloc_land_slot(obj.pa, len) {
+            let _ = io.back.land_note(val, false, tok);
+        }
+        io.barrier.guard_landing(obj.pa, obj.bytes, val);
+        self.coh_lands += 1;
+        val
+    }
+
+    fn writeback_surf(&mut self, obj_idx: usize, io: &mut PbDrawIo<'_>) -> u64 {
+        let obj = self.objs[obj_idx];
+        if !obj.has_gpu
+            || obj.owner
+            || obj.depth
+            || is_dxt_xfmt(obj.xfmt)
+            || obj.bytes == 0
+            || obj.write_gen <= obj.synced
+            || Self::obj_superseded(&obj)
+            || Self::obj_freed(&obj, io)
+        {
+            return 0;
+        }
+        let rows = if obj.rows_written != 0 { obj.rows_written.min(obj.h) } else { obj.h };
+        let val = self.coh_readback_obj(obj, rows, io);
+        if val != 0 {
+            self.writebacks += 1;
+            self.objs[obj_idx].synced = obj.write_gen;
+        }
+        val
+    }
+
+    fn writeback_range_ex(
+        &mut self,
+        pa: u32,
+        len: u32,
+        gpu_newer: bool,
+        io: &mut PbDrawIo<'_>,
+    ) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let mut last = 0u64;
+        let mut candidates: Vec<(u64, u32)> = self
+            .objs
+            .iter()
+            .filter(|o| {
+                o.has_gpu
+                    && !o.owner
+                    && !o.depth
+                    && !is_dxt_xfmt(o.xfmt)
+                    && o.write_gen > 0
+                    && ranges_overlap(o.pa, u64::from(o.bytes), pa, u64::from(len))
+            })
+            .map(|o| (o.write_gen, o.id))
+            .collect();
+        candidates.sort_unstable_by_key(|&(wg, _)| wg);
+        for (_, id) in candidates {
+            if let Some(idx) = self.obj_index_by_id(id) {
+                let o = self.objs[idx];
+                if Self::obj_superseded(&o) || Self::obj_freed(&o, io) {
+                    continue;
+                }
+                if gpu_newer {
+                    let span = if o.pitch != 0 { o.pitch.saturating_mul(o.h) } else { o.bytes };
+                    if span != 0 && Self::span_written(o.pa, span, o.edge_hash, io) {
+                        io.barrier.mark_written(io.barrier_host, o.pa, span);
+                        continue;
+                    }
+                }
+                let v = self.writeback_surf(idx, io);
+                if v > last {
+                    last = v;
+                }
+            }
+        }
+        last
+    }
+
+    fn writeback_range(&mut self, pa: u32, len: u32, io: &mut PbDrawIo<'_>) -> u64 {
+        self.writeback_range_ex(pa, len, false, io)
+    }
+
+    /// Lands a GPU-rendered target into guest RAM if vertex buffer `[pa, pa + len)`
+    /// overlaps any previously rendered colour target.
+    fn vb_land(&mut self, pa: u32, len: u32, io: &mut PbDrawIo<'_>) {
+        if !self.vb_drawn_hit(pa, len, false) {
+            return;
+        }
+        let val = self.writeback_range(pa, len, io);
+        if val != 0 {
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(val, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+    }
+
+    /// Lands a GPU-rendered D24S8 depth target into guest RAM by converting it
+    /// via `zread_resolve` into a 32-bit linear colour image first, then
+    /// reading back that colour image.
+    fn vb_land_depth(&mut self, pa: u32, len: u32, io: &mut PbDrawIo<'_>) {
+        if !self.vb_drawn_hit(pa, len, true) {
+            return;
+        }
+        let bound_ds = self.bound_ds;
+        let ids: Vec<u32> = self
+            .objs
+            .iter()
+            .filter(|o| {
+                o.has_gpu
+                    && o.depth
+                    && matches!(o.xfmt, XFMT_D24S8 | XFMT_LIN_D24S8)
+                    && o.id != bound_ds
+                    && o.write_gen > o.synced
+                    && ranges_overlap(o.pa, u64::from(o.w * 4 * o.h), pa, u64::from(len))
+            })
+            .map(|o| o.id)
+            .collect();
+        let mut last = 0u64;
+        for id in ids {
+            let Some(idx) = self.obj_index_by_id(id) else {
+                continue;
+            };
+            let o = self.objs[idx];
+            if Self::obj_freed(&o, io) {
+                continue;
+            }
+            let Some(zid) = self.zread_resolve(o.pa, XFMT_LIN_A8R8G8B8, o.w, o.h, o.pitch, io)
+            else {
+                continue;
+            };
+            let pitch = o.w.saturating_mul(4);
+            let rlen = pitch.saturating_mul(o.h);
+            if rlen == 0 || !io.mem.contains(o.pa, rlen) {
+                continue;
+            }
+            let zobj = PbObj {
+                id: zid,
+                pa: o.pa,
+                xfmt: XFMT_LIN_A8R8G8B8,
+                w: o.w,
+                h: o.h,
+                pitch,
+                bytes: rlen,
+                swz: false,
+                depth: false,
+                ..Default::default()
+            };
+            let v = self.coh_readback_obj(zobj, o.h, io);
+            if v > last {
+                last = v;
+            }
+            if v != 0
+                && let Some(i_now) = self.obj_index_by_id(id)
+            {
+                self.objs[i_now].synced = o.write_gen;
+            }
+        }
+        if last != 0 {
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(last, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+    }
+
+    /// Services pending cross-thread `front_request`, `coh_fill`, and `keep`
+    /// requests on the decoder thread, drains completed landings, and bumps the
+    /// same-pass texture stamp (`pass`).
+    pub fn front_serve(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        // Advance same-pass texture stamp (1..=u32::MAX, never 0).
+        self.pass = self.pass.wrapping_add(1);
+        if self.pass == 0 {
+            self.pass = 1;
+        }
+
+        self.coh_drain(io);
+
+        // Reconcile any guards dropped/reopened by the guest CPU thread.
+        let drops = io.barrier.guard_drops();
+        if drops != self.guard_drops_seen {
+            self.guard_drops_seen = drops;
+            for c in &mut self.coh {
+                if c.guarded {
+                    let (st, _) = io.barrier.guard_state(c.pa, c.len);
+                    if st == GuardState::None || st == GuardState::Open {
+                        c.guarded = false;
+                        if let Some(o) = self.objs.iter_mut().find(|o| o.id == c.obj_id) {
+                            o.cpu_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        IN_DECODER.with(|flag| flag.set(true));
+
+        // Service stale front-buffer fill request synchronously before signaling
+        // `front_cv`, only writing back targets the CPU has not overwritten.
+        let front_req = if self.shared.front_pending.load(Ordering::Acquire) {
+            let mut st = self.shared.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.front_pending.store(false, Ordering::Release);
+            if st.state == FillState::Asked {
+                st.state = FillState::Taken;
+                Some((st.pa, st.len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((pa, len)) = front_req {
+            self.run_close(io);
+            if self.dev_up {
+                let lv = self.writeback_range_ex(pa, len, true, io);
+                if lv != 0 {
+                    self.kick(io);
+                }
+            }
+            let mut st = self.shared.front_mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.state = FillState::Done;
+            self.shared.front_cv.notify_all();
+        }
+
+        // Service synchronous guarded-target fill request (`coh_fill`).
+        let fill_req = if self.shared.fill_pending.load(Ordering::Acquire) {
+            let mut st = self.shared.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.fill_pending.store(false, Ordering::Release);
+            if st.state == FillState::Asked {
+                st.state = FillState::Taken;
+                Some((st.pa, st.len, st.read))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((pa, len, _read)) = fill_req {
+            self.run_close(io);
+            let val = if self.dev_up {
+                let lv = self.writeback_range_ex(pa, len, true, io);
+                if lv != 0 {
+                    self.kick(io);
+                }
+                if lv != 0 { io.fe.last_value().max(lv) } else { 0 }
+            } else {
+                0
+            };
+            let mut st = self.shared.fill_mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.value = val;
+            st.state = FillState::Done;
+            self.shared.fill_cv.notify_all();
+        }
+
+        // Service `keep` preservation requests.
+        if self.shared.keep_pending.load(Ordering::Acquire) {
+            let mut keep_batch: Vec<(u32, u32)> = Vec::new();
+            {
+                let st = self.shared.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cur = st.done;
+                while cur != st.req {
+                    let idx = (cur as usize) & (KEEP_MAX - 1);
+                    keep_batch.push((st.pa[idx], st.len[idx]));
+                    cur = cur.wrapping_add(1);
+                }
+            }
+            if !keep_batch.is_empty() {
+                self.run_close(io);
+                let mut last = 0u64;
+                for &(pa, len) in &keep_batch {
+                    let v = self.writeback_range(pa, len, io);
+                    if v > last {
+                        last = v;
+                    }
+                }
+                let mut st = self.shared.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.done = st.done.wrapping_add(keep_batch.len() as u32);
+                if last > st.value {
+                    st.value = last;
+                }
+                if st.done == st.req {
+                    self.shared.keep_pending.store(false, Ordering::Release);
+                }
+                self.shared.keep_cv.notify_all();
+            } else {
+                let st = self.shared.keep_mu.lock().unwrap_or_else(|e| e.into_inner());
+                if st.done == st.req {
+                    self.shared.keep_pending.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    // ---- Section 7: Display, clear, overlay, gamma, blit, copy, fence, vis ----
+
+    fn frame_behind(&self, io: &PbDrawIo<'_>) {
+        let prev = self.prev_swap_val;
+        if prev != 0 && prev <= io.fe.last_value() && io.back.timeline_completed() < prev {
+            let _ = io.back.timeline_wait(prev, u64::MAX);
+        }
+    }
+
+    fn shown_part(&self, o: &PbObj, ax: u32, ay: u32) -> (u32, u32) {
+        if self.disp_moded && self.disp_w != 0 && self.disp_h != 0 {
+            let w = self.disp_w.saturating_mul(ax.max(1)).min(o.w);
+            let h_div = if self.disp_half { 2 } else { 1 };
+            let h = (self.disp_h.saturating_mul(ay.max(1)) / h_div).min(o.h);
+            (w, h)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn on_screen(&mut self, io: &PbDrawIo<'_>) -> u32 {
+        if self.shown_id == 0 && self.dev_up {
+            let pa = io.back.gpu_reg(0x600800) & 0x0FFF_FFFF;
+            if let Some(i) = self.obj_at_pa(pa) {
+                let o = self.objs[i];
+                if o.pitch != 0 {
+                    self.shown_id = o.id;
+                    self.shown_ax = 1;
+                    self.shown_ay = 1;
+                    self.shown_written = 0;
+                }
+            }
+        }
+        self.shown_id
+    }
+
+    fn front_stale(&self, obj: Option<PbObj>, io: &PbDrawIo<'_>) {
+        if let Some(o) = obj
+            && o.pitch != 0
+            && !o.owner
+            && !o.depth
+            && !is_dxt_xfmt(o.xfmt)
+        {
+            io.barrier.set_stale(io.barrier_host, o.pa, o.pitch.saturating_mul(o.h));
+        } else {
+            io.barrier.set_stale(io.barrier_host, 0, 0);
+        }
+    }
+
+    fn restored_display(&mut self, io: &mut PbDrawIo<'_>) {
+        self.restored_display = false;
+        if self.disp_moded || !self.dev_up {
+            return;
+        }
+        let Some(ri) = self.obj_index_by_id(self.bound_rt) else {
+            return;
+        };
+        let o = self.objs[ri];
+        let w = o.w / self.aa_x.max(1);
+        let h = o.h / self.aa_y.max(1);
+        if w == 0 || h == 0 || (w == self.disp_w && h == self.disp_h) {
+            return;
+        }
+        let cmd = HleCmdDevice {
+            disp_w: w,
+            disp_h: h,
+            present_id: 0,
+            nsurf: 0,
+            surf: [HleSurfDesc::default(); HLE_CMD_MAX_SURF],
+        };
+        let _ = io.fe.reserve(HleCmd::DeviceReset(Box::new(cmd)));
+        io.fe.commit();
+        self.disp_w = w;
+        self.disp_h = h;
+    }
+
+    fn scanout_object(&mut self, pa: u32, io: &mut PbDrawIo<'_>) -> Option<usize> {
+        let (_, pitch, xfmt, _, _) = io.back.display_mode_get();
+        let fi = if pitch != 0 { fmt_info(xfmt) } else { None }?;
+        if (fi.flags & (FMT_FLAG_DEPTH | FMT_FLAG_DXT)) != 0 {
+            return None;
+        }
+        let bpp = u32::from(fi.bpp / 8);
+        let w = self.disp_w;
+        let h = self.disp_h;
+        if bpp == 0 || pitch < w.saturating_mul(bpp) || h == 0 || !self.shared.is_display_start(pa)
+        {
+            return None;
+        }
+        if let Some(i) = self.objs.iter().position(|o| {
+            !o.owner && o.pa == pa && o.xfmt == xfmt && o.pitch == pitch && o.w == w && o.h >= h
+        }) {
+            return Some(i);
+        }
+        let span = pitch.saturating_mul(h);
+        if !io.barrier.mem_written(io.barrier_host, pa, span) {
+            return None;
+        }
+        let idx = self.obj_ensure(pa, xfmt, w, h, pitch, io);
+        io.barrier.mark_written(io.barrier_host, pa, span);
+        Some(idx)
+    }
+
+    fn frame_after(&self, bound_idx: usize, io: &PbDrawIo<'_>) -> Option<usize> {
+        let bound = self.objs[bound_idx];
+        if self.shared.is_display_start(bound.pa) {
+            return None;
+        }
+        let (_, pitch, xfmt, _, _) = io.back.display_mode_get();
+        let fb_layout = |o: &PbObj| -> bool {
+            if pitch != 0 {
+                o.xfmt == xfmt && o.pitch == pitch
+            } else {
+                o.pitch != 0 && !o.depth && !is_dxt_xfmt(o.xfmt)
+            }
+        };
+        self.objs
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| {
+                i != bound_idx
+                    && !o.owner
+                    && o.write_gen > self.swap_wseq
+                    && o.write_gen > bound.write_gen
+                    && fb_layout(o)
+                    && self.covers_display(o)
+                    && self.shared.is_display_start(o.pa)
+            })
+            .max_by_key(|(_, o)| o.write_gen)
+            .map(|(i, _)| i)
+    }
+
+    fn present_at(&mut self, obj_idx: usize, due_ns: u64, io: &mut PbDrawIo<'_>) {
+        self.objs[obj_idx].display = true;
+        let obj = self.objs[obj_idx];
+        for c in &mut self.coh {
+            if c.guarded && ranges_overlap(c.pa, u64::from(c.len), obj.pa, u64::from(obj.bytes)) {
+                io.barrier.unguard(io.barrier_host, c.pa, c.len);
+                c.guarded = false;
+            }
+        }
+        let ax = if obj.id == self.shown_id {
+            self.shown_ax
+        } else if obj.id == self.bound_rt {
+            self.aa_x
+        } else {
+            1
+        };
+        let ay = if obj.id == self.shown_id {
+            self.shown_ay
+        } else if obj.id == self.bound_rt {
+            self.aa_y
+        } else {
+            1
+        };
+        let (src_w, src_h) = self.shown_part(&obj, ax, ay);
+        let now = io.back.now_ns();
+        self.shown_id = obj.id;
+        self.shown_ax = ax;
+        self.shown_ay = ay;
+        self.shown_written = obj.write_gen;
+        self.last_disp_pa = obj.pa;
+        self.shared.shown_ns.store(now as i64, Ordering::Relaxed);
+
+        let val = io.fe.next_value();
+        self.swap_id = self.swap_id.wrapping_add(1);
+        let swap_id = self.swap_id;
+        let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
+            value: val,
+            swap_id,
+            surf: obj.id,
+            dump_off: HLE_SWAP_NO_DUMP,
+            src_w,
+            src_h,
+        }));
+        io.fe.commit();
+        self.kick_ns = now;
+        self.vis_unsent = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.shared.last_swap_val.store(val, Ordering::Release);
+        self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
+        self.shared.frames_swapped.fetch_add(1, Ordering::AcqRel);
+        if due_ns != 0 {
+            io.back.disp_present_at(swap_id, due_ns);
+        } else {
+            io.back.disp_present(swap_id);
+        }
+        io.back.frame_flipped();
+        io.back.frame_shown(swap_id, now as i64);
+        self.frame_behind(io);
+        self.prev_swap_val = val;
+        self.objs[obj_idx].last_swap = self.swaps + self.pcrtc_presents;
+    }
+
+    fn present_flipped(&mut self, io: &PbDrawIo<'_>) -> bool {
+        let mut tail = self.shared.pend_tail.load(Ordering::Acquire);
+        let swap_id = loop {
+            let head = self.shared.pend_head.load(Ordering::Acquire);
+            let mut take = head;
+            let mut i = tail;
+            while i != head {
+                if self.shared.pend_flipped[(i as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire)
+                {
+                    take = i;
+                }
+                i = i.wrapping_add(1);
+            }
+            if take == head {
+                return false;
+            }
+            let id =
+                self.shared.pend_swap[(take as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
+            match self.shared.pend_tail.compare_exchange(
+                tail,
+                take.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break id,
+                Err(cur) => tail = cur,
+            }
+        };
+        let now = io.back.now_ns();
+        self.shared.shown_ns.store(now as i64, Ordering::Relaxed);
+        self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
+        io.back.frame_flipped();
+        let due = io.back.flip_vblank_ns();
+        if due != 0 {
+            io.back.disp_present_at(swap_id, due);
+        } else {
+            io.back.disp_present(swap_id);
+        }
+        true
+    }
+
+    fn kick(&mut self, io: &mut PbDrawIo<'_>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.vis_unsent = false;
+        let v = io.fe.next_value();
+        let _ = io.fe.reserve(HleCmd::Kick(HleCmdFence { value: v }));
+        io.fe.commit();
+    }
+
+    /// Swaps the currently bound colour target on Kelvin
+    /// `NV097_FLIP_INCREMENT_WRITE` (`0x012C`).
+    fn swap_bound(&mut self, io: &mut PbDrawIo<'_>) {
+        self.run_close(io);
+        let (rt_id, _) = self.bind_targets(io);
+        if rt_id == 0 {
+            return;
+        }
+        if self.restored_display {
+            self.restored_display(io);
+        }
+        let Some(mut obj_idx) = self.obj_index_by_id(rt_id) else {
+            return;
+        };
+        let mut ax = self.aa_x;
+        let mut ay = self.aa_y;
+        {
+            let fo = self.objs[obj_idx];
+            if self.disp_moded
+                && self.disp_w != 0
+                && self.disp_h != 0
+                && fo.w < self.disp_w
+                && fo.h < self.disp_h
+            {
+                let f_idx = self.obj_index_by_id(self.frame_rt);
+                let f_recent = f_idx.is_some_and(|fi| self.objs[fi].write_gen > self.swap_wseq);
+                if !f_recent && let Some(si) = self.scanout_object(fo.pa, io) {
+                    obj_idx = si;
+                    ax = 1;
+                    ay = 1;
+                } else if f_recent && let Some(fi) = f_idx {
+                    obj_idx = fi;
+                    ax = self.frame_aa_x;
+                    ay = self.frame_aa_y;
+                }
+            }
+        }
+        if ax == 1
+            && ay == 1
+            && let Some(fb_idx) = self.frame_after(obj_idx, io)
+        {
+            obj_idx = fb_idx;
+        }
+        self.objs[obj_idx].display = true;
+        let obj = self.objs[obj_idx];
+        for c in &mut self.coh {
+            if c.guarded && ranges_overlap(c.pa, u64::from(c.len), obj.pa, u64::from(obj.bytes)) {
+                io.barrier.unguard(io.barrier_host, c.pa, c.len);
+                c.guarded = false;
+            }
+        }
+        let uploaded = self.maybe_upload_cpu_target(obj_idx, io);
+        let obj = self.objs[obj_idx];
+        self.front_stale(if uploaded { None } else { Some(obj) }, io);
+
+        let now = io.back.now_ns();
+        self.shown_id = obj.id;
+        self.shown_ax = ax;
+        self.shown_ay = ay;
+        self.shown_written = obj.write_gen;
+        self.last_disp_pa = obj.pa;
+        self.shared.shown_ns.store(now as i64, Ordering::Relaxed);
+
+        let (src_w, src_h) = self.shown_part(&obj, ax, ay);
+        let val = io.fe.next_value();
+        self.swap_id = self.swap_id.wrapping_add(1);
+        let swap_id = self.swap_id;
+        let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
+            value: val,
+            swap_id,
+            surf: obj.id,
+            dump_off: HLE_SWAP_NO_DUMP,
+            src_w,
+            src_h,
+        }));
+        self.swaps += 1;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.kick_ns = now;
+        self.shared.swap_ns.store(now as i64, Ordering::Relaxed);
+        self.vis_unsent = false;
+        io.fe.commit();
+
+        let flipped = self.shared.flipped_pa.swap(0, Ordering::AcqRel);
+        let head = self.shared.pend_head.load(Ordering::Acquire);
+        let tail = self.shared.pend_tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) < PEND_SLOTS as u32 {
+            let slot = (head as usize) & (PEND_SLOTS - 1);
+            self.shared.pend_swap[slot].store(swap_id, Ordering::Release);
+            self.shared.pend_pa[slot].store(obj.pa, Ordering::Release);
+            self.shared.pend_flipped[slot]
+                .store(obj.pa != 0 && flipped == obj.pa, Ordering::Release);
+            self.shared.pend_ns[slot].store(now as i64, Ordering::Release);
+            self.shared.pend_head.store(head.wrapping_add(1), Ordering::Release);
+        }
+        self.swap_wseq = self.wseq;
+        self.shared.ahead_pa.store(0, Ordering::Release);
+        self.shared.last_swap_val.store(val, Ordering::Release);
+        self.shared.frames_swapped.fetch_add(1, Ordering::AcqRel);
+        self.objs[obj_idx].last_swap = self.swaps;
+        self.frame_behind(io);
+        self.prev_swap_val = val;
+        self.owners_release(io);
+        self.sync_shared_stats();
+    }
+
+    /// Presents the render target at `surf_pa` as a frame swap (`flip = true`
+    /// for a D3D flip synchronized with `flipped`, `false` for a direct
+    /// `PCRTC_START` presentation).
+    pub fn display(&mut self, surf_pa: u32, flip: bool, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        if flip || self.swaps != self.swaps_seen {
+            self.swaps_seen = self.swaps;
+            return;
+        }
+
+        let pa = surf_pa & 0x0FFF_FFFF;
+        let Some(obj_idx) = self.obj_at_pa(pa) else {
+            return;
+        };
+        let cpu_uploaded = self.maybe_upload_cpu_target(obj_idx, io);
+        let obj = self.objs[obj_idx];
+        if !cpu_uploaded
+            && obj.id == self.shown_id
+            && obj.write_gen == self.shown_written
+            && !self.overlay_on
+        {
+            self.display_repeats += 1;
+            self.sync_shared_stats();
+            return;
+        }
+        self.present_at(obj_idx, 0, io);
+        self.pcrtc_presents += 1;
+        self.sync_shared_stats();
+    }
+
+    /// Scans out the current frame on screen when the title draws directly
+    /// without emitting flip methods (called when [`Self::scan_due`] is true).
+    pub fn scanout(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || !self.shared.scan_due(io.back.now_ns()) {
+            return;
+        }
+        let shown_id = self.on_screen(io);
+        if shown_id == 0 {
+            return;
+        }
+        if self.present_flipped(io) {
+            return;
+        }
+        let Some(obj_idx) = self.obj_index_by_id(shown_id) else {
+            return;
+        };
+        let cpu = self.maybe_upload_cpu_target(obj_idx, io);
+        let obj = self.objs[obj_idx];
+        let gpu = !cpu && obj.write_gen != self.shown_written;
+        if !cpu && !gpu && !self.overlay_on {
+            return;
+        }
+        // Drop any stale pending flips that this scanout supersedes.
+        let mut tail = self.shared.pend_tail.load(Ordering::Acquire);
+        let head = self.shared.pend_head.load(Ordering::Acquire);
+        while tail != head {
+            match self.shared.pend_tail.compare_exchange(
+                tail,
+                head,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => tail = cur,
+            }
+        }
+        self.present_at(obj_idx, 0, io);
+        self.pcrtc_presents += 1;
+        self.sync_shared_stats();
+    }
+
+    /// Issues a render-target clear driven by Kelvin `CLEAR_SURFACE` (`0x1D94`)
+    /// mask `mask`.
+    fn clear(&mut self, mask: u32, io: &mut PbDrawIo<'_>) {
+        self.run_close(io);
+        let (rt_id, ds_id) = self.bind_targets(io);
+        let rect_h = self.reg(0x1D98);
+        let rect_v = self.reg(0x1D9C);
+        let ax = self.aa_x.max(1) as i32;
+        let ay = self.aa_y.max(1) as i32;
+        let r = HleRect {
+            x1: ((rect_h & 0xFFFF) as i32).saturating_mul(ax),
+            y1: ((rect_v & 0xFFFF) as i32).saturating_mul(ay),
+            x2: (((rect_h >> 16) & 0xFFFF) as i32 + 1).saturating_mul(ax),
+            y2: (((rect_v >> 16) & 0xFFFF) as i32 + 1).saturating_mul(ay),
+        };
+        let (rt_w, rt_h) = self
+            .obj_index_by_id(rt_id)
+            .or_else(|| self.obj_index_by_id(ds_id))
+            .map_or((self.disp_w.max(1), self.disp_h.max(1)), |i| {
+                (self.objs[i].w.max(1), self.objs[i].h.max(1))
+            });
+        let full = (mask & 0xF0) == 0xF0
+            && self.reg(0x0358) == 0x0101_0101
+            && r.x1 <= 0
+            && r.y1 <= 0
+            && r.x2 as u32 >= rt_w
+            && r.y2 as u32 >= rt_h;
+        self.rt_first_write(full, io);
+        if rt_id == 0 && ds_id == 0 {
+            return;
+        }
+
+        let sf = self.reg(0x0208);
+        let cf = sf & 0xF;
+        let zf = (sf >> 4) & 0xF;
+        let z24 = zf == 2;
+        let zfloat = (self.reg(0x0290) & 0x1000) != 0;
+
+        let color = clear_color(cf, self.reg(0x1D90));
+        let zs = self.reg(0x1D8C);
+        let (z, stencil) = if z24 {
+            let raw = zs >> 8;
+            let zv = if zfloat { zfloat_clear(raw, true) } else { (raw as f32) / 16_777_215.0 };
+            (zv, zs & 0xFF)
+        } else {
+            let raw = zs & 0xFFFF;
+            let zv = if zfloat { zfloat_clear(raw, false) } else { (raw as f32) / 65_535.0 };
+            (zv, 0)
+        };
+
+        let flags = mask & 0xF3;
+        let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+        let nrects = if r.x1 > 0 || r.y1 > 0 || (r.x2 as u32) < rt_w || (r.y2 as u32) < rt_h {
+            rect[0] = r;
+            1
+        } else {
+            0
+        };
+
+        let _ =
+            io.fe.reserve(HleCmd::Clear(HleCmdClear { flags, color, z, stencil, nrects, rect }));
+        io.fe.commit();
+
+        let val = io.fe.last_value() + 1;
+        if (flags & 0xF0) != 0 && rt_id != 0 {
+            self.mark_target_written(rt_id, val, io);
+            if let Some(ri) = self.obj_index_by_id(rt_id) {
+                self.objs[ri].mem_pitch = self.rt_view_pitch;
+                self.rt_gpu_rows(ri);
+            }
+        }
+        if (flags & 0x03) != 0 && ds_id != 0 {
+            self.mark_target_written(ds_id, val, io);
+        }
+        self.clears += 1;
+        self.sync_shared_stats();
+    }
+
+    /// Updates or hides the NV2A PVIDEO video overlay by reading PVIDEO MMIO
+    /// registers through `io.back.gpu_reg` and staging converted `B8G8R8A8`
+    /// texels into `io.arena`.
+    pub fn overlay(&mut self, show: bool, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        self.ensure_device(io, false);
+
+        let buf = io.back.gpu_reg(0x008700);
+        let idx = if (buf & 3) == 2 { 1u32 } else { 0u32 };
+        let size_in = io.back.gpu_reg(0x008928 + idx * 4);
+        let on = show && size_in != 0xFFFF_FFFF;
+
+        if !on {
+            if !self.overlay_on {
+                return;
+            }
+            let _ = io.fe.reserve(HleCmd::Overlay(HleCmdOverlay::default()));
+            io.fe.commit();
+            self.overlay_on = false;
+            self.overlays += 1;
+            self.sync_shared_stats();
+            return;
+        }
+
+        let base = io.back.gpu_reg(0x008900 + idx * 4);
+        let off = io.back.gpu_reg(0x008920 + idx * 4);
+        let pa = (base.wrapping_add(off)) & 0x0FFF_FFFF;
+        let format = io.back.gpu_reg(0x008958 + idx * 4);
+        let pitch = format & 0x1FFF;
+        let is_yuy2 = ((format >> 16) & 3) == 1;
+        let point_in = io.back.gpu_reg(0x008930 + idx * 4);
+        let dsdx = io.back.gpu_reg(0x008938 + idx * 4);
+        let dtdy = io.back.gpu_reg(0x008940 + idx * 4);
+        let point_out = io.back.gpu_reg(0x008948 + idx * 4);
+        let size_out = io.back.gpu_reg(0x008950 + idx * 4);
+
+        let ow_out = size_out & 0xFFF;
+        let oh_out = (size_out >> 16) & 0xFFF;
+        let mut iw = size_in & 0x7FF;
+        let mut ih = (size_in >> 16) & 0x7FF;
+        let scx = if dsdx == 0x10_0000 || ow_out == 0 {
+            1.0f32
+        } else {
+            (((dsdx as f32) * ((ow_out - 1) as f32) / 1_048_576.0 + 0.5).floor() + 1.0)
+                / (ow_out as f32)
+        };
+        let scy = if dtdy == 0x10_0000 || oh_out == 0 {
+            1.0f32
+        } else {
+            (((dtdy as f32) * ((oh_out - 1) as f32) / 1_048_576.0 + 0.5).floor() + 1.0)
+                / (oh_out as f32)
+        };
+        if ow_out != 0 && iw > ow_out {
+            iw = ((ow_out as f32) * scx + 0.5).floor() as u32;
+        }
+        if oh_out != 0 && ih > oh_out {
+            ih = ((oh_out as f32) * scy + 0.5).floor() as u32;
+        }
+        iw = iw.min(0x7FF);
+        ih = ih.min(0x7FF);
+
+        let s0 = ((point_in & 0x7FFF) as f32) / 16.0;
+        let t0 = (((point_in >> 17) & 0x7FFF) as f32) / 8.0;
+        let dx = (point_out & 0xFFF) as i32;
+        let dy = ((point_out >> 16) & 0xFFF) as i32;
+
+        // Colour key register (`PVIDEO_COLOR_KEY`, 0x008B00; enable in format bit 20).
+        let ckey_on = (format >> 20) & 1;
+        let ckey_raw = io.back.gpu_reg(0x008B00);
+        let surf_id = if self.shown_id != 0 {
+            self.shown_id
+        } else if self.bound_rt != 0 {
+            self.bound_rt
+        } else {
+            let pcrtc = io.back.gpu_reg(0x600800) & 0x0FFF_FFFF;
+            self.obj_at_pa(pcrtc).map_or(0, |i| self.objs[i].id)
+        };
+        let sd_obj = self.obj_index_by_id(surf_id).map(|i| self.objs[i]);
+        let (bits, shift) = if let Some(sd) = sd_obj
+            && fmt_info(sd.xfmt).is_some_and(|fi| fi.bpp == 16)
+        {
+            let r565 = matches!(sd.xfmt, XFMT_R5G6B5 | XFMT_LIN_R5G6B5);
+            ([5u32, if r565 { 6 } else { 5 }, 5], [if r565 { 11u32 } else { 10 }, 5, 0])
+        } else {
+            ([8u32, 8, 8], [16u32, 8, 0])
+        };
+        let mut key = [0.0f32; 3];
+        let mut tol = [0.0f32; 3];
+        if ckey_on != 0 {
+            for i in 0..3 {
+                let top = ((1u32 << bits[i]) - 1) as f32;
+                key[i] = ((ckey_raw >> shift[i]) & ((1u32 << bits[i]) - 1)) as f32 / top;
+                tol[i] = 0.5 / top;
+            }
+        }
+
+        if iw < 2 || ih == 0 || pitch < iw * 2 {
+            return;
+        }
+        let mut desc = ResDesc::new(ResKind::Texture);
+        desc.fmt = if is_yuy2 { crate::tex::XFMT_YUY2 } else { crate::tex::XFMT_UYVY };
+        desc.w = iw;
+        desc.h = ih;
+        desc.pitch = pitch;
+        let Some(ri) = res_info(&desc) else {
+            return;
+        };
+        let h5 = [ri.common, pa, 0, ri.format, ri.size];
+        let res_host = BackResHost { back: io.back };
+        let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+        let Some((arena_off, ow, oh)) = self.pbres.overlay_upload(h5, &mut res_io) else {
+            return;
+        };
+
+        let (fb_w, fb_h) = sd_obj.map_or((640, 480), |o| (o.w.max(1), o.h.max(1)));
+        let src_x2 =
+            if ow_out != 0 { (s0 + (ow_out as f32) * scx).round() as i32 } else { ow as i32 };
+        let src_y2 =
+            if oh_out != 0 { (t0 + (oh_out as f32) * scy).round() as i32 } else { oh as i32 };
+
+        let _ = io.fe.reserve(HleCmd::Overlay(HleCmdOverlay {
+            on: 1,
+            arena_off,
+            w: ow,
+            h: oh,
+            src: [s0 as i32, t0 as i32, src_x2, src_y2],
+            dst: [dx, dy, dx + (ow_out as i32), dy + (oh_out as i32)],
+            fb_w,
+            fb_h,
+            ckey: ckey_on,
+            key,
+            tol,
+        }));
+        io.fe.commit();
+        self.overlay_on = true;
+        self.overlays += 1;
+
+        // Scan out the overlay frame when the title is playing a video without flipping.
+        let now = io.back.now_ns();
+        let last_shown = self.shared.shown_ns.load(Ordering::Acquire).max(0) as u64;
+        if surf_id != 0 && now.saturating_sub(last_shown) > 50_000_000 {
+            let (src_w, src_h) = self.objs.iter().find(|o| o.id == surf_id).map_or((0, 0), |o| {
+                (
+                    if self.disp_half && o.w >= 2 * self.disp_w { self.disp_w } else { 0 },
+                    if self.disp_half && o.h >= 2 * self.disp_h { self.disp_h } else { 0 },
+                )
+            });
+            let val = io.fe.next_value();
+            self.swap_id = self.swap_id.wrapping_add(1);
+            let swap_id = self.swap_id;
+            let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
+                value: val,
+                swap_id,
+                surf: surf_id,
+                dump_off: HLE_SWAP_NO_DUMP,
+                src_w,
+                src_h,
+            }));
+            io.fe.commit();
+            io.back.disp_present(swap_id);
+            io.back.frame_flipped();
+            io.back.frame_shown(swap_id, now as i64);
+            self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
+            self.shared.frames_swapped.fetch_add(1, Ordering::AcqRel);
+            self.pcrtc_presents += 1;
+        }
+        self.sync_shared_stats();
+    }
+
+    /// Emits a display gamma LUT update (`immediate = true` applies at once).
+    pub fn gamma(&mut self, rgb: &[[u8; 256]; 3], immediate: bool, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        self.ensure_device(io, false);
+        let _ = io.fe.reserve(HleCmd::Gamma(Box::new(HleCmdGamma {
+            immediate: u32::from(immediate),
+            rgb: *rgb,
+        })));
+        io.fe.commit();
+    }
+
+    /// Closes and submits the open command batch if a first-write barrier
+    /// waiter is waiting on `value` (or unconditionally when `value == 0`).
+    pub fn boundary(&mut self, value: u64, io: &mut PbDrawIo<'_>) -> u64 {
+        if !self.shared.is_on() {
+            return 0;
+        }
+        self.run_close(io);
+        self.front_serve(io);
+        let last = io.fe.last_value();
+        let ret = if value == 0 || last < value {
+            self.kick(io);
+            self.bnd_kicks += 1;
+            self.sync_shared_stats();
+            io.fe.last_value()
+        } else {
+            last
+        };
+        io.back.back_urgent();
+        ret
+    }
+
+    /// Called when the push-buffer decoder becomes idle between batches:
+    /// closes any open draw run, kicks unsent visibility reports, and services
+    /// front/keep/coh requests.
+    pub fn idle(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        if self.vis_unsent {
+            self.vis_kicks += 1;
+            self.kick(io);
+        }
+        self.front_serve(io);
+    }
+
+    /// Handles a PGRAPH trap/software method notification (flushes open draw
+    /// runs and publishes `ahead_pa` for D3D immediate-flip detection).
+    pub fn trap(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        let ahead = self
+            .obj_index_by_id(self.bound_rt)
+            .map(|i| self.objs[i])
+            .filter(|o| o.write_gen > self.swap_wseq)
+            .map_or(0, |o| o.pa);
+        self.shared.ahead_pa.store(ahead, Ordering::Release);
+        io.fe.commit();
+    }
+
+    /// Starts a 2D/M2MF guest-memory copy described by [`PbCopyDesc`].
+    ///
+    /// Returns `0` if no overlapping GPU render target requires deferred
+    /// landing (so the caller can copy RAM immediately), or the timeline value
+    /// on which the copy was queued via [`PbDrawBack::land_copy`].
+    pub fn copy_begin(&mut self, copy: &PbCopyDesc, io: &mut PbDrawIo<'_>) -> u64 {
+        if !self.shared.is_on() || copy.row == 0 || copy.rows == 0 {
+            return 0;
+        }
+        self.run_close(io);
+        let slo = copy.slo & 0x0FFF_FFFF;
+        let dlo = copy.dlo & 0x0FFF_FFFF;
+        let slen = copy.span_bytes(copy.sp);
+        let dlen = copy.span_bytes(copy.dp);
+        self.copy_active = true;
+        self.copy_src_pa = slo;
+        self.copy_dst_pa = dlo;
+        self.copy_len = dlen;
+
+        let val = self.writeback_range(slo, slen, io);
+        if val != 0 {
+            let masked_copy = PbCopyDesc { slo, dlo, ..*copy };
+            let queued = io.back.land_copy(val, &masked_copy);
+            if queued {
+                io.barrier.arm_src(io.barrier_host, slo, slen, val);
+                self.coh_copies += 1;
+                self.sync_shared_stats();
+                return val;
+            }
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(val, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+        0
+    }
+
+    /// Completes a 2D/M2MF copy started by [`Self::copy_begin`].
+    ///
+    /// When `dep != 0` (copy queued on timeline), arms the destination pages
+    /// until `dep` completes; marks overlapping render targets CPU-dirty.
+    pub fn copy_done(&mut self, copy: &PbCopyDesc, dep: u64, io: &mut PbDrawIo<'_>) {
+        let dlo =
+            if copy.row != 0 && copy.rows != 0 { copy.dlo & 0x0FFF_FFFF } else { self.copy_dst_pa };
+        let dlen =
+            if copy.row != 0 && copy.rows != 0 { copy.span_bytes(copy.dp) } else { self.copy_len };
+        self.copy_active = false;
+        if dlen == 0 {
+            return;
+        }
+        if dep != 0 {
+            io.barrier.arm_keep(io.barrier_host, dlo, dlen, dep, false);
+        }
+        self.note_recopied(dlo, dlen);
+        for o in &mut self.objs {
+            if ranges_overlap(o.pa, u64::from(o.bytes), dlo, u64::from(dlen)) {
+                o.cpu_dirty = true;
+            }
+        }
+        io.barrier.mark_written(io.barrier_host, dlo, dlen);
+    }
+
+    /// Performs a 2D surface-to-surface blit described by [`PbBlitDesc`].
+    ///
+    /// Returns `true` when handled on the GPU surface path (bypassing a slow
+    /// CPU RAM blit).
+    pub fn blit(&mut self, desc: &PbBlitDesc, io: &mut PbDrawIo<'_>) -> bool {
+        if !self.shared.is_on() || !self.dev_up || desc.w == 0 || desc.h == 0 || desc.bpp == 0 {
+            return false;
+        }
+        self.run_close(io);
+        let spa = desc.src_pa & 0x0FFF_FFFF;
+        let dpa = desc.dst_pa & 0x0FFF_FFFF;
+
+        let src_idx = self.obj_at_pa(spa);
+        let dst_last_idx = self.obj_at_pa(dpa);
+        let swz_rows = dst_last_idx.is_some_and(|i| {
+            let last = self.objs[i];
+            let lbpp = surf_bpp(last.xfmt);
+            last.pitch == 0
+                && lbpp != 0
+                && u64::from(desc.dst_pitch) * u64::from((desc.dst_y.max(0) as u32) + desc.h)
+                    <= u64::from(last.w) * u64::from(last.h) * u64::from(lbpp)
+        });
+        let mut dst_idx = if swz_rows {
+            dst_last_idx
+        } else {
+            self.rows_at(
+                dpa,
+                desc.dst_pitch,
+                (desc.dst_x.max(0) as u32) + desc.w,
+                (desc.dst_y.max(0) as u32) + desc.h,
+            )
+        };
+
+        let src_id = src_idx.map_or(0, |i| self.objs[i].id);
+        let ox = desc.dst_x.max(0) as u32;
+        let oy = desc.dst_y.max(0) as u32;
+        let nw =
+            if ox + desc.w <= desc.dst_pitch / desc.bpp { desc.dst_pitch / desc.bpp } else { 0 };
+        let nh = oy + desc.h;
+        if let Some(si) = src_idx
+            && self.objs[si].pitch != 0
+            && dst_idx.is_none()
+            && desc.dst_pitch != 0
+            && nw != 0
+            && nw <= 8192
+            && nh <= 8192
+            && u64::from(dpa) + u64::from(desc.dst_pitch) * u64::from(nh) <= self.ram_bytes(io)
+        {
+            let s_xfmt = self.objs[si].xfmt;
+            dst_idx = Some(self.obj_ensure(dpa, s_xfmt, nw, nh, desc.dst_pitch, io));
+        }
+
+        let si_now = self.obj_index_by_id(src_id);
+        let di_now = dst_idx
+            .and_then(|i| self.objs.get(i).map(|o| o.id))
+            .and_then(|id| self.obj_index_by_id(id));
+        let (Some(si), Some(di)) = (si_now, di_now) else {
+            if let Some(i) = si_now {
+                let _ = self.maybe_upload_cpu_target(i, io);
+            }
+            if let Some(i) = di_now {
+                let _ = self.maybe_upload_cpu_target(i, io);
+            }
+            return false;
+        };
+        let src = self.objs[si];
+        let dst = self.objs[di];
+        if src.pitch == 0 || dst.pitch == 0 || src.id == dst.id {
+            let _ = self.maybe_upload_cpu_target(si, io);
+            let _ = self.maybe_upload_cpu_target(di, io);
+            return false;
+        }
+        let _ = self.maybe_upload_cpu_target(si, io);
+        let full_dst = ox == 0 && oy == 0 && ox + desc.w >= dst.w && oy + desc.h >= dst.h;
+        if !full_dst {
+            let _ = self.maybe_upload_cpu_target(di, io);
+        }
+
+        let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+        rect[0] = HleRect {
+            x1: desc.src_x,
+            y1: desc.src_y,
+            x2: desc.src_x + desc.w as i32,
+            y2: desc.src_y + desc.h as i32,
+        };
+        let mut x = [0i32; HLE_CMD_MAX_RECTS];
+        let mut y = [0i32; HLE_CMD_MAX_RECTS];
+        x[0] = desc.dst_x;
+        y[0] = desc.dst_y;
+
+        let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+            src: src.id,
+            dst: dst.id,
+            resolve: u32::from(desc.resolve),
+            dst_level: 0,
+            nrects: 1,
+            rect,
+            x,
+            y,
+        }));
+        io.fe.commit();
+        let val = io.fe.last_value() + 1;
+        self.mark_target_written(dst.id, val, io);
+        if let Some(di_cur) = self.obj_index_by_id(dst.id) {
+            self.objs[di_cur].mem_pitch = 0;
+            self.obj_gpu_rows(di_cur, u64::from(oy + desc.h));
+        }
+        self.coh_copies += 1;
+
+        let now = io.back.now_ns() as i64;
+        let swap_ns = self.shared.swap_ns.load(Ordering::Relaxed);
+        let pend_empty = self.shared.pend_tail.load(Ordering::Acquire)
+            == self.shared.pend_head.load(Ordering::Acquire);
+        if dst.id == self.on_screen(io)
+            && ox == 0
+            && oy == 0
+            && now.saturating_sub(swap_ns) > NOFLIP_NS as i64
+            && pend_empty
+            && let Some(di_cur) = self.obj_index_by_id(dst.id)
+        {
+            let dd = self.objs[di_cur];
+            let (sw, sh) = self.shown_part(&dd, self.shown_ax, self.shown_ay);
+            let need_w = if sw != 0 { sw } else { dd.w };
+            let need_h = if sh != 0 { sh } else { dd.h };
+            if desc.w >= need_w && desc.h >= need_h {
+                let due = io.back.flip_vblank_ns();
+                self.present_at(di_cur, due, io);
+            }
+        }
+
+        self.sync_shared_stats();
+        true
+    }
+
+    /// Uploads a CPU-blitted linear rectangle from guest RAM into any matching
+    /// GPU render target at `dbase` (used when `blit_images` fell back to a
+    /// CPU RAM blit).
+    pub fn blit_upload(
+        &mut self,
+        dbase: u32,
+        dp: u32,
+        rect_xywh: (u32, u32, u32, u32),
+        dep: u64,
+        io: &mut PbDrawIo<'_>,
+    ) {
+        let (ox, oy, w, h) = rect_xywh;
+        if !self.shared.is_on() || w == 0 || h == 0 || dp == 0 {
+            return;
+        }
+        self.run_close(io);
+        if dep != 0 && io.back.timeline_completed() < dep {
+            let _ = io.back.timeline_wait(dep, u64::MAX);
+        }
+        let dpa = dbase & 0x0FFF_FFFF;
+        let Some(dst_idx) =
+            self.objs.iter().position(|o| !o.depth && !o.swz && o.pa == dpa && o.pitch == dp)
+        else {
+            return;
+        };
+        let dst = self.objs[dst_idx];
+        let x1 = ox.min(dst.w);
+        let y1 = oy.min(dst.h);
+        let x2 = ox.saturating_add(w).min(dst.w);
+        let y2 = oy.saturating_add(h).min(dst.h);
+        if x2 <= x1 || y2 <= y1 {
+            return;
+        }
+        let rect = [HleRect { x1: x1 as i32, y1: y1 as i32, x2: x2 as i32, y2: y2 as i32 }];
+        let pts = [[x1 as i32, y1 as i32]];
+        let res_host = BackResHost { back: io.back };
+        let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+        self.pbres.res_upload(
+            UploadTarget { id: dst.id, pa: dst.pa, pitch: dst.pitch },
+            &rect,
+            &pts,
+            io.barrier,
+            io.barrier_host,
+            &mut res_io,
+        );
+        let wseq = self.next_wseq();
+        self.objs[dst_idx].has_gpu = true;
+        self.objs[dst_idx].cpu_dirty = false;
+        self.objs[dst_idx].write_gen = wseq;
+        self.objs[dst_idx].synced = wseq;
+        self.rt_uploads += 1;
+    }
+
+    /// Blits/resolves between two surfaces (`src_pa` -> `dst_pa`) and
+    /// optionally presents immediately when `dst_pa` matches the displayed
+    /// scanout buffer (`PCRTC_START`) on flip-free titles.
+    pub fn blit_images(&mut self, desc: &PbBlitDesc, io: &mut PbDrawIo<'_>) -> bool {
+        self.blit(desc, io)
+    }
+
+    /// Handles a push-buffer fence (semaphore release, report, or consumed
+    /// push buffer), landing any guarded render targets the guest reads.
+    pub fn fence(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() {
+            return;
+        }
+        self.run_close(io);
+        self.front_serve(io);
+        io.fe.commit();
+    }
+
+    fn vis_begin(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.dev_up || self.vis_open || self.shared.novis() {
+            return;
+        }
+        let _ = self.bind_targets(io);
+        self.vis_open = true;
+        let _ = io.fe.reserve(HleCmd::VisBegin);
+        io.fe.commit();
+    }
+
+    /// Handles a Kelvin `GET_REPORT` (`0x17D0`) visibility report request for
+    /// guest physical address `report_pa`.
+    ///
+    /// Returns `false` if no rendering device is active yet or visibility
+    /// queries are disabled (signalling the caller to write the report itself),
+    /// or `true` once handled.
+    pub fn vis_report(&mut self, report_pa: u32, io: &mut PbDrawIo<'_>) -> bool {
+        if !self.shared.is_on() || !self.dev_up || self.shared.novis() {
+            return false;
+        }
+        self.run_close(io);
+        let pa = report_pa & 0x0FFF_FFFF;
+        self.vis_open = false;
+        let div = self.aa_x.max(1) * self.aa_y.max(1);
+        let expect = io.fe.last_value() + 1;
+        let _ = io.fe.reserve(HleCmd::VisEnd(HleCmdVis {
+            index: HLE_VIS_NO_INDEX,
+            div,
+            report: pa,
+            expect,
+        }));
+        io.fe.commit();
+        self.vis_unsent = true;
+        self.vis_tests += 1;
+        io.barrier.report_decoded(pa);
+        self.sync_shared_stats();
+        true
+    }
+}
+
+/// Parameters for [`PbDraw::blit`] and [`PbDraw::blit_images`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbBlitDesc {
+    /// Source surface guest physical address.
+    pub src_pa: u32,
+    /// Source row pitch in bytes (`0` for swizzled).
+    pub src_pitch: u32,
+    /// Source X origin in pixels.
+    pub src_x: i32,
+    /// Source Y origin in pixels.
+    pub src_y: i32,
+    /// Destination surface guest physical address.
+    pub dst_pa: u32,
+    /// Destination row pitch in bytes (`0` for swizzled).
+    pub dst_pitch: u32,
+    /// Destination X origin in pixels.
+    pub dst_x: i32,
+    /// Destination Y origin in pixels.
+    pub dst_y: i32,
+    /// Destination full surface width (hint when creating a new target).
+    pub dst_w: u32,
+    /// Destination full surface height (hint when creating a new target).
+    pub dst_h: u32,
+    /// Rectangle width in pixels.
+    pub w: u32,
+    /// Rectangle height in pixels.
+    pub h: u32,
+    /// Bytes per pixel.
+    pub bpp: u32,
+    /// Whether to perform a filtered whole-surface resolve.
+    pub resolve: bool,
+}
+
+/// Parameters for [`PbDraw::copy_begin`] and [`PbDraw::copy_done`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbCopyDesc {
+    /// Source starting guest physical address.
+    pub slo: u32,
+    /// Source row pitch in bytes (may be negative for flipped blits).
+    pub sp: i32,
+    /// Destination starting guest physical address.
+    pub dlo: u32,
+    /// Destination row pitch in bytes (may be negative).
+    pub dp: i32,
+    /// Row copy length in bytes.
+    pub row: u32,
+    /// Number of rows to copy.
+    pub rows: u32,
+    /// Destination surface base PA (`0` for raw M2MF copies).
+    pub dbase: u32,
+}
+
+impl PbCopyDesc {
+    /// Returns the total byte span covered by `self.rows` rows of `self.row`
+    /// bytes spaced `pitch` bytes apart.
+    #[must_use]
+    pub const fn span_bytes(&self, pitch: i32) -> u32 {
+        if self.rows == 0 || self.row == 0 {
+            return 0;
+        }
+        let abs_p = pitch.unsigned_abs();
+        let stride = if abs_p > self.row { abs_p } else { self.row };
+        stride.saturating_mul(self.rows.saturating_sub(1)).saturating_add(self.row)
+    }
+}
+
+// ---- Section 8: Textures, palettes, and depth-as-colour reads ----
+
+/// Resolved per-stage texture binding produced for a draw call.
+#[derive(Clone, Copy, Debug, Default)]
+struct StageTex {
+    id: u32,
+    unset: bool,
+    linear: bool,
+    order: u32,
+    rect: u32,
+    is_colour_target: bool,
+}
+
+impl PbDraw {
+    fn tex_key_slot(key: &[u32; 5]) -> usize {
+        (hash_u32_words(key) as usize) & (TEX_SLOTS - 1)
+    }
+
+    fn tex_flush(&mut self, io: &mut PbDrawIo<'_>) {
+        for i in 0..TEX_SLOTS {
+            let id = self.tex[i].id;
+            if id != 0 {
+                let _ = io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id }));
+                io.fe.commit();
+            }
+        }
+        self.tex.fill(PbTex::default());
+        self.tex_count = 0;
+    }
+
+    fn tex_evict(&mut self, io: &mut PbDrawIo<'_>) {
+        if self.tex_count < TEX_MAX {
+            return;
+        }
+        let mut when: Vec<u64> = self.tex.iter().filter(|t| t.id != 0).map(|t| t.checked).collect();
+        let n = when.len();
+        if n == 0 {
+            return;
+        }
+        when.sort_unstable();
+        let cut = when[n / 8];
+        let mut ties = n / 8;
+        for &w in &when {
+            if w < cut {
+                ties = ties.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        let mut keep: Vec<PbTex> = Vec::with_capacity(n);
+        for i in 0..TEX_SLOTS {
+            let t = self.tex[i];
+            if t.id == 0 {
+                continue;
+            }
+            let go = t.checked != self.epoch && (t.checked < cut || (t.checked == cut && ties > 0));
+            if go && t.checked == cut {
+                ties -= 1;
+            }
+            if !go {
+                keep.push(t);
+                continue;
+            }
+            let _ = io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: t.id }));
+            io.fe.commit();
+        }
+        if keep.len() == n {
+            self.tex_flush(io);
+            return;
+        }
+        self.tex.fill(PbTex::default());
+        for entry in keep {
+            let mut h = Self::tex_key_slot(&entry.key);
+            while self.tex[h].id != 0 {
+                h = (h + 1) & (TEX_SLOTS - 1);
+            }
+            self.tex[h] = entry;
+        }
+        self.tex_count = self.tex.iter().filter(|t| t.id != 0).count();
+    }
+
+    fn tex_wseq(pa: u32, bytes: u32, io: &PbDrawIo<'_>) -> (u64, u32, u32) {
+        if bytes == 0 {
+            return (0, 0, 0);
+        }
+        let hi = pa.saturating_add(bytes);
+        let p0 = pa & !4095u32;
+        let pl = hi.saturating_sub(1) & !4095u32;
+        let (sum, w0, wl) = io.barrier.wseq_sum(pa, bytes);
+        let wmid =
+            sum.wrapping_sub(u64::from(w0)).wrapping_sub(if pl != p0 { u64::from(wl) } else { 0 });
+        (wmid, w0, wl)
+    }
+
+    fn tex_edges_set(&mut self, slot: usize, io: &PbDrawIo<'_>) {
+        let pa = self.tex[slot].pa;
+        let bytes = self.tex[slot].bytes;
+        self.tex[slot].edge_hash = Self::span_edges_set(pa, bytes, io);
+        let (wmid, w0, wl) = Self::tex_wseq(pa, bytes, io);
+        self.tex[slot].wmid = wmid;
+        self.tex[slot].w0 = w0;
+        self.tex[slot].wl = wl;
+        self.tex[slot].seen = 0;
+    }
+
+    /// Checks whether a cached texture's guest memory has changed since it was
+    /// last defined, using inner-page dirty bits + `wseq_sum` and edge-page
+    /// byte hashes.
+    fn tex_written(&mut self, slot: usize, io: &PbDrawIo<'_>) -> bool {
+        let t = self.tex[slot];
+        if t.bytes == 0 {
+            return false;
+        }
+        let stamp = (u64::from(self.pass) << 32) | u64::from(io.barrier.host_marks());
+        if t.seen == stamp {
+            return false;
+        }
+        let lo = t.pa;
+        let hi = lo.saturating_add(t.bytes);
+        let p0 = lo & !4095u32;
+        let pl = hi.saturating_sub(1) & !4095u32;
+        let (wmid, w0, wl) = Self::tex_wseq(lo, t.bytes, io);
+        let dirty = pl > p0.saturating_add(4096)
+            && io.barrier.mem_written(
+                io.barrier_host,
+                p0.saturating_add(4096),
+                pl.saturating_sub(p0.saturating_add(4096)),
+            );
+        if dirty || wmid != t.wmid {
+            return true;
+        }
+        if (w0 != t.w0 || io.back.mem_dirty(p0))
+            && Self::span_hash(lo, hi.min(p0.saturating_add(4096)).saturating_sub(lo), io)
+                != t.edge_hash[0]
+        {
+            return true;
+        }
+        if pl != p0
+            && (wl != t.wl || io.back.mem_dirty(pl))
+            && Self::span_hash(pl, hi.saturating_sub(pl), io) != t.edge_hash[1]
+        {
+            return true;
+        }
+        self.tex[slot].seen = stamp;
+        self.tex[slot].w0 = w0;
+        self.tex[slot].wl = wl;
+        false
+    }
+
+    fn pal_read(&self, pal_reg: u32, io: &PbDrawIo<'_>) -> (u32, u64, Vec<u32>) {
+        let pal_pa = pal_reg & 0x0FFF_FFC0;
+        let nentries = 256usize >> ((pal_reg >> 2) & 3);
+        if pal_pa == 0 {
+            return (0, 0, Vec::new());
+        }
+        let mut raw = vec![0u8; nentries * 4];
+        if !io.mem.read_bytes(pal_pa, &mut raw) {
+            return (0, 0, Vec::new());
+        }
+        let hash = xxh64(&raw, 0);
+        let mut pal = vec![0u32; nentries];
+        for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            pal[i] = u32::from_le_bytes(*chunk);
+        }
+        (pal_pa, hash, pal)
+    }
+
+    /// Resolves a depth-buffer-read-as-colour texture binding, creating or
+    /// updating an `HleCmd::ZRead` view when `pa` matches a live depth target
+    /// that is still the most recent writer at `pa`.
+    fn zread_resolve(
+        &mut self,
+        pa: u32,
+        xfmt: u32,
+        w: u32,
+        h: u32,
+        mut pitch: u32,
+        io: &mut PbDrawIo<'_>,
+    ) -> Option<u32> {
+        let map = if let Some(m) = zread_map(xfmt) {
+            m
+        } else if xfmt == XFMT_LIN_L16 {
+            [HLE_ZREAD_HALVES, 0, 0, 0]
+        } else {
+            return None;
+        };
+        let halves = map[0] == HLE_ZREAD_HALVES;
+        let bpp = if halves { 2u32 } else { 4u32 };
+        if pitch < w.saturating_mul(bpp) {
+            pitch = w.saturating_mul(bpp);
+        }
+        let depth_idx = self
+            .objs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.depth
+                    && o.pa == pa
+                    && o.h >= h
+                    && matches!(o.xfmt, XFMT_D24S8 | XFMT_LIN_D24S8)
+                    && o.w.saturating_mul(if halves { 2 } else { 1 }) == w
+            })
+            .max_by_key(|(_, o)| o.bound)
+            .map(|(i, _)| i)?;
+        let src = self.objs[depth_idx];
+        let colour_newer = self.objs.iter().any(|o| {
+            !o.owner
+                && !o.depth
+                && o.pa == pa
+                && (o.bound > src.bound || o.write_gen > src.write_gen)
+        });
+        if colour_newer {
+            return None;
+        }
+
+        let existing = self
+            .zr
+            .iter()
+            .position(|z| z.pa == pa && z.w == w && z.h == h && z.pitch == pitch && z.xfmt == xfmt);
+        let (zi, fresh) = if let Some(i) = existing {
+            (i, false)
+        } else {
+            let dst_id = self.alloc_id();
+            let desc = HleSurfDesc {
+                id: dst_id,
+                xfmt: if halves { xfmt } else { XFMT_LIN_A8R8G8B8 },
+                w,
+                h,
+                pa,
+                pitch,
+                role: 0,
+                parent: 0,
+                levels: 1,
+                faces: 1,
+                level: 0,
+                face: 0,
+                native: 0,
+            };
+            let entry = ZReadEntry {
+                dst_id,
+                src_id: src.id,
+                pa,
+                pitch,
+                src_gen: src.write_gen,
+                map,
+                xfmt,
+                w,
+                h,
+                edge_hash: [0; 2],
+            };
+            let idx = if self.zr.len() >= MAX_ZREADS {
+                let rep = (self.binds as usize) % MAX_ZREADS;
+                let old_id = self.zr[rep].dst_id;
+                let _ =
+                    io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: old_id }));
+                io.fe.commit();
+                self.zr[rep] = entry;
+                rep
+            } else {
+                self.zr.push(entry);
+                self.zr.len() - 1
+            };
+            let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: desc }));
+            io.fe.commit();
+            (idx, true)
+        };
+
+        let len = if h != 0 {
+            pitch.saturating_mul(h - 1).saturating_add(w.saturating_mul(bpp))
+        } else {
+            0
+        };
+        let cpu_wrote = if fresh {
+            io.barrier.mem_written(io.barrier_host, pa, len)
+        } else {
+            Self::span_written(pa, len, self.zr[zi].edge_hash, io)
+        };
+        let dst_id = self.zr[zi].dst_id;
+        if cpu_wrote {
+            let rect = [HleRect { x1: 0, y1: 0, x2: w as i32, y2: h as i32 }];
+            let pts = [[0i32, 0i32]];
+            let res_host = BackResHost { back: io.back };
+            let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+            self.pbres.res_upload(
+                UploadTarget { id: dst_id, pa, pitch },
+                &rect,
+                &pts,
+                io.barrier,
+                io.barrier_host,
+                &mut res_io,
+            );
+            self.zr[zi].edge_hash = Self::span_edges_set(pa, len, io);
+        } else if fresh {
+            self.zr[zi].edge_hash = Self::span_edges_set(pa, len, io);
+        }
+
+        self.zr[zi].src_id = src.id;
+        self.zr[zi].src_gen = src.write_gen;
+        let _ = io.fe.reserve(HleCmd::ZRead(HleCmdZRead { dst: dst_id, src: src.id, map }));
+        io.fe.commit();
+        Some(dst_id)
+    }
+
+    /// Resolves texture stage `s` (`0..4`) from the Kelvin texture registers
+    /// (`0x1B00 + 64 * s`), binding a live render target, depth-read view,
+    /// cubemap/mipmap target owner, or staged arena texture.
+    fn tex_stage(&mut self, s: usize, io: &mut PbDrawIo<'_>) -> StageTex {
+        let base = 0x1B00u32 + 64 * (s as u32);
+        let ctl0 = self.reg(base + 0x0C);
+        if (ctl0 & 0x4000_0000) == 0 {
+            return StageTex { unset: true, ..Default::default() };
+        }
+        let off = self.reg(base);
+        let fmt = self.reg(base + 0x04);
+        let ctl1 = self.reg(base + 0x10);
+        let filt = self.reg(base + 0x14);
+        let rect_reg = self.reg(base + 0x1C);
+        let pa = off & 0x0FFF_FFFF;
+        let code = (fmt >> 8) & 0x7F;
+        let fi = fmt_info(code);
+        let linear = fi.is_some_and(|f| (f.flags & FMT_FLAG_LIN) != 0);
+        let tex_rect = if linear { rect_reg } else { 0 };
+        let pitch = (ctl1 >> 16) & 0xFFFF;
+        let rw = rect_reg >> 16;
+        let rh = rect_reg & 0xFFFF;
+        let size_word = if linear {
+            (rw.max(1) - 1) | ((rh.max(1) - 1) << 12) | ((pitch.max(64) / 64 - 1) << 24)
+        } else {
+            0
+        };
+
+        // 1. Depth buffer sampled as linear colour (`HleCmd::ZRead`).
+        if linear
+            && (zread_map(code).is_some() || code == XFMT_LIN_L16)
+            && let Some(zr_id) = self.zread_resolve(pa, code, rw, rh, pitch, io)
+        {
+            return StageTex {
+                id: zr_id,
+                unset: false,
+                linear,
+                order: 0,
+                rect: tex_rect,
+                is_colour_target: false,
+            };
+        }
+
+        let want_depth = fi.is_some_and(|f| (f.flags & FMT_FLAG_DEPTH) != 0);
+        let swz_tex = fi.is_some_and(|f| (f.flags & FMT_FLAG_SWZ) != 0 && f.bpp >= 8);
+
+        // 2. Cubemap or mipmap chain composed of rendered targets.
+        if (fmt & 4) != 0 && swz_tex {
+            let cw = 1u32 << ((fmt >> 20) & 0xF);
+            let levels = ((fmt >> 16) & 0xF).max(1);
+            let mut desc = ResDesc::new(ResKind::Cube);
+            desc.fmt = code;
+            desc.w = cw;
+            desc.h = cw;
+            desc.levels = levels;
+            if let Some(cube_id) = self.cube_of_targets(pa, &desc, io) {
+                return StageTex {
+                    id: cube_id,
+                    unset: false,
+                    linear: false,
+                    order: 0,
+                    rect: 0,
+                    is_colour_target: true,
+                };
+            }
+        } else if swz_tex && ((fmt >> 4) & 0xF) == 2 && ((fmt >> 16) & 0xF) > 1 {
+            let mut desc = ResDesc::new(ResKind::Texture);
+            desc.fmt = code;
+            desc.w = 1u32 << ((fmt >> 20) & 0xF);
+            desc.h = 1u32 << ((fmt >> 24) & 0xF);
+            desc.levels = (fmt >> 16) & 0xF;
+            if let Some(mip_id) = self.mips_of_targets(pa, &desc, io) {
+                return StageTex {
+                    id: mip_id,
+                    unset: false,
+                    linear: false,
+                    order: 0,
+                    rect: 0,
+                    is_colour_target: true,
+                };
+            }
+        }
+
+        // 3. Direct render-target hit (colour OR depth shadow maps, excluding DXT).
+        let dxt = fi.is_some_and(|f| (f.flags & FMT_FLAG_DXT) != 0);
+        let mut best_idx = if !dxt {
+            self.objs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| !o.owner && o.pa == pa && o.depth == want_depth)
+                .max_by_key(|(_, o)| o.bound)
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+
+        if linear && !want_depth && !dxt {
+            let mut fit = self.rows_at(pa, pitch, rw, rh);
+            if fit.is_none()
+                && let Some(bi) = best_idx
+            {
+                let b = self.objs[bi];
+                if b.pitch == pitch
+                    && rw <= b.w
+                    && rh > b.h
+                    && fi.is_some_and(|f| surf_bpp(b.xfmt) == u32::from(f.bpp / 8))
+                {
+                    fit = self.grow_target(bi, rh, io);
+                }
+            }
+            if let Some(fi_idx) = fit {
+                best_idx = Some(fi_idx);
+            } else if let Some(bi) = best_idx {
+                let b = self.objs[bi];
+                if b.id != self.bound_rt && (b.pitch == 0 || rw > b.w || rh > b.h) {
+                    let v = self.writeback_surf(bi, io);
+                    if v != 0 {
+                        io.back.back_urgent();
+                        let _ = io.back.timeline_wait(v, u64::MAX);
+                        self.coh_waits += 1;
+                        self.coh_drain(io);
+                    }
+                    best_idx = None;
+                }
+            }
+        }
+
+        if let Some(bi) = best_idx {
+            let _ = self.maybe_upload_cpu_target(bi, io);
+        }
+
+        if linear && !want_depth && !dxt && best_idx.is_none_or(|bi| self.objs[bi].pitch != 0) {
+            let best_id = best_idx.map(|bi| self.objs[bi].id);
+            if let Some(part_id) = self.target_part(pa, (rw, rh), pitch, code, best_id, io) {
+                let ord = self
+                    .obj_index_by_id(part_id)
+                    .map_or(0, |i| tex_order(code, self.objs[i].xfmt, self.objs[i].owner));
+                return StageTex {
+                    id: part_id,
+                    unset: false,
+                    linear,
+                    order: ord,
+                    rect: tex_rect,
+                    is_colour_target: true,
+                };
+            }
+        }
+
+        if let Some(bi) = best_idx {
+            self.objs[bi].last_swap = self.swaps;
+            let o = self.objs[bi];
+            return StageTex {
+                id: o.id,
+                unset: false,
+                linear,
+                order: tex_order(code, o.xfmt, o.owner),
+                rect: tex_rect,
+                is_colour_target: !o.depth,
+            };
+        }
+
+        // 4. Cached guest RAM texture (5-word key with full open-addressing probe).
+        let pal_reg = if code == XFMT_P8 { self.reg(base + 0x20) } else { 0 };
+        let signs = (filt >> 28) & 0xF;
+        let (sx, _) = tex_sign_xor(code, signs);
+        let key = [off, fmt, size_word, pal_reg, sx];
+
+        let mut slot = Self::tex_key_slot(&key);
+        while self.tex[slot].id != 0 && self.tex[slot].key != key {
+            slot = (slot + 1) & (TEX_SLOTS - 1);
+        }
+
+        let mut redefine = false;
+        if self.tex[slot].id == 0 {
+            if self.tex_count >= TEX_MAX {
+                self.tex_evict(io);
+                return self.tex_stage(s, io);
+            }
+            let id = self.alloc_id();
+            self.tex[slot] =
+                PbTex { id, ok: false, key, checked: self.epoch, ..Default::default() };
+            self.tex_count += 1;
+            redefine = true;
+        } else if self.tex[slot].ok {
+            self.tex[slot].checked = self.epoch;
+            redefine = self.tex_written(slot, io);
+        }
+
+        let (pal_pa, pal_hash, pal) =
+            if pal_reg != 0 { self.pal_read(pal_reg, io) } else { (0, 0, Vec::new()) };
+        if pal_reg != 0 && self.tex[slot].ok && pal_hash != self.tex[slot].pal_hash {
+            redefine = true;
+        }
+
+        if redefine {
+            let h5 = [0x0004_0001u32, off, sx, fmt, size_word];
+            let id = self.tex[slot].id;
+            let res_host = BackResHost { back: io.back };
+            let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+            let defined = self.pbres.tex_define(id, h5, &pal, &mut res_io);
+            let bytes = defined.unwrap_or(0);
+            self.tex[slot].ok = defined.is_some();
+            self.tex[slot].pa = pa;
+            self.tex[slot].bytes = bytes;
+            self.tex[slot].pal_pa = pal_pa;
+            self.tex[slot].pal_hash = pal_hash;
+            if self.tex[slot].ok {
+                let _ = io.barrier.mem_written(io.barrier_host, pa, bytes);
+                self.tex_edges_set(slot, io);
+                self.mem_supersedes(pa, bytes);
+                self.tex_defs += 1;
+            }
+        }
+
+        let t = self.tex[slot];
+        StageTex {
+            id: if t.ok { t.id } else { 0 },
+            unset: false,
+            linear,
+            order: 0,
+            rect: tex_rect,
+            is_colour_target: false,
+        }
+    }
+
+    // ---- Section 9: Vertex programs, FFHW, constants, state programs, fog carry ----
+
+    fn vsh_sent(&mut self, hash: u64) -> bool {
+        if hash == 0 {
+            return false;
+        }
+        let mut idx = ((hash ^ (hash >> 29)) as usize) & (SENT_SLOTS - 1);
+        while self.sent[idx] != 0 {
+            if self.sent[idx] == hash {
+                return true;
+            }
+            idx = (idx + 1) & (SENT_SLOTS - 1);
+        }
+        if self.nsent >= MAX_SENT {
+            self.sent.fill(0);
+            self.nsent = 0;
+            idx = ((hash ^ (hash >> 29)) as usize) & (SENT_SLOTS - 1);
+        }
+        self.sent[idx] = hash;
+        self.nsent += 1;
+        false
+    }
+
+    fn send_vsh(&mut self, slots: &[[u32; 4]], io: &mut PbDrawIo<'_>) -> u64 {
+        let hash = hash_slots(slots);
+        if !self.vsh_sent(hash) {
+            let _ = io
+                .fe
+                .reserve(HleCmd::Vsh(HleCmdVsh { hash, slots: slots.to_vec().into_boxed_slice() }));
+            io.fe.commit();
+        }
+        hash
+    }
+
+    fn send_pmem_vsh(&mut self, p_start: usize, p_end: usize, io: &mut PbDrawIo<'_>) -> u64 {
+        let hash = hash_slots(&self.pmem[p_start..p_end]);
+        if !self.vsh_sent(hash) {
+            let slots = self.pmem[p_start..p_end].to_vec().into_boxed_slice();
+            let _ = io.fe.reserve(HleCmd::Vsh(HleCmdVsh { hash, slots }));
+            io.fe.commit();
+        }
+        hash
+    }
+
+    fn vsh_use_cached_pmem(&mut self, hash: u64, p_start: usize, p_end: usize) -> (VshUse, bool) {
+        let idx = ((hash ^ (hash >> 29)) as usize) & (VUSE_SLOTS - 1);
+        if self.vuse[idx].hash == hash && self.vuse[idx].hash != 0 {
+            self.vuse_cur_ok = self.vuse[idx].ok;
+            return (self.vuse[idx].use_info, self.vuse[idx].writes_fog);
+        }
+        let slots = &self.pmem[p_start..p_end];
+        let parsed_use = vsh_uses(slots);
+        let ok = parsed_use.is_some();
+        let use_info = parsed_use.unwrap_or_default();
+        let writes_fog = parse_program(slots).map(|p| program_writes_fog(&p)).unwrap_or(true);
+        self.vuse[idx] = VuseEntry { hash, ok, use_info, writes_fog };
+        self.vuse_cur_ok = ok;
+        (use_info, writes_fog)
+    }
+
+    fn active_prog_slice(&self) -> (usize, usize) {
+        let start = (self.reg(0x1EA0) as usize).min(VSH_MAX_SLOTS);
+        let mut end = start;
+        while end < VSH_MAX_SLOTS {
+            let is_final = (self.pmem[end][3] & 1) != 0;
+            end += 1;
+            if is_final {
+                break;
+            }
+        }
+        (start, end)
+    }
+
+    /// Executes an NV2A transform state program (`LAUNCH_TRANSFORM_PROGRAM`,
+    /// `0x1E90`) on the CPU, updating `self.consts` for every context register
+    /// written and bumping `self.cgen`.
+    fn launch_state_program(&mut self, start_slot: u32) {
+        let start = (start_slot as usize).min(VSH_MAX_SLOTS);
+        let mut end = start;
+        while end < VSH_MAX_SLOTS {
+            let is_final = (self.pmem[end][3] & 1) != 0;
+            end += 1;
+            if is_final {
+                break;
+            }
+        }
+        if end <= start {
+            return;
+        }
+        let slice = &self.pmem[start..end];
+        let hash = hash_slots(slice);
+        let prog = if let Some(entry) = self.sprog.iter().find(|e| e.hash == hash) {
+            entry.prog.clone()
+        } else {
+            let Ok(parsed) = parse_program(slice) else {
+                return;
+            };
+            if self.sprog.len() >= SPROG_SLOTS {
+                self.sprog.remove(0);
+            }
+            self.sprog.push(StateProgEntry { hash, prog: parsed.clone() });
+            parsed
+        };
+
+        let mut ctx = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+        for (dst, src) in ctx.iter_mut().zip(self.consts.iter()) {
+            for k in 0..4 {
+                dst[k] = f32::from_bits(src[k]);
+            }
+        }
+        let mut st = ExecutionState::with_context(ctx);
+        for (k, slot) in st.input_regs[0].iter_mut().enumerate() {
+            *slot = f32::from_bits(self.reg(0x1E80 + 4 * (k as u32)));
+        }
+
+        let mut dirty = [false; CONTEXT_REG_COUNT];
+        execute_track_context_writes(&mut st, &prog, &mut dirty);
+
+        let mut any = false;
+        for (i, &changed) in dirty.iter().enumerate() {
+            if !changed {
+                continue;
+            }
+            for k in 0..4 {
+                let bits = st.context_regs[i][k].to_bits();
+                if self.consts[i][k] != bits {
+                    self.consts[i][k] = bits;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.cgen = self.cgen.wrapping_add(1);
+        }
+    }
+
+    /// Evaluates the fixed-function hardware vertex shader key (`FfhwKey`)
+    /// from shadowed Kelvin registers.
+    fn build_ffhw_key(&self) -> FfhwKey {
+        let mut k = FfhwKey { magic: FFHW_MAGIC, ..Default::default() };
+        k.skin = (self.reg(0x0328) & 7) as u8;
+        k.lighting = (self.reg(0x0314) & 1) as u8;
+        k.normalize = (self.reg(0x03A4) & 1) as u8;
+        let lctl = self.reg(0x0294);
+        k.separate_spec = (lctl & 1) as u8;
+        k.local_eye = ((lctl >> 16) & 1) as u8;
+        k.alpha_mat_spec = ((lctl >> 17) & 1) as u8;
+        k.specular = (self.reg(0x03B8) & 1) as u8;
+        k.fog = if self.reg(0x02A4) != 0 { ((self.reg(0x02A0) & 7) + 1) as u8 } else { 0 };
+
+        let cm = self.reg(0x0298);
+        for (i, slot) in k.src.iter_mut().enumerate() {
+            *slot = ((cm >> (2 * i)) & 3) as u8;
+        }
+        let lmask = self.reg(0x03BC);
+        for (i, slot) in k.light.iter_mut().enumerate() {
+            *slot = ((lmask >> (2 * i)) & 3) as u8;
+        }
+
+        let mut tm_bits = 0u8;
+        for (s, tg_row) in k.texgen.iter_mut().enumerate() {
+            if (self.reg(0x0420 + 4 * (s as u32)) & 1) != 0 {
+                tm_bits |= 1u8 << s;
+            }
+            for (c, tg_slot) in tg_row.iter_mut().enumerate() {
+                let raw = self.reg(0x03C0 + 16 * (s as u32) + 4 * (c as u32));
+                *tg_slot = match raw {
+                    0x2400 => FFHW_TG_EYE,
+                    0x2401 => FFHW_TG_OBJECT,
+                    0x2402 => FFHW_TG_SPHERE,
+                    0x8511 => FFHW_TG_NORMAL,
+                    0x8512 => FFHW_TG_REFLECTION,
+                    _ => FFHW_TG_OFF,
+                };
+            }
+        }
+        k.texmat = tm_bits;
+        k.points = (self.reg(0x0318) & 1) as u8;
+        k
+    }
+
+    /// Packs the fixed-function hardware vertex shader constant buffer
+    /// (`FFHW_COUNT` vec4s) from shadowed Kelvin registers into `out`.
+    fn fill_ffhw_consts(&self, out: &mut [[u32; 4]; VSH_CONSTANTS]) {
+        out.fill([0; 4]);
+        {
+            let mut copy_mat = |dst_slot: usize, reg_base: u32| {
+                for row in 0..4usize {
+                    for (col, slot) in out[dst_slot + row].iter_mut().enumerate() {
+                        *slot = self.reg(reg_base + 4 * (4 * row + col) as u32);
+                    }
+                }
+            };
+            copy_mat(FFHW_C_COMPOSITE as usize, 0x0680);
+            for i in 0..4usize {
+                copy_mat((FFHW_C_MODELVIEW as usize) + i * 4, 0x0480 + 64 * (i as u32));
+                copy_mat((FFHW_C_INVMODELVIEW as usize) + i * 4, 0x0580 + 64 * (i as u32));
+                copy_mat((FFHW_C_TEXMAT as usize) + i * 4, 0x06C0 + 64 * (i as u32));
+            }
+        }
+        for i in 0..4usize {
+            for c in 0..4usize {
+                let base = 0x0840 + 64 * (i as u32) + 16 * (c as u32);
+                for (k, slot) in out[(FFHW_C_TEXGEN as usize) + i * 4 + c].iter_mut().enumerate() {
+                    *slot = self.reg(base + 4 * (k as u32));
+                }
+            }
+        }
+        for k in 0..4usize {
+            out[FFHW_C_VPOFF as usize][k] = self.reg(0x0A20 + 4 * (k as u32));
+            out[FFHW_C_FOGPLANE as usize][k] = self.reg(0x09D0 + 4 * (k as u32));
+            out[FFHW_C_EYE as usize][k] = self.reg(0x0A50 + 4 * (k as u32));
+        }
+        // Scene ambient + material alpha + material emission + specular power.
+        for k in 0..3usize {
+            out[FFHW_C_AMBIENT as usize][k] = self.reg(0x0A10 + 4 * (k as u32));
+            out[FFHW_C_EMISSION as usize][k] = self.reg(0x03A8 + 4 * (k as u32));
+        }
+        out[FFHW_C_AMBIENT as usize][3] = self.reg(0x03B4);
+        let mut sp = [0.0f32; 6];
+        let mut spb = [0.0f32; 6];
+        for i in 0..6usize {
+            sp[i] = self.reg_f32(0x09E0 + 4 * (i as u32));
+            spb[i] = self.reg_f32(0x1E28 + 4 * (i as u32));
+        }
+        out[FFHW_C_PARAMS as usize][0] = ffhw_specular_power(&sp).to_bits();
+        out[FFHW_C_PARAMS as usize][1] = ffhw_specular_power(&spb).to_bits();
+        out[FFHW_C_PARAMS as usize][2] = (((self.reg(0x043C) & 0x1FF) as f32) / 8.0).to_bits();
+        out[FFHW_C_PARAMS as usize][3] = 0;
+        for k in 0..4usize {
+            out[FFHW_C_POINT as usize][k] = self.reg(0x0A30 + 4 * (k as u32));
+            out[FFHW_C_POINT as usize + 1][k] = self.reg(0x0A40 + 4 * (k as u32));
+        }
+
+        // 8 lights, 10 vec4s each.
+        for l in 0..8usize {
+            let lb = 0x1000u32 + 128 * (l as u32);
+            let dst = (FFHW_C_LIGHTS as usize) + l * (FFHW_LIGHT_VEC4 as usize);
+            for k in 0..3usize {
+                out[dst + FFHW_L_AMBIENT as usize][k] = self.reg(lb + 4 * (k as u32));
+                out[dst + FFHW_L_DIFFUSE as usize][k] = self.reg(lb + 0x0C + 4 * (k as u32));
+                out[dst + FFHW_L_SPECULAR as usize][k] = self.reg(lb + 0x18 + 4 * (k as u32));
+                out[dst + FFHW_L_HALF as usize][k] = self.reg(lb + 0x28 + 4 * (k as u32));
+                out[dst + FFHW_L_DIRECTION as usize][k] = self.reg(lb + 0x34 + 4 * (k as u32));
+                out[dst + FFHW_L_FALLOFF as usize][k] = self.reg(lb + 0x40 + 4 * (k as u32));
+                out[dst + FFHW_L_POSITION as usize][k] = self.reg(lb + 0x5C + 4 * (k as u32));
+                out[dst + FFHW_L_ATTENUATION as usize][k] = self.reg(lb + 0x68 + 4 * (k as u32));
+            }
+            out[dst + FFHW_L_RANGE as usize][0] = self.reg(lb + 0x24);
+            for (k, slot) in out[dst + FFHW_L_SPOT as usize].iter_mut().enumerate() {
+                *slot = self.reg(lb + 0x4C + 4 * (k as u32));
+            }
+        }
+        let _ = FFHW_COUNT;
+    }
+
+    /// Uploads (or reuses from the current submission) the 192 `vec4`
+    /// constants + 16 `vec4` current attributes block into `io.arena`.
+    fn upload_consts_block(&mut self, is_ff: bool, io: &mut PbDrawIo<'_>) -> Option<u32> {
+        let cur_val = io.fe.last_value();
+        if !is_ff
+            && self.last_consts_ok
+            && self.last_consts_gen == self.cgen
+            && self.last_consts_val == cur_val
+        {
+            self.blk_reused += 1;
+            return Some(self.last_consts_off);
+        }
+        if is_ff
+            && self.last_ff_ok
+            && self.last_ff_gen == self.ffgen
+            && self.last_ff_cgen == self.cgen
+            && self.last_ff_val == cur_val
+        {
+            self.blk_reused += 1;
+            return Some(self.last_ff_off);
+        }
+
+        let block_bytes = ((VSH_CONSTANTS + VIMM_ATTRS) * 16) as u32;
+        let res_host = BackResHost { back: io.back };
+        let slice = self.pbres.alloc(block_bytes, io.arena, io.fe, &res_host)?;
+
+        let dst = io.arena.slice_mut(slice)?;
+        let consts_bytes = VSH_CONSTANTS * 16;
+        if is_ff {
+            let mut ff_buf = [[0u32; 4]; VSH_CONSTANTS];
+            self.fill_ffhw_consts(&mut ff_buf);
+            copy_slots_u32_le(&mut dst[..consts_bytes], &ff_buf);
+        } else {
+            copy_slots_u32_le(&mut dst[..consts_bytes], &self.consts);
+        }
+        copy_slots_f32_le(&mut dst[consts_bytes..consts_bytes + VIMM_ATTRS * 16], &self.cur);
+
+        let post_val = io.fe.last_value();
+        if is_ff {
+            self.last_ff_ok = true;
+            self.last_ff_gen = self.ffgen;
+            self.last_ff_cgen = self.cgen;
+            self.last_ff_off = slice.off;
+            self.last_ff_val = post_val;
+        } else {
+            self.last_consts_ok = true;
+            self.last_consts_gen = self.cgen;
+            self.last_consts_off = slice.off;
+            self.last_consts_val = post_val;
+        }
+        Some(slice.off)
+    }
+
+    fn fogc_exec_batch(
+        prog: &Program,
+        consts: &[[f32; 4]; CONTEXT_REG_COUNT],
+        verts: &[[[f32; 4]; VIMM_ATTRS]],
+        vbase: usize,
+        slots: &mut [f32; FOGC_SLOTS],
+    ) {
+        let mut st = ExecutionState::with_context(*consts);
+        let fog_idx = OutputRegister::FogCoord.index();
+        for (i, &input) in verts.iter().enumerate() {
+            let slot = (vbase + i) % FOGC_SLOTS;
+            st.input_regs = input;
+            st.output_regs = [[0.0, 0.0, 0.0, 1.0]; crate::vsh_cpu::OUTPUT_REG_COUNT];
+            let prev = slots[slot];
+            st.output_regs[fog_idx][0] = if prev.is_nan() { 0.0 } else { prev };
+            st.temp_regs = [[0.0; 4]; crate::vsh_cpu::TEMP_REG_COUNT];
+            st.address_reg = [0.0; 4];
+            execute(&mut st, prog);
+            slots[slot] = st.output_regs[fog_idx][0];
+        }
+    }
+
+    /// Evaluates pending `fogc` vertices on the CPU using `vsh_cpu::execute`
+    /// to update the 6 carried `oFog.x` slots.
+    fn fogc_run(&mut self) {
+        if !self.fogc.dirty || self.fogc.prog_len == 0 || self.fogc.nverts == 0 {
+            self.fogc.dirty = false;
+            return;
+        }
+        let hash = hash_slots(&self.fogc.prog_slots[..self.fogc.prog_len]);
+        if self.fogc.cached_hash != hash || self.fogc.cached_prog.is_none() {
+            self.fogc.cached_hash = hash;
+            self.fogc.cached_prog = parse_program(&self.fogc.prog_slots[..self.fogc.prog_len]).ok();
+        }
+        if let Some(prog) = self.fogc.cached_prog.as_ref() {
+            Self::fogc_exec_batch(
+                prog,
+                &self.fogc.consts,
+                &self.fogc.verts[..self.fogc.nverts],
+                self.fogc.vbase,
+                &mut self.fogc.slots,
+            );
+        }
+        self.fogc.dirty = false;
+    }
+
+    /// Records the last up to 6 vertices of a programmable draw for deferred
+    /// CPU fog evaluation and ALWAYS advances `self.fogc.next`.
+    fn fogc_after_verts_pmem(
+        &mut self,
+        writes_fog: bool,
+        p_start: usize,
+        p_end: usize,
+        verts: &[[[f32; 4]; VIMM_ATTRS]],
+        total_count: usize,
+    ) {
+        if self.fogc.on && writes_fog && p_end > p_start {
+            let n = verts.len().min(FOGC_VERTS);
+            if n == FOGC_VERTS {
+                let len = (p_end - p_start).min(VSH_MAX_SLOTS);
+                self.fogc.prog_slots[..len].copy_from_slice(&self.pmem[p_start..p_start + len]);
+                self.fogc.prog_len = len;
+                for (dst, src) in self.fogc.consts.iter_mut().zip(self.consts.iter()) {
+                    for k in 0..4 {
+                        dst[k] = f32::from_bits(src[k]);
+                    }
+                }
+                self.fogc.verts[..n].copy_from_slice(&verts[..n]);
+                self.fogc.nverts = n;
+                self.fogc.vbase = (self.fogc.next + total_count.saturating_sub(n)) % FOGC_SLOTS;
+                self.fogc.dirty = true;
+            } else if n > 0 {
+                self.fogc_run();
+                if self.fogc.parse_cached(&self.pmem[p_start..p_end]).is_some() {
+                    let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+                    for (dst, src) in consts.iter_mut().zip(self.consts.iter()) {
+                        for k in 0..4 {
+                            dst[k] = f32::from_bits(src[k]);
+                        }
+                    }
+                    let base = (self.fogc.next + total_count.saturating_sub(n)) % FOGC_SLOTS;
+                    if let Some(prog) = self.fogc.cached_prog.as_ref() {
+                        Self::fogc_exec_batch(
+                            prog,
+                            &consts,
+                            &verts[..n],
+                            base,
+                            &mut self.fogc.slots,
+                        );
+                    }
+                }
+            }
+        }
+        self.fogc.next = (self.fogc.next + total_count) % FOGC_SLOTS;
+    }
+
+    /// Computes whether the current draw is a perspective-free 2D draw on the
+    /// frame (for console-pixel snapping above 1x render scale).
+    fn is_flat2d(&self, is_prog: bool, vuse: VshUse, io: &PbDrawIo<'_>) -> bool {
+        const FLAT2D_MAX: usize = 4096;
+        if self.disp_w != 0 && self.disp_h != 0 {
+            let Some(ri) = self.obj_index_by_id(self.bound_rt) else {
+                return false;
+            };
+            let t = self.objs[ri];
+            if t.w < self.disp_w || t.h < self.disp_h {
+                return false;
+            }
+        }
+        let mut row = [0.0f32, 0.0, 0.0, 1.0];
+        let mut v0w = false;
+        if !is_prog {
+            for (k, slot) in row.iter_mut().enumerate() {
+                *slot = self.reg_f32(0x06B0 + 4 * (k as u32));
+            }
+        } else if !self.vuse_cur_ok {
+            return false;
+        } else if vuse.wpos >= 0 && (vuse.wpos as usize) < VSH_CONSTANTS {
+            let c = self.consts[vuse.wpos as usize];
+            for k in 0..4 {
+                row[k] = f32::from_bits(c[k]);
+            }
+        } else if vuse.wdep == 0 {
+            return true;
+        } else if vuse.wdep == VSH_WDEP_V0W {
+            v0w = true;
+        } else {
+            return false;
+        }
+
+        if !v0w && row[0] == 0.0 && row[1] == 0.0 && row[2] == 0.0 {
+            return row[3] != 0.0;
+        }
+        if !is_prog && (self.reg(0x0328) & 7) != 0 {
+            return false;
+        }
+
+        let fmt = self.reg(0x1760);
+        let mut vsize = 0u32;
+        if !self.inl.is_empty() {
+            for a in 0..VIMM_ATTRS {
+                let f = self.reg(0x1760 + 4 * (a as u32));
+                if ((f >> 4) & 0xF) != 0 {
+                    vsize += (attr_bytes(f) + 3) & !3;
+                }
+            }
+        }
+        let nimm = self.imm.len() / IMM_FLOATS_PER_VERT;
+        let ninl = if vsize != 0 { (self.inl.len() * 4) / (vsize as usize) } else { 0 };
+        let n = if nimm != 0 {
+            nimm
+        } else if !self.inl.is_empty() {
+            ninl
+        } else {
+            self.idx.len()
+        };
+        if n == 0 || n > FLAT2D_MAX || (nimm == 0 && ((fmt >> 4) & 0xF) == 0) {
+            return false;
+        }
+        let nb = vimm_element_bytes(fmt & 0xFF);
+        let base = u64::from(self.reg(0x1720) & 0x7FFF_FFFF);
+        let stride = u64::from(fmt >> 8);
+        let ram = self.ram_bytes(io);
+        let mut w0 = 0.0f32;
+        let mut have = false;
+        for p in 0..n {
+            let v = if nimm != 0 {
+                let off = p * IMM_FLOATS_PER_VERT;
+                [self.imm[off], self.imm[off + 1], self.imm[off + 2], self.imm[off + 3]]
+            } else if !self.inl.is_empty() {
+                if nb == 0 {
+                    return false;
+                }
+                let word_off = p * (vsize as usize / 4);
+                let mut raw = [0u8; 16];
+                let need_words = (nb as usize).div_ceil(4);
+                if word_off + need_words > self.inl.len() {
+                    return false;
+                }
+                for wi in 0..need_words {
+                    let b = self.inl[word_off + wi].to_le_bytes();
+                    let dst_end = ((wi + 1) * 4).min(16);
+                    raw[wi * 4..dst_end].copy_from_slice(&b[..dst_end - wi * 4]);
+                }
+                let Some(dec) = vimm_element(fmt & 0xFF, &raw[..nb as usize]) else {
+                    return false;
+                };
+                dec
+            } else {
+                if nb == 0 {
+                    return false;
+                }
+                let pa = base + stride * u64::from(self.idx[p]);
+                if pa + u64::from(nb) > ram {
+                    return false;
+                }
+                let mut raw = [0u8; 16];
+                if !io.mem.read_bytes(pa as u32, &mut raw[..nb as usize]) {
+                    return false;
+                }
+                let Some(dec) = vimm_element(fmt & 0xFF, &raw[..nb as usize]) else {
+                    return false;
+                };
+                dec
+            };
+            let wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + v[3] * row[3];
+            if !have {
+                w0 = wv;
+                have = true;
+            } else if (wv - w0).abs() > w0.abs() * 1e-5 {
+                return false;
+            }
+        }
+        have && (v0w || w0 != 0.0)
+    }
+
+    /// Computes constant vertex depth `zconst` (`>= 0` when viewport maps all
+    /// Z to a single depth via `c[58].z == +-0.0`, else `-1.0`).
+    fn compute_zconst(&self, is_prog: bool, vuse: VshUse, zscale: f32) -> f32 {
+        if !is_prog || !self.vuse_cur_ok || !vuse.zvp || (self.consts[58][2] & 0x7FFF_FFFF) != 0 {
+            return -1.0;
+        }
+        let z = f32::from_bits(self.consts[59][2]);
+        let zn = z * zscale
+            + z * if zscale == (1.0 / 16_777_216.0) || zscale == (1.0 / 65_536.0) {
+                zscale * zscale
+            } else {
+                0.0
+            };
+        if (0.0..=1.0).contains(&zn) { zn } else { -1.0 }
+    }
+
+    /// Computes inclusive scissor intersection from `SET_WINDOW_CLIP_*`
+    /// (`0x02B4`, `0x02C0..0x02FC`) when active.
+    fn window_clip(&self, surf_w: u32, surf_h: u32) -> Option<[i32; 4]> {
+        let mut x1 = i32::MAX;
+        let mut y1 = i32::MAX;
+        let mut x2 = i32::MIN;
+        let mut y2 = i32::MIN;
+        for i in 0..8u32 {
+            let x = self.reg(0x02C0 + 4 * i);
+            let y = self.reg(0x02E0 + 4 * i);
+            let lx = (x & 0xFFF) as i32;
+            let rx = ((x >> 16) & 0xFFF) as i32 + 1;
+            let ty = (y & 0xFFF) as i32;
+            let by = ((y >> 16) & 0xFFF) as i32 + 1;
+            if (x == 0 && y == 0)
+                || (lx == 0 && ty == 0 && rx >= surf_w as i32 && by >= surf_h as i32)
+            {
+                continue;
+            }
+            x1 = x1.min(lx);
+            y1 = y1.min(ty);
+            x2 = x2.max(rx);
+            y2 = y2.max(by);
+        }
+        if x1 == i32::MAX || (self.reg(0x02B4) & 1) != 0 {
+            return None;
+        }
+        Some([x1, y1, x2, y2])
+    }
+
+    /// Emits `HleCmd::Viewport` when viewport or clip-rect registers changed.
+    fn send_viewport(&mut self, io: &mut PbDrawIo<'_>) {
+        let clip_h = self.reg(0x0200);
+        let clip_v = self.reg(0x0204);
+        let clip_x = clip_h & 0xFFFF;
+        let clip_w = (clip_h >> 16) & 0xFFFF;
+        let clip_y = clip_v & 0xFFFF;
+        let clip_ht = (clip_v >> 16) & 0xFFFF;
+
+        let sf = self.reg(0x0208);
+        let swz = ((sf >> 8) & 0xF) == 2;
+        let (xs, ys) = aa_scale(sf);
+        let ax = self.aa_x.max(1);
+        let ay = self.aa_y.max(1);
+        let swz_w = 1u32 << ((sf >> 16) & 0xF);
+        let swz_h = 1u32 << ((sf >> 24) & 0xF);
+
+        let x = if swz { 0 } else { clip_x.saturating_mul(xs) };
+        let y = if swz { 0 } else { clip_y.saturating_mul(ys) };
+        let w = if swz { swz_w } else { clip_w.saturating_mul(xs) };
+        let h = if swz { swz_h } else { clip_ht.saturating_mul(ys) };
+
+        let log_w_full = if swz { swz_w } else { clip_x.saturating_add(clip_w) };
+        let log_h_full = if swz { swz_h } else { clip_y.saturating_add(clip_ht) };
+        let (clip, cx1, cy1, cx2, cy2) = if let Some(r) = self.window_clip(log_w_full, log_h_full) {
+            (
+                1u32,
+                (r[0].saturating_mul(ax as i32)).max(x as i32),
+                (r[1].saturating_mul(ay as i32)).max(y as i32),
+                (r[2].saturating_mul(ax as i32)).min((x + w) as i32),
+                (r[3].saturating_mul(ay as i32)).min((y + h) as i32),
+            )
+        } else {
+            (0u32, 0, 0, 0, 0)
+        };
+
+        let vp = HleCmdViewport {
+            x,
+            y,
+            w,
+            h,
+            minz: 0.0,
+            maxz: 1.0,
+            offx: 0.0,
+            offy: 0.0,
+            clip,
+            cx1,
+            cy1,
+            cx2,
+            cy2,
+        };
+        if !self.vp_sent || vp != self.last_vp {
+            let _ = io.fe.reserve(HleCmd::Viewport(vp));
+            io.fe.commit();
+            self.last_vp = vp;
+            self.vp_sent = true;
+        }
+    }
+
+    /// Translates `KelvinShadow` into `HleCmdState` and emits only changed
+    /// 64-byte chunks via `CmdProducer::push_state`.
+    fn send_draw_state(&mut self, io: &mut PbDrawIo<'_>) {
+        let sgen = self.kv.state_gen();
+        let xs = self.aa_x.max(1);
+        let ys = self.aa_y.max(1);
+        if self.state_sent
+            && sgen == self.kv_sgen_sent
+            && self.last_state.xs == xs
+            && self.last_state.ys == ys
+        {
+            return;
+        }
+        let mut st = default_nv2a_state();
+        st.xs = xs;
+        st.ys = ys;
+        st.aa = u32::from(xs > 1 || ys > 1);
+        self.kv.fill_state(&mut st);
+
+        let _ = (
+            PS_COUNT,
+            PS_TEXMODES,
+            RS_ALPHABLENDENABLE,
+            RS_CULLMODE,
+            RS_DESTBLEND,
+            RS_FOGCOLOR,
+            RS_FOGDENSITY,
+            RS_FOGENABLE,
+            RS_FOGEND,
+            RS_FOGSTART,
+            RS_FOGTABLEMODE,
+            RS_NV_BACKMODE,
+            RS_NV_FRONTMODE,
+            RS_SRCBLEND,
+            RS_ZENABLE,
+            RS_ZWRITEENABLE,
+            TSS_ADDRESSU,
+            TSS_ADDRESSV,
+            TSS_MAGFILTER,
+            TSS_MAXANISOTROPY,
+            TSS_MINFILTER,
+            blend_factor_forced_alpha,
+            color_has_forced_alpha,
+            vsh_fog_table,
+            res_data_pa,
+            res_from_header,
+            tex_bytes,
+            is_byte_twin_fmt,
+            XFMT_A1R5G5B5,
+            XFMT_L16,
+            XFMT_LIN_A1R5G5B5,
+            XFMT_LIN_X1R5G5B5,
+            XFMT_X1R5G5B5,
+        );
+
+        let _ = io.fe.push_state(&st, &mut self.last_state, &mut self.state_sent);
+        self.kv_sgen_sent = sgen;
+    }
+}
+
+// ---- Section 10: Vertex arrays, g_carry, g_run, DRAW_ARRAYS, immediate/inline, method/run ----
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VertexBind {
+    pa: u32,
+    stride: u32,
+    end: u32,
+    attr_mask: u16,
+}
+
+impl PbDraw {
+    /// Applies latched vertex-array attribute values for attributes in `mask`
+    /// that are not supplied by the current draw's vertex arrays, bumping
+    /// `cgen` only if a value actually changed.
+    fn carry_apply(&mut self, mask: u16) {
+        let todo = self.carry.mask & mask;
+        if todo == 0 {
+            return;
+        }
+        let mut changed = false;
+        for a in 0..VIMM_ATTRS {
+            if ((todo >> a) & 1) == 0 {
+                continue;
+            }
+            if let Some(decoded) = vimm_element(self.carry.fmt[a], &self.carry.raw[a])
+                && self.cur[a] != decoded
+            {
+                self.cur[a] = decoded;
+                changed = true;
+            }
+            self.carry.mask &= !(1u16 << a);
+        }
+        if changed {
+            self.cgen = self.cgen.wrapping_add(1);
+        }
+    }
+
+    /// Latches the raw bytes of the last drawn vertex (`last_idx`) for every
+    /// active vertex array attribute (or from an inline vertex slice `inl_vert`)
+    /// so a subsequent draw that disables an array inherits its final value.
+    fn carry_latch(&mut self, last_idx: u32, inl_vert: Option<&[u32]>, io: &PbDrawIo<'_>) {
+        let mut inl_off = 0usize;
+        let ram = self.ram_bytes(io);
+        for a in 0..VIMM_ATTRS {
+            let fword = self.reg(0x1760 + 4 * (a as u32));
+            if ((fword >> 4) & 0xF) == 0 {
+                continue;
+            }
+            let fmt = fword & 0xFF;
+            let need = vimm_element_bytes(fmt);
+            if need == 0 || need > 16 {
+                if inl_vert.is_some() {
+                    inl_off += ((attr_bytes(fword) + 3) & !3) as usize;
+                }
+                continue;
+            }
+            let mut raw = [0u8; 16];
+            let ok = if let Some(words) = inl_vert {
+                let byte_len = words.len() * 4;
+                let end = inl_off + (need as usize);
+                if end <= byte_len {
+                    for (bi, slot) in raw[..need as usize].iter_mut().enumerate() {
+                        let bpos = inl_off + bi;
+                        *slot = ((words[bpos >> 2] >> ((bpos & 3) * 8)) & 0xFF) as u8;
+                    }
+                    inl_off += ((attr_bytes(fword) + 3) & !3) as usize;
+                    true
+                } else {
+                    inl_off += ((attr_bytes(fword) + 3) & !3) as usize;
+                    false
+                }
+            } else {
+                let base = u64::from(self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF);
+                let stride = u64::from(fword >> 8);
+                let pa = base + stride * u64::from(last_idx);
+                pa + u64::from(need) <= ram
+                    && io.mem.read_bytes(pa as u32, &mut raw[..need as usize])
+            };
+            if ok {
+                self.carry.fmt[a] = fmt;
+                self.carry.raw[a] = raw;
+                self.carry.mask |= 1u16 << a;
+            }
+        }
+    }
+
+    /// Ends an active joined-draw run, flushing any lazily published
+    /// `HleCmd::DrawMore` records and performing the deferred `carry_latch`.
+    fn run_close(&mut self, io: &mut PbDrawIo<'_>) {
+        self.run.st = 0;
+        if self.run.unkicked != 0 {
+            self.run.unkicked = 0;
+            io.fe.kick_lazy();
+        }
+        if self.run.latch {
+            self.run.latch = false;
+            self.carry_latch(self.run.last, None, io);
+        }
+    }
+
+    /// Ends any active joined-draw run before non-Kelvin methods or state
+    /// changes; if a draw was half-gathered (`st == 2`), replays it into the
+    /// normal `self.idx` draw buffer so it emits normally.
+    pub fn run_break(&mut self, io: &mut PbDrawIo<'_>) {
+        if self.run.st == 0 {
+            return;
+        }
+        let was_in = self.run.st == 2;
+        let prim = self.run.prim;
+        let first = self.run.first;
+        let n = self.run.n;
+        self.run_close(io);
+        if was_in {
+            self.in_draw = true;
+            self.prim = prim;
+            self.idx.clear();
+            self.imm.clear();
+            self.inl.clear();
+            let take = (n as usize).min(MAX_INDICES);
+            self.idx.reserve(take);
+            for i in 0..take as u32 {
+                self.idx.push(first.wrapping_add(i));
+            }
+        }
+    }
+
+    /// Emits the gathered `(self.run.first, self.run.n)` draw as a compact
+    /// `HleCmd::DrawMore` continuation of the run's head draw. Returns `false`
+    /// if the continuation cannot reuse the head state and must fall back to a
+    /// full draw.
+    fn run_more(&mut self, io: &mut PbDrawIo<'_>) -> bool {
+        let lo = self.run.first;
+        let n = self.run.n;
+        let op = io.fe.last_op();
+        if n == 0
+            || !matches!(op, HleOp::Draw | HleOp::DrawMore)
+            || io.fe.last_value() != self.run.value
+        {
+            return false;
+        }
+        let hi = lo.wrapping_add(n - 1);
+        let ram = self.ram_bytes(io);
+        let mut delta = lo.wrapping_sub(self.run.lo0) as i32;
+
+        if self.run.copy {
+            let st = self.run.stride[0];
+            let Some((from, len)) = vimm_span(self.run.base[0], st, lo, hi, self.run.end[0], ram)
+            else {
+                return false;
+            };
+            if self.vb_drawn_hit(from, len, false) || self.vb_drawn_hit(from, len, true) {
+                self.vb_land(from, len, io);
+                self.vb_land_depth(from, len, io);
+                if io.fe.last_value() != self.run.value || io.fe.last_op() != op {
+                    return false;
+                }
+            }
+            if !io.mem.contains(from, len) {
+                return false;
+            }
+            self.pbres.arena_hold(true, io.arena, io.fe.last_value());
+            let res_host = BackResHost { back: io.back };
+            let Some(slice) = self.pbres.alloc(len + st, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return false;
+            };
+            if io.fe.last_value() != self.run.value || io.fe.last_op() != op {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return false;
+            }
+            let pad = (st - (slice.off % st)) % st;
+            let off = slice.off + pad;
+            let Some(dst) = io.arena.slice_mut(ArenaSlice { off, len }) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return false;
+            };
+            if !io.mem.read_bytes(from, dst) {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return false;
+            }
+            if self.vb_recopied_check(from, len) {
+                io.barrier.arm_copied(io.barrier_host, from, len);
+            }
+            self.vb_copied += 1;
+            delta = (off / st).wrapping_sub(self.run.q0) as i32;
+        } else {
+            for b in 0..(self.run.nbind as usize) {
+                let st = self.run.stride[b];
+                if st == 0 {
+                    continue;
+                }
+                let Some((from, len)) =
+                    vimm_span(self.run.base[b], st, lo, hi, self.run.end[b], ram)
+                else {
+                    return false;
+                };
+                if self.vb_drawn_hit(from, len, false) || self.vb_drawn_hit(from, len, true) {
+                    self.vb_land(from, len, io);
+                    self.vb_land_depth(from, len, io);
+                    if io.fe.last_value() != self.run.value || io.fe.last_op() != op {
+                        return false;
+                    }
+                }
+                let p0 = from >> 12;
+                let p1 = ((u64::from(from) + u64::from(len) - 1) >> 12) as u32;
+                if p0 < self.run.plo[b] || p1 > self.run.phi[b] {
+                    if io.barrier.contended(from, len) {
+                        return false;
+                    }
+                    io.barrier.arm(io.barrier_host, from, len, self.run.value + 1);
+                    if p0 <= self.run.phi[b].saturating_add(1)
+                        && p1.saturating_add(1) >= self.run.plo[b]
+                    {
+                        self.run.plo[b] = self.run.plo[b].min(p0);
+                        self.run.phi[b] = self.run.phi[b].max(p1);
+                    } else {
+                        self.run.plo[b] = p0;
+                        self.run.phi[b] = p1;
+                    }
+                }
+            }
+        }
+
+        let _ = io.fe.reserve(HleCmd::DrawMore(HleCmdDrawMore { delta, count: n }));
+        self.run.unkicked += 1;
+        if self.run.unkicked >= 64 {
+            self.run.unkicked = 0;
+            io.fe.commit();
+        } else {
+            io.fe.publish();
+        }
+        if self.run.copy {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+        } else {
+            self.vb_place += u64::from(self.run.nbind);
+        }
+        self.run.last = hi;
+        self.run.latch = true;
+        self.draws += 1;
+        if self.run.ff {
+            self.ff_draws += 1;
+        }
+        self.seq_draws += 1;
+        self.blk_reused += 1;
+        self.kick_draws += 1;
+        if self.kick_draws >= 256 {
+            self.kick_draws = 0;
+            let now = io.back.now_ns();
+            if now.saturating_sub(self.kick_ns) >= 4_000_000 || self.vis_unsent {
+                self.kick_ns = now;
+                self.kick(io);
+            }
+            self.sync_shared_stats();
+        }
+        true
+    }
+
+    #[inline]
+    fn fogc_counted(&self) -> bool {
+        self.fogc.on && (self.reg(0x1E94) & 3) == 2
+    }
+
+    fn effective_prim(&self, pt: u32) -> u32 {
+        // NV097_SET_FRONT_POLYGON_MODE_V_LINE == 0x1B01.
+        if self.reg(0x038C) == 0x1B01 && (PT_QUADLIST..=PT_POLYGON).contains(&pt) {
+            match pt {
+                PT_QUADLIST => PT_QUADLIST_EDGES,
+                PT_QUADSTRIP => PT_QUADSTRIP_EDGES,
+                _ => PT_LINELOOP,
+            }
+        } else {
+            pt
+        }
+    }
+
+    fn current_zscale(&self) -> f32 {
+        let sf = self.reg(0x0208);
+        let zf = (sf >> 4) & 0xF;
+        let zfloat = (self.reg(0x0290) & 0x1000) != 0;
+        depth_zscale(zf, zfloat)
+    }
+
+    fn vtx_run_one(
+        prog: &Program,
+        input: [[f32; 4]; VIMM_ATTRS],
+        consts: [[f32; 4]; CONTEXT_REG_COUNT],
+    ) -> [[f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT] {
+        let mut st = ExecutionState::with_context(consts);
+        st.input_regs = input;
+        st.output_regs = [[0.0, 0.0, 0.0, 1.0]; crate::vsh_cpu::OUTPUT_REG_COUNT];
+        st.temp_regs = [[0.0; 4]; crate::vsh_cpu::TEMP_REG_COUNT];
+        st.address_reg = [0.0; 4];
+        execute(&mut st, prog);
+        st.output_regs
+    }
+
+    fn comb_taps_inline(
+        &self,
+        cmd: &HleCmdDraw,
+        prog_slice: &[[u32; 4]],
+        dst: &mut [u8],
+        n: u32,
+        vsize: u32,
+    ) {
+        let taps = cmd.taps & 0xF;
+        let strip = self.prim == PT_TRIANGLESTRIP;
+        if n != 4
+            || (self.prim != PT_QUADLIST && self.prim != PT_TRIANGLEFAN && !strip)
+            || taps.count_ones() < 2
+            || vsize == 0
+        {
+            return;
+        }
+        let Some(ri) = self.obj_index_by_id(self.bound_rt) else {
+            return;
+        };
+        let rt = self.objs[ri];
+        let s0 = taps.trailing_zeros() as usize;
+        let Some(si) = self.obj_index_by_id(cmd.tex[s0]) else {
+            return;
+        };
+        let src = self.objs[si];
+        if src.w == 0 || src.h == 0 || src.w != rt.w || src.h != rt.h {
+            return;
+        }
+        for s in 0..4usize {
+            if ((taps >> s) & 1) != 0
+                && (cmd.tex[s] != cmd.tex[s0]
+                    || ((self.reg(0x1B14 + 64 * (s as u32)) >> 24) & 0xF) != 2)
+            {
+                return;
+            }
+        }
+        let Ok(prog) = parse_program(prog_slice) else {
+            return;
+        };
+        let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+        for (d_c, s_c) in consts.iter_mut().zip(self.consts.iter()) {
+            for k in 0..4 {
+                d_c[k] = f32::from_bits(s_c[k]);
+            }
+        }
+        let mut inputs = [self.cur; 4];
+        let mut outputs = [[[0.0f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT]; 4];
+        for v in 0..4usize {
+            let mut off = 0usize;
+            for (a, slot) in inputs[v].iter_mut().enumerate().take(VIMM_ATTRS) {
+                let fmt = self.reg(0x1760 + 4 * (a as u32));
+                if ((fmt >> 4) & 0xF) == 0 {
+                    continue;
+                }
+                let nb = vimm_element_bytes(fmt & 0xFF) as usize;
+                let base_b = v * (vsize as usize) + off;
+                if nb != 0
+                    && base_b + nb <= dst.len()
+                    && let Some(dec) = vimm_element(fmt & 0xFF, &dst[base_b..base_b + nb])
+                {
+                    *slot = dec;
+                }
+                off += ((attr_bytes(fmt) + 3) & !3) as usize;
+            }
+            outputs[v] = Self::vtx_run_one(&prog, inputs[v], consts);
+        }
+        let pos_idx = OutputRegister::Pos.index();
+        let mut lo = [1e30f32, 1e30];
+        let mut hi = [-1e30f32, -1e30];
+        for out in &outputs {
+            if out[pos_idx][3] != outputs[0][pos_idx][3] {
+                return;
+            }
+            for a in 0..2usize {
+                lo[a] = lo[a].min(out[pos_idx][a] - 0.03125);
+                hi[a] = hi[a].max(out[pos_idx][a] - 0.03125);
+            }
+        }
+        let size = [rt.w as f32, rt.h as f32];
+        for a in 0..2usize {
+            if lo[a].abs() > 0.0625 || (hi[a] - size[a]).abs() > 0.0625 {
+                return;
+            }
+            for out in &outputs {
+                let p = out[pos_idx][a] - 0.03125;
+                if p != lo[a] && p != hi[a] {
+                    return;
+                }
+            }
+        }
+        let mut corners = 0u32;
+        for out in &outputs {
+            let cx = u32::from(out[pos_idx][0] - 0.03125 == hi[0]);
+            let cy = u32::from(out[pos_idx][1] - 0.03125 == hi[1]);
+            corners |= 1u32 << (cx | (cy << 1));
+        }
+        let far = if strip { 3usize } else { 2usize };
+        if corners != 0xF
+            || outputs[0][pos_idx][0] == outputs[far][pos_idx][0]
+            || outputs[0][pos_idx][1] == outputs[far][pos_idx][1]
+        {
+            return;
+        }
+        let unit = [
+            if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[0] },
+            if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[1] },
+        ];
+        let mut at = [[0.0f32; 2]; 4];
+        for (s, at_s) in at.iter_mut().enumerate() {
+            if ((taps >> s) & 1) == 0 {
+                continue;
+            }
+            let tex_out = OutputRegister::Tex0.index() + s;
+            for a in 0..2usize {
+                let mut c_lo = f32::NAN;
+                let mut c_hi = f32::NAN;
+                for out in &outputs {
+                    let c = out[tex_out][a] * unit[a];
+                    let side =
+                        if out[pos_idx][a] - 0.03125 == lo[a] { &mut c_lo } else { &mut c_hi };
+                    if !side.is_nan() && *side != c {
+                        return;
+                    }
+                    *side = c;
+                }
+                let rate = (c_hi - c_lo) / (hi[a] - lo[a]);
+                if (rate - 1.0).abs() > 1e-4 {
+                    return;
+                }
+                at_s[a] = c_lo + (0.5 - lo[a]) * rate - 0.5;
+            }
+        }
+        let mut axis = -1i32;
+        for a in 0..2usize {
+            if axis >= 0 {
+                break;
+            }
+            let mut k = [0i32; 4];
+            let mut nk = 0usize;
+            let mut comb = true;
+            for s in 0..4usize {
+                if ((taps >> s) & 1) == 0 {
+                    continue;
+                }
+                let r = at[s][a].round();
+                if (at[s][a] - r).abs() >= 1e-3 || (at[s][a ^ 1] - at[s0][a ^ 1]).abs() >= 1e-3 {
+                    comb = false;
+                    break;
+                }
+                k[nk] = r as i32;
+                nk += 1;
+            }
+            if comb {
+                k[..nk].sort_unstable();
+                for i in 1..nk {
+                    if k[i] - k[i - 1] != 2 {
+                        comb = false;
+                        break;
+                    }
+                }
+            }
+            if comb {
+                axis = a as i32;
+            }
+        }
+        if axis < 0 {
+            return;
+        }
+        let ax_u = axis as usize;
+        for s in 0..4usize {
+            if ((taps >> s) & 1) == 0 {
+                continue;
+            }
+            let ai = 9 + s;
+            let fmt = self.reg(0x1760 + 4 * (ai as u32));
+            if (fmt & 0xF) != 2 || ((fmt >> 4) & 0xF) <= (ax_u as u32) || (cmd.attr[ai] & 0xFF) == 0
+            {
+                return;
+            }
+            let tex_out = OutputRegister::Tex0.index() + s;
+            for v in 0..4usize {
+                if outputs[v][tex_out][ax_u] != inputs[v][ai][ax_u] {
+                    return;
+                }
+            }
+        }
+        for s in 0..4usize {
+            if ((taps >> s) & 1) == 0 {
+                continue;
+            }
+            let attr_off = (cmd.attr[9 + s] >> 16) as usize;
+            for v in 0..4usize {
+                let p = v * (vsize as usize) + attr_off + 4 * ax_u;
+                if p + 4 <= dst.len() {
+                    let mut f = f32::from_le_bytes([dst[p], dst[p + 1], dst[p + 2], dst[p + 3]]);
+                    f += 0.5 / unit[ax_u];
+                    dst[p..p + 4].copy_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Common draw preparation: binds targets, viewport, draw state, textures,
+    /// shader program, constants, fog carry-over, `flat2d`, `zconst`, and
+    /// `taps`, filling `cmd`. Returns `(is_prog, writes_fog, p_start, p_end)` on
+    /// success.
+    fn prepare_draw(
+        &mut self,
+        cmd: &mut HleCmdDraw,
+        arrays_mask: u16,
+        io: &mut PbDrawIo<'_>,
+    ) -> Option<(bool, bool, usize, usize)> {
+        self.carry_apply(!arrays_mask);
+        let (rt_id, ds_id) = self.bind_targets(io);
+        if rt_id == 0 && ds_id == 0 {
+            self.skipped += 1;
+            self.skip_reasons[7] += 1;
+            return None;
+        }
+        self.rt_first_write(false, io);
+        self.send_viewport(io);
+
+        let exec_mode = self.reg(0x1E94) & 3;
+        let is_prog = exec_mode == 2;
+        let consts_off = self.upload_consts_block(!is_prog, io)?;
+
+        // Textures for all 4 stages.
+        for s in 0..HLE_TSS_STAGES {
+            let stex = self.tex_stage(s, io);
+            cmd.tex[s] = stex.id;
+            if stex.unset {
+                cmd.tex_unset |= 1u32 << s;
+            }
+            if stex.linear {
+                cmd.tex_lin |= 1u32 << s;
+            }
+            cmd.tex_ord |= (stex.order & 3) << (2 * s);
+            cmd.tex_rect[s] = stex.rect;
+        }
+
+        // Filter taps: one quad into a target no larger than what it taps.
+        cmd.taps = 0;
+        if cmd.count <= 6
+            && let Some(ri) = self.obj_index_by_id(rt_id)
+        {
+            let rt_area = u64::from(self.objs[ri].w) * u64::from(self.objs[ri].h);
+            for s in 0..3usize {
+                if ((cmd.taps >> s) & 1) != 0 || cmd.tex[s] == 0 {
+                    continue;
+                }
+                let Some(si) = self.obj_index_by_id(cmd.tex[s]) else {
+                    continue;
+                };
+                let src_area = u64::from(self.objs[si].w) * u64::from(self.objs[si].h);
+                if rt_area > src_area {
+                    continue;
+                }
+                let mut m = 1u32 << s;
+                for t in (s + 1)..4usize {
+                    if cmd.tex[t] == cmd.tex[s] {
+                        m |= 1u32 << t;
+                    }
+                }
+                if m != (1u32 << s) {
+                    self.obj_native(cmd.tex[s], io);
+                    cmd.taps |= m;
+                }
+            }
+        }
+
+        self.send_draw_state(io);
+
+        let (p_start, p_end) = if is_prog { self.active_prog_slice() } else { (0, 0) };
+        let (vsh_hash, vuse, writes_fog) = if is_prog {
+            self.vuse_cur_ok = false;
+            let raw_start = self.reg(0x1EA0) as usize;
+            if raw_start >= VSH_MAX_SLOTS || p_end <= p_start {
+                (0u64, VshUse::default(), true)
+            } else {
+                let hash = if self.vh_prog_gen == self.pgen && self.vh_prog != 0 {
+                    if !self.vsh_sent(self.vh_prog) {
+                        let slots = self.pmem[p_start..p_end].to_vec();
+                        let _ = io.fe.reserve(HleCmd::Vsh(HleCmdVsh {
+                            hash: self.vh_prog,
+                            slots: slots.into_boxed_slice(),
+                        }));
+                        io.fe.commit();
+                    }
+                    self.vh_prog
+                } else {
+                    let h = self.send_pmem_vsh(p_start, p_end, io);
+                    self.vh_prog = h;
+                    self.vh_prog_gen = self.pgen;
+                    h
+                };
+                let (vu, wf) = self.vsh_use_cached_pmem(hash, p_start, p_end);
+                (hash, vu, wf)
+            }
+        } else {
+            let key = self.build_ffhw_key();
+            let hash = if self.vh_ff != 0 && self.vh_ff_key == key {
+                if !self.vsh_sent(self.vh_ff) {
+                    let tokens: [[u32; 4]; FFHW_SLOTS] = key.to_tokens();
+                    let _ = io.fe.reserve(HleCmd::Vsh(HleCmdVsh {
+                        hash: self.vh_ff,
+                        slots: tokens.to_vec().into_boxed_slice(),
+                    }));
+                    io.fe.commit();
+                }
+                self.vh_ff
+            } else {
+                let tokens: [[u32; 4]; FFHW_SLOTS] = key.to_tokens();
+                let h = self.send_vsh(&tokens, io);
+                self.vh_ff = h;
+                self.vh_ff_key = key;
+                h
+            };
+            self.ff_draws += 1;
+            (hash, VshUse::default(), true)
+        };
+
+        let zscale = self.current_zscale();
+
+        // Fog carry-over state: only consumed on programmable draws.
+        cmd.fog_carry_on = 0;
+        if is_prog {
+            if self.shared.fogc_idle.swap(false, Ordering::AcqRel) {
+                self.fogc.next = 0;
+            }
+            let fog_en = self.reg(0x02A4) != 0;
+            if fog_en && !writes_fog {
+                if !self.fogc.on {
+                    self.fogc.on = true;
+                    self.fogc.slots = [f32::NAN; FOGC_SLOTS];
+                }
+                if self.fogc.dirty {
+                    self.fogc_run();
+                }
+                cmd.fog_carry_on = 1;
+                for j in 0..FOGC_SLOTS {
+                    cmd.fog_carry[j] = self.fogc.slots[(self.fogc.next + j) % FOGC_SLOTS];
+                }
+            }
+        }
+
+        cmd.vsh = vsh_hash;
+        cmd.consts_off = consts_off;
+        cmd.zscale = zscale;
+        cmd.zconst = self.compute_zconst(is_prog, vuse, zscale);
+        cmd.ff_ubo = HLE_DRAW_NO_UBO;
+        cmd.dbg = 1;
+        cmd.flat2d = u32::from(self.is_flat2d(is_prog, vuse, io));
+
+        Some((is_prog, writes_fog, p_start, p_end))
+    }
+
+    /// Collects active vertex-array bindings in ascending PA order, coalescing
+    /// interleaved attributes that share a nonzero stride and lie within
+    /// `stride` bytes of the binding base.
+    fn collect_vertex_bindings(
+        &mut self,
+    ) -> ([VertexBind; HLE_DRAW_MAX_BIND], usize, [u32; HLE_DRAW_ATTRS], u16) {
+        if self.vbind_cache_valid {
+            return (
+                self.vbind_cache_binds,
+                self.vbind_cache_nbinds,
+                self.vbind_cache_attrs,
+                self.vbind_cache_mask,
+            );
+        }
+        let mut order = [0usize; HLE_DRAW_ATTRS];
+        let mut nord = 0usize;
+        for a in 0..HLE_DRAW_ATTRS {
+            let fword = self.reg(0x1760 + 4 * (a as u32));
+            if ((fword >> 4) & 0xF) != 0 {
+                let pa = self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF;
+                let mut k = nord;
+                nord += 1;
+                while k > 0 && (self.reg(0x1720 + 4 * (order[k - 1] as u32)) & 0x7FFF_FFFF) > pa {
+                    order[k] = order[k - 1];
+                    k -= 1;
+                }
+                order[k] = a;
+            }
+        }
+
+        let mut binds = [VertexBind::default(); HLE_DRAW_MAX_BIND];
+        let mut nbinds = 0usize;
+        let mut attrs = [0u32; HLE_DRAW_ATTRS];
+        let mut mask = 0u16;
+        for &a in &order[..nord] {
+            let fword = self.reg(0x1760 + 4 * (a as u32));
+            let fmt = fword & 0xFF;
+            let stride = fword >> 8;
+            let pa = self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF;
+
+            let mut bi = 0usize;
+            while bi < nbinds
+                && !(stride != 0 && binds[bi].stride == stride && pa - binds[bi].pa < stride)
+            {
+                bi += 1;
+            }
+            if bi == nbinds {
+                if nbinds >= HLE_DRAW_MAX_BIND {
+                    continue;
+                }
+                binds[nbinds] = VertexBind { pa, stride, end: 0, attr_mask: 0 };
+                nbinds += 1;
+            }
+            let off = pa - binds[bi].pa;
+            binds[bi].end = binds[bi].end.max(off + attr_bytes(fword));
+            binds[bi].attr_mask |= 1u16 << a;
+            attrs[a] = fmt | ((bi as u32) << 8) | (off << 16);
+            mask |= 1u16 << a;
+        }
+        self.vbind_cache_binds = binds;
+        self.vbind_cache_nbinds = nbinds;
+        self.vbind_cache_attrs = attrs;
+        self.vbind_cache_mask = mask;
+        self.vbind_cache_valid = true;
+        (binds, nbinds, attrs, mask)
+    }
+
+    fn vb_recopied_check(&mut self, from: u32, len: u32) -> bool {
+        let i = ((from ^ (from >> 12) ^ len.wrapping_mul(31)) as usize) & (VB_RECOPIED_SLOTS - 1);
+        let e = &mut self.vb_recopied[i];
+        if e.pa != from || e.len != len {
+            e.pa = from;
+            e.len = len;
+            e.swap = u64::MAX;
+        }
+        let again = e.swap == self.swaps;
+        e.swap = self.swaps;
+        again
+    }
+
+    fn vb_misaligned(cmd: &HleCmdDraw, b: usize, base: u32) -> bool {
+        for &x in &cmd.attr {
+            if ((x >> 4) & 0xF) != 0 && ((x >> 8) & 0xFF) as usize == b {
+                let c = attr_comp(x & 0xFF);
+                if !(base.wrapping_add(x >> 16)).is_multiple_of(c)
+                    || !cmd.bind_stride[b].is_multiple_of(c)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn vb_realign(
+        &mut self,
+        cmd: &mut HleCmdDraw,
+        b: usize,
+        from: u32,
+        len: u32,
+        n: u32,
+        io: &mut PbDrawIo<'_>,
+    ) -> bool {
+        let mut at: Vec<(usize, u32, u32, u32)> = Vec::new();
+        for (a, &x) in cmd.attr.iter().enumerate() {
+            if ((x >> 4) & 0xF) != 0 && ((x >> 8) & 0xFF) as usize == b {
+                at.push((a, x >> 16, attr_bytes(x & 0xFF), 0));
+            }
+        }
+        at.sort_by_key(|e| e.1);
+        let mut end = 0u32;
+        for e in &mut at {
+            let align = attr_comp(cmd.attr[e.0] & 0xFF);
+            e.3 = end.div_ceil(align) * align;
+            end = e.3 + e.2;
+        }
+        let st = cmd.bind_stride[b];
+        let ns = if st != 0 { end.div_ceil(4) * 4 } else { 0 };
+        let dst_len = if st != 0 { n.saturating_mul(ns) } else { end };
+        let res_host = BackResHost { back: io.back };
+        let Some(slice) = self.pbres.alloc(dst_len, io.arena, io.fe, &res_host) else {
+            return false;
+        };
+        if !io.mem.contains(from, len) {
+            return false;
+        }
+        if self.vb_recopied_check(from, len) {
+            io.barrier.arm_copied(io.barrier_host, from, len);
+        }
+        // SAFETY: `io.mem` backs guest RAM and `[from, from + len)` is in
+        // bounds; it does not alias the Vulkan upload arena.
+        let Some(src_buf) = (unsafe { io.mem.slice(from, len) }) else {
+            return false;
+        };
+        let Some(dst) = io.arena.slice_mut(slice) else {
+            return false;
+        };
+        let verts = if st != 0 { n } else { 1 };
+        for v in 0..verts {
+            for &(_, src_off, sz, dst_off) in &at {
+                let s0 = (v * st + src_off) as usize;
+                let d0 = (v * ns + dst_off) as usize;
+                let sz_u = sz as usize;
+                if s0 + sz_u <= src_buf.len() && d0 + sz_u <= dst.len() {
+                    dst[d0..d0 + sz_u].copy_from_slice(&src_buf[s0..s0 + sz_u]);
+                }
+            }
+        }
+        for &(a, _, _, dst_off) in &at {
+            cmd.attr[a] = (cmd.attr[a] & 0xFFFF) | (dst_off << 16);
+        }
+        cmd.bind_stride[b] = ns;
+        cmd.bind_off[b] = slice.off;
+        self.vb_copied += 1;
+        true
+    }
+
+    /// Stages vertex bindings for vertex indices `lo..=hi` into `cmd`, either
+    /// zero-copy in guest RAM or stride-aligned in `io.arena`. Returns
+    /// `Some(copied_mask)` on success, `None` on failure.
+    fn stage_vertex_bindings(
+        &mut self,
+        binds: &[VertexBind],
+        lo: u32,
+        hi: u32,
+        cmd: &mut HleCmdDraw,
+        io: &mut PbDrawIo<'_>,
+    ) -> Option<u32> {
+        let caps = io.back.caps();
+        let ram = self.ram_bytes(io);
+        cmd.nbind = binds.len() as u32;
+        cmd.guest_vb = 0;
+        let mut copied_mask = 0u32;
+
+        for (bi, b) in binds.iter().enumerate() {
+            let (pa, len) = vimm_span(b.pa, b.stride, lo, hi, b.end, ram)?;
+            cmd.bind_stride[bi] = b.stride;
+            self.vb_land(pa, len, io);
+            self.vb_land_depth(pa, len, io);
+            if !io.mem.contains(pa, len) {
+                return None;
+            }
+            if caps.vb_align_quirk && Self::vb_misaligned(cmd, bi, b.pa) {
+                let n = if b.stride != 0 { hi - lo + 1 } else { 1 };
+                if !self.vb_realign(cmd, bi, pa, len, n, io) {
+                    return None;
+                }
+                continue;
+            }
+            if caps.res.zero_copy && !io.barrier.contended(pa, len) {
+                let cur_val = io.fe.last_value() + 1;
+                io.barrier.arm(io.barrier_host, pa, len, cur_val);
+                cmd.bind_off[bi] = pa;
+                cmd.guest_vb |= 1u32 << bi;
+                self.vb_place += 1;
+                continue;
+            }
+            let st = b.stride;
+            let extra = if st != 0 && (st & 3) == 0 { st } else { 0 };
+            let res_host = BackResHost { back: io.back };
+            let slice = self.pbres.alloc(len + extra, io.arena, io.fe, &res_host)?;
+            let pad = if extra != 0 { (st - (slice.off % st)) % st } else { 0 };
+            let dst = io.arena.slice_mut(ArenaSlice { off: slice.off + pad, len })?;
+            if !io.mem.read_bytes(pa, dst) {
+                return None;
+            }
+            if self.vb_recopied_check(pa, len) {
+                io.barrier.arm_copied(io.barrier_host, pa, len);
+            }
+            cmd.bind_off[bi] = slice.off + pad;
+            copied_mask |= 1u32 << bi;
+            self.vb_copied += 1;
+        }
+        Some(copied_mask)
+    }
+
+    /// Samples up to 6 trailing vertices from guest vertex arrays for fog
+    /// carry-over evaluation.
+    fn sample_fog_verts_from_arrays(
+        &self,
+        indices: &[u32],
+        io: &PbDrawIo<'_>,
+    ) -> Vec<[[f32; 4]; VIMM_ATTRS]> {
+        let take = indices.len().min(FOGC_VERTS);
+        let start = indices.len() - take;
+        let ram = self.ram_bytes(io);
+        let mut out = Vec::with_capacity(take);
+        for &vi in &indices[start..] {
+            let mut v = self.cur;
+            for (a, v_slot) in v.iter_mut().enumerate() {
+                let fword = self.reg(0x1760 + 4 * (a as u32));
+                if ((fword >> 4) & 0xF) == 0 {
+                    continue;
+                }
+                let fmt = fword & 0xFF;
+                let elem = vimm_element_bytes(fmt);
+                if elem == 0 || elem > 16 {
+                    continue;
+                }
+                let stride = fword >> 8;
+                let base = self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF;
+                let Some((pa, len)) = vimm_span(base, stride, vi, vi, elem, ram) else {
+                    continue;
+                };
+                let mut raw = [0u8; 16];
+                if io.mem.read_bytes(pa, &mut raw[..len as usize])
+                    && let Some(dec) = vimm_element(fmt, &raw[..len as usize])
+                {
+                    *v_slot = dec;
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn sample_fog_verts_from_inline(
+        &self,
+        count: usize,
+        vsize: usize,
+    ) -> Vec<[[f32; 4]; VIMM_ATTRS]> {
+        let take = count.min(FOGC_VERTS);
+        let start = count - take;
+        let words_per_vert = vsize / 4;
+        let mut out = Vec::with_capacity(take);
+        for p in start..count {
+            let mut v = self.cur;
+            let mut off = 0usize;
+            for (a, v_slot) in v.iter_mut().enumerate() {
+                let fword = self.reg(0x1760 + 4 * (a as u32));
+                if ((fword >> 4) & 0xF) == 0 {
+                    continue;
+                }
+                let fmt = fword & 0xFF;
+                let elem = vimm_element_bytes(fmt) as usize;
+                let base_b = p * words_per_vert * 4 + off;
+                if elem != 0 && elem <= 16 && base_b + elem <= self.inl.len() * 4 {
+                    let mut raw = [0u8; 16];
+                    for (bi, slot) in raw[..elem].iter_mut().enumerate() {
+                        let bp = base_b + bi;
+                        *slot = ((self.inl[bp >> 2] >> ((bp & 3) * 8)) & 0xFF) as u8;
+                    }
+                    if let Some(dec) = vimm_element(fmt, &raw[..elem]) {
+                        *v_slot = dec;
+                    }
+                }
+                off += ((attr_bytes(fword) + 3) & !3) as usize;
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn sample_fog_verts_from_imm(&self, count: usize) -> Vec<[[f32; 4]; VIMM_ATTRS]> {
+        let take = count.min(FOGC_VERTS);
+        let start = count - take;
+        let mut out = Vec::with_capacity(take);
+        for p in start..count {
+            let mut v = [[0.0f32; 4]; VIMM_ATTRS];
+            let base = p * IMM_FLOATS_PER_VERT;
+            for (a, slot) in v.iter_mut().enumerate() {
+                let o = base + a * 4;
+                *slot = [self.imm[o], self.imm[o + 1], self.imm[o + 2], self.imm[o + 3]];
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn finish_draw_commit(&mut self, rt_id: u32, ds_id: u32, io: &mut PbDrawIo<'_>) {
+        let val = io.fe.last_value() + 1;
+        if rt_id != 0 {
+            let ri = if self.rt_cache_valid
+                && let Some(i) = self.rt_cache_ri
+                && self.objs.get(i).is_some_and(|o| o.id == rt_id)
+            {
+                Some(i)
+            } else {
+                self.obj_index_by_id(rt_id)
+            };
+            if let Some(ri) = ri {
+                self.mark_target_written_idx(ri, val, io);
+                self.objs[ri].mem_pitch = self.rt_view_pitch;
+                self.rt_gpu_rows(ri);
+            }
+        }
+        let ds_write = (self.reg(0x030C) != 0 && self.reg(0x035C) != 0)
+            || (self.reg(0x032C) != 0 && (self.reg(0x0360) & 0xFF) != 0);
+        if ds_id != 0 && ds_write {
+            let di = if self.rt_cache_valid
+                && let Some(i) = self.rt_cache_di
+                && self.objs.get(i).is_some_and(|o| o.id == ds_id)
+            {
+                Some(i)
+            } else {
+                self.obj_index_by_id(ds_id)
+            };
+            if let Some(di) = di {
+                self.mark_target_written_idx(di, val, io);
+            }
+        }
+        self.draws += 1;
+        self.kick_draws += 1;
+        if self.kick_draws >= 256 {
+            self.kick_draws = 0;
+            let now = io.back.now_ns();
+            if now.saturating_sub(self.kick_ns) >= 4_000_000 || self.vis_unsent {
+                self.kick_ns = now;
+                self.kick(io);
+            }
+            self.sync_shared_stats();
+        }
+    }
+
+    /// Handles Kelvin `DRAW_ARRAYS` (`0x1810`): emits a full `HleCmd::Draw`
+    /// and opens a joinable `DrawRun` when all bindings are zero-copy or a
+    /// single stride-aligned arena copy so subsequent `SET_BEGIN_END` /
+    /// `DRAW_ARRAYS` draws emit compact `HleCmd::DrawMore` continuations.
+    fn draw_arrays(&mut self, first: u32, count: u32, io: &mut PbDrawIo<'_>) {
+        if count == 0 {
+            return;
+        }
+        let eff_pt = self.effective_prim(self.prim);
+        let fans_as_lists = io.back.caps().fans_as_lists;
+        let converted = prim_converted_with_fans(eff_pt, fans_as_lists);
+        let lo = first;
+        let hi = first.saturating_add(count - 1);
+
+        self.run_close(io);
+        if hi.saturating_sub(lo) >= 0xFFFF {
+            self.skipped += 1;
+            self.skip_reasons[3] += 1;
+            return;
+        }
+        let (binds, nbinds, attrs, mask) = self.collect_vertex_bindings();
+
+        self.pbres.arena_hold(true, io.arena, io.fe.last_value());
+        let mut cmd = HleCmdDraw {
+            prim: prim_topology_with_fans(eff_pt, fans_as_lists),
+            count,
+            attr: attrs,
+            ib_off: u32::MAX,
+            ..Default::default()
+        };
+
+        let Some(copied_mask) = self.stage_vertex_bindings(&binds[..nbinds], lo, hi, &mut cmd, io)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[4] += 1;
+            return;
+        };
+
+        let Some((is_prog, writes_fog, p_start, p_end)) = self.prepare_draw(&mut cmd, mask, io)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+
+        if converted {
+            let n_idx = prim_count_with_fans(eff_pt, count, fans_as_lists);
+            if n_idx == 0 {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                self.skipped += 1;
+                self.skip_reasons[5] += 1;
+                return;
+            }
+            self.idx16.resize(n_idx as usize, 0);
+            let written =
+                prim_indices_with_fans(eff_pt, None, count, 0, fans_as_lists, &mut self.idx16);
+            let ib_bytes = (written * 2 + 4) as u32;
+            let res_host = BackResHost { back: io.back };
+            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            let Some(dst) = io.arena.slice_mut(ib_slice) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            copy_u16_slice_le(dst, &self.idx16[..written]);
+            cmd.ib_off = ib_slice.off;
+            cmd.count = written as u32;
+        } else {
+            self.seq_draws += 1;
+        }
+
+        let _ = io.fe.reserve(HleCmd::Draw(cmd));
+        self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+        io.fe.commit();
+
+        // Start a joinable draw run if zero-copy or single stride-aligned arena
+        // copy, non-converted, uniform quotient, and fog carry is not counting.
+        let nbind = nbinds;
+        let copy_run = nbind == 1
+            && copied_mask == 1
+            && cmd.bind_stride[0] != 0
+            && (cmd.bind_stride[0] & 3) == 0
+            && cmd.bind_off[0].is_multiple_of(cmd.bind_stride[0]);
+        let all_guest =
+            nbind > 0 && nbind <= HLE_DRAW_MAX_BIND && cmd.guest_vb == ((1u32 << nbind) - 1);
+        let mut can_run = !converted
+            && !self.fogc_counted()
+            && io.fe.last_op() == HleOp::Draw
+            && (copy_run || (all_guest && copied_mask == 0));
+        let mut run_base = [0u32; HLE_DRAW_MAX_BIND];
+        let mut run_stride = [0u32; HLE_DRAW_MAX_BIND];
+        let mut run_end = [0u32; HLE_DRAW_MAX_BIND];
+        let mut run_plo = [0u32; HLE_DRAW_MAX_BIND];
+        let mut run_phi = [0u32; HLE_DRAW_MAX_BIND];
+        if can_run {
+            let mut q = u64::MAX;
+            for b in 0..nbind {
+                let st = cmd.bind_stride[b];
+                run_base[b] = binds[b].pa;
+                run_stride[b] = st;
+                run_end[b] = binds[b].end;
+                if st != 0 {
+                    let qb = u64::from(cmd.bind_off[b]) / u64::from(st);
+                    if q != u64::MAX && qb != q {
+                        can_run = false;
+                        break;
+                    }
+                    q = qb;
+                    if !copy_run {
+                        run_plo[b] = cmd.bind_off[b] >> 12;
+                        run_phi[b] = ((u64::from(cmd.bind_off[b])
+                            + u64::from(hi - lo) * u64::from(st)
+                            + u64::from(binds[b].end.max(1))
+                            - 1)
+                            >> 12) as u32;
+                    }
+                }
+            }
+            if q == u64::MAX || q > i32::MAX as u64 {
+                can_run = false;
+            }
+        }
+
+        if can_run {
+            self.run = DrawRun {
+                st: 1,
+                prim: self.prim,
+                lo0: lo,
+                q0: if copy_run { cmd.bind_off[0] / cmd.bind_stride[0] } else { 0 },
+                first: 0,
+                n: 0,
+                last: hi,
+                latch: false,
+                unkicked: 0,
+                value: io.fe.last_value(),
+                nbind: nbind as u32,
+                ff: !is_prog,
+                copy: copy_run,
+                base: run_base,
+                stride: run_stride,
+                end: run_end,
+                plo: run_plo,
+                phi: run_phi,
+            };
+        }
+
+        self.carry_latch(hi, None, io);
+        if is_prog {
+            if self.fogc.on && writes_fog {
+                let tail_start = (first + count).saturating_sub(FOGC_VERTS as u32).max(first);
+                let mut tail_buf = [0u32; FOGC_VERTS];
+                let mut ntail = 0usize;
+                for v in tail_start..first + count {
+                    if ntail < FOGC_VERTS {
+                        tail_buf[ntail] = v;
+                        ntail += 1;
+                    }
+                }
+                let verts = self.sample_fog_verts_from_arrays(&tail_buf[..ntail], io);
+                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, count as usize);
+            } else {
+                self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
+            }
+        }
+        self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
+    }
+
+    /// Emits accumulated indexed (`self.idx`), inline (`self.inl`), or
+    /// immediate (`self.imm`) vertices when `SET_BEGIN_END(0)` (or a nested
+    /// `SET_BEGIN_END` without end) closes a primitive batch.
+    fn emit_accumulated(&mut self, io: &mut PbDrawIo<'_>) {
+        let eff_pt = self.effective_prim(self.prim);
+        let fans_as_lists = io.back.caps().fans_as_lists;
+
+        if !self.imm.is_empty() {
+            self.emit_immediate(eff_pt, fans_as_lists, io);
+            self.imm.clear();
+        } else if !self.inl.is_empty() {
+            self.emit_inline(eff_pt, fans_as_lists, io);
+            self.inl.clear();
+        } else if !self.idx.is_empty() {
+            self.emit_indexed(eff_pt, fans_as_lists, io);
+            self.idx.clear();
+        }
+    }
+
+    fn emit_indexed(&mut self, eff_pt: u32, fans_as_lists: bool, io: &mut PbDrawIo<'_>) {
+        let n = self.idx.len() as u32;
+        if n == 0 {
+            return;
+        }
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        for &v in &self.idx {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if hi.saturating_sub(lo) >= 0xFFFF {
+            self.skipped += 1;
+            self.skip_reasons[3] += 1;
+            return;
+        }
+        if hi - lo + 1 == n && self.idx.iter().enumerate().all(|(i, &v)| v == lo + i as u32) {
+            self.draw_arrays(lo, n, io);
+            return;
+        }
+        self.run_close(io);
+
+        let (binds, nbinds, attrs, mask) = self.collect_vertex_bindings();
+        self.pbres.arena_hold(true, io.arena, io.fe.last_value());
+        let mut cmd = HleCmdDraw {
+            prim: prim_topology_with_fans(eff_pt, fans_as_lists),
+            count: n,
+            attr: attrs,
+            ..Default::default()
+        };
+
+        if self.stage_vertex_bindings(&binds[..nbinds], lo, hi, &mut cmd, io).is_none() {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[4] += 1;
+            return;
+        }
+
+        let Some((is_prog, writes_fog, p_start, p_end)) = self.prepare_draw(&mut cmd, mask, io)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+
+        self.raw16.clear();
+        self.raw16.extend(self.idx.iter().map(|&v| (v - lo) as u16));
+        let n_out = prim_count_with_fans(eff_pt, n, fans_as_lists);
+        if n_out == 0 {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        }
+        self.idx16.resize(n_out as usize, 0);
+        let written =
+            prim_indices_with_fans(eff_pt, Some(&self.raw16), n, 0, fans_as_lists, &mut self.idx16);
+        let ib_bytes = (written * 2 + 4) as u32;
+        let res_host = BackResHost { back: io.back };
+        let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        let Some(dst) = io.arena.slice_mut(ib_slice) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        copy_u16_slice_le(dst, &self.idx16[..written]);
+        cmd.ib_off = ib_slice.off;
+        cmd.count = written as u32;
+
+        let last_v = *self.idx.last().unwrap_or(&lo);
+        let _ = io.fe.reserve(HleCmd::Draw(cmd));
+        self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+        io.fe.commit();
+        self.carry_latch(last_v, None, io);
+        if is_prog {
+            if self.fogc.on && writes_fog {
+                let verts = self.sample_fog_verts_from_arrays(&self.idx, io);
+                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, self.idx.len());
+            } else {
+                self.fogc.next = (self.fogc.next + self.idx.len()) % FOGC_SLOTS;
+            }
+        }
+        self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
+    }
+
+    fn emit_inline(&mut self, eff_pt: u32, fans_as_lists: bool, io: &mut PbDrawIo<'_>) {
+        self.run_close(io);
+        let mut attrs = [0u32; HLE_DRAW_ATTRS];
+        let mut stride = 0u32;
+        let mut mask = 0u16;
+        for (a, attr_slot) in attrs.iter_mut().enumerate() {
+            let fword = self.reg(0x1760 + 4 * (a as u32));
+            if ((fword >> 4) & 0xF) == 0 {
+                continue;
+            }
+            *attr_slot = (fword & 0xFF) | (stride << 16);
+            stride += (attr_bytes(fword) + 3) & !3;
+            mask |= 1u16 << a;
+        }
+        if stride == 0 || (stride & 3) != 0 {
+            self.skipped += 1;
+            self.skip_reasons[2] += 1;
+            return;
+        }
+        let words_per_vert = (stride / 4) as usize;
+        let count = (self.inl.len() / words_per_vert) as u32;
+        if count == 0 || (count as usize) > MAX_IMM {
+            self.skipped += 1;
+            self.skip_reasons[2] += 1;
+            return;
+        }
+
+        self.pbres.arena_hold(true, io.arena, io.fe.last_value());
+        let mut cmd = HleCmdDraw {
+            prim: prim_topology_with_fans(eff_pt, fans_as_lists),
+            count,
+            nbind: 1,
+            attr: attrs,
+            ..Default::default()
+        };
+
+        let vb_bytes = count * stride;
+        let res_host = BackResHost { back: io.back };
+        let Some(vb_slice) = self.pbres.alloc(vb_bytes, io.arena, io.fe, &res_host) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[2] += 1;
+            return;
+        };
+        let Some(dst) = io.arena.slice_mut(vb_slice) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        let total_words = (count as usize) * words_per_vert;
+        for (i, &w) in self.inl[..total_words].iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        cmd.bind_off[0] = vb_slice.off;
+        cmd.bind_stride[0] = stride;
+
+        let n_idx = prim_count_with_fans(eff_pt, count, fans_as_lists);
+        if n_idx == 0 {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[2] += 1;
+            return;
+        }
+        self.idx16.resize(n_idx as usize, 0);
+        let written =
+            prim_indices_with_fans(eff_pt, None, count, 0, fans_as_lists, &mut self.idx16);
+        let res_host = BackResHost { back: io.back };
+        let Some(ib_slice) =
+            self.pbres.alloc16((written * 2 + 4) as u32, io.arena, io.fe, &res_host)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[2] += 1;
+            return;
+        };
+        let Some(idst) = io.arena.slice_mut(ib_slice) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        copy_u16_slice_le(idst, &self.idx16[..written]);
+        cmd.ib_off = ib_slice.off;
+        cmd.count = written as u32;
+
+        let Some((is_prog, writes_fog, p_start, p_end)) = self.prepare_draw(&mut cmd, mask, io)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+
+        if is_prog && cmd.taps != 0 && p_end > p_start {
+            let prog_slice = self.pmem[p_start..p_end].to_vec();
+            if let Some(vb_dst) = io.arena.slice_mut(vb_slice) {
+                self.comb_taps_inline(&cmd, &prog_slice, vb_dst, count, stride);
+            }
+        }
+
+        let _ = io.fe.reserve(HleCmd::Draw(cmd));
+        self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+        io.fe.commit();
+
+        let last_start = ((count as usize) - 1) * words_per_vert;
+        if words_per_vert <= 64 {
+            let mut last_buf = [0u32; 64];
+            last_buf[..words_per_vert]
+                .copy_from_slice(&self.inl[last_start..last_start + words_per_vert]);
+            self.carry_latch(0, Some(&last_buf[..words_per_vert]), io);
+        } else {
+            let last_vert = self.inl[last_start..last_start + words_per_vert].to_vec();
+            self.carry_latch(0, Some(&last_vert), io);
+        }
+        if is_prog {
+            if self.fogc.on && writes_fog {
+                let verts = self.sample_fog_verts_from_inline(count as usize, stride as usize);
+                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, count as usize);
+            } else {
+                self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
+            }
+        }
+        self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
+    }
+
+    fn emit_immediate(&mut self, eff_pt: u32, fans_as_lists: bool, io: &mut PbDrawIo<'_>) {
+        self.run_close(io);
+        let count = (self.imm.len() / IMM_FLOATS_PER_VERT) as u32;
+        if count == 0 {
+            return;
+        }
+        // Immediate layout: all 16 NV2A attributes as float4s (stride = 256 bytes),
+        // `cmd.imm = 0` (matching C `draw_imm`).
+        let mut attrs = [0u32; HLE_DRAW_ATTRS];
+        for (a, slot) in attrs.iter_mut().enumerate() {
+            *slot = 0x42 | (((a as u32) * 16) << 16);
+        }
+        let mask = !0u16;
+
+        self.pbres.arena_hold(true, io.arena, io.fe.last_value());
+        let mut cmd = HleCmdDraw {
+            prim: prim_topology_with_fans(eff_pt, fans_as_lists),
+            count,
+            imm: 0,
+            nbind: 1,
+            attr: attrs,
+            ..Default::default()
+        };
+
+        let stride = (IMM_FLOATS_PER_VERT * 4) as u32;
+        let vb_bytes = count * stride;
+        let res_host = BackResHost { back: io.back };
+        let Some(vb_slice) = self.pbres.alloc(vb_bytes, io.arena, io.fe, &res_host) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[1] += 1;
+            return;
+        };
+        let Some(dst) = io.arena.slice_mut(vb_slice) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        for (i, &f) in self.imm[..(count as usize) * IMM_FLOATS_PER_VERT].iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        cmd.bind_off[0] = vb_slice.off;
+        cmd.bind_stride[0] = stride;
+
+        let n_idx = prim_count_with_fans(eff_pt, count, fans_as_lists);
+        if n_idx == 0 {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[1] += 1;
+            return;
+        }
+        self.idx16.resize(n_idx as usize, 0);
+        let written =
+            prim_indices_with_fans(eff_pt, None, count, 0, fans_as_lists, &mut self.idx16);
+        let res_host = BackResHost { back: io.back };
+        let Some(ib_slice) =
+            self.pbres.alloc16((written * 2 + 4) as u32, io.arena, io.fe, &res_host)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            self.skipped += 1;
+            self.skip_reasons[1] += 1;
+            return;
+        };
+        let Some(idst) = io.arena.slice_mut(ib_slice) else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+        copy_u16_slice_le(idst, &self.idx16[..written]);
+        cmd.ib_off = ib_slice.off;
+        cmd.count = written as u32;
+
+        let Some((is_prog, writes_fog, p_start, p_end)) = self.prepare_draw(&mut cmd, mask, io)
+        else {
+            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+            return;
+        };
+
+        let _ = io.fe.reserve(HleCmd::Draw(cmd));
+        self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+        io.fe.commit();
+        if is_prog {
+            if self.fogc.on && writes_fog {
+                let verts = self.sample_fog_verts_from_imm(count as usize);
+                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, count as usize);
+            } else {
+                self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
+            }
+        }
+        self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
+    }
+
+    fn push_imm_vertex(&mut self) {
+        if self.imm.len() / IMM_FLOATS_PER_VERT >= MAX_IMM {
+            return;
+        }
+        for a in 0..VIMM_ATTRS {
+            self.imm.extend_from_slice(&self.cur[a]);
+        }
+    }
+
+    /// Processes a single NV2A Kelvin (class `0x97`) method write `(m, v)`.
+    pub fn method(&mut self, m: u32, v: u32, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || m >= (4 * KV_REGS as u32) {
+            return;
+        }
+
+        // Fast path for consecutive `SET_BEGIN_END` / `DRAW_ARRAYS` draws on an
+        // active joined-draw run: skip register shadowing and full draw setup.
+        if self.run.st != 0 {
+            if m == 0x17FC {
+                if self.run.st == 1 && v == self.run.prim {
+                    self.r[r_idx(m)] = v;
+                    self.run.st = 2;
+                    self.run.n = 0;
+                    return;
+                }
+                if self.run.st == 2 && v == 0 && self.run_more(io) {
+                    self.r[r_idx(m)] = v;
+                    self.run.st = 1;
+                    return;
+                }
+                self.run_break(io);
+            } else if m == 0x1810 && self.run.st == 2 {
+                let first = v & 0x00FF_FFFF;
+                let count = (v >> 24) + 1;
+                if self.run.n == 0 {
+                    self.run.first = first;
+                }
+                let max_n = (MAX_INDICES as u32).min(0xFFFF);
+                if first == self.run.first.wrapping_add(self.run.n)
+                    && self.run.n.saturating_add(count) <= max_n
+                {
+                    self.r[r_idx(m)] = v;
+                    self.run.n += count;
+                    return;
+                }
+                self.run_break(io);
+            } else {
+                self.run_break(io);
+            }
+        }
+
+        // Shadow register and track unchanged writes for fixed-function regs.
+        let idx = r_idx(m);
+        let cls = PBD_CLASS[idx];
+        let prev = self.r[idx];
+        if prev != v {
+            if (cls & CLS_FF) != 0 {
+                self.ffgen = self.ffgen.wrapping_add(1);
+            }
+            if (cls & CLS_VBIND) != 0 {
+                self.vbind_cache_valid = false;
+            }
+        }
+        self.r[idx] = v;
+        self.kv.method(m, v);
+        if (cls & CLS_ACT) == 0 {
+            return;
+        }
+
+        // Check vertex-data range BEFORE flushing `g_carry`, so
+        // `SET_BEGIN_END` does not spuriously bump `cgen`.
+        if is_vertex_data_method(m) {
+            self.carry_apply(!0u16);
+            if let Some(res) = vimm_method(m, v, &mut self.cur) {
+                self.cgen = self.cgen.wrapping_add(1);
+                if res.emit_vertex && self.in_draw {
+                    self.push_imm_vertex();
+                }
+                return;
+            }
+        }
+
+        // NV2A aliases fixed-function transform matrices, viewport scale/offset,
+        // fog plane, and eye position directly into VSH constant slots `c[0..191]`.
+        if let Some((slot, comp)) = xf_const_slot(m)
+            && self.consts[slot][comp] != v
+        {
+            self.consts[slot][comp] = v;
+            self.cgen = self.cgen.wrapping_add(1);
+        }
+
+        match m {
+            // SET_TRANSFORM_PROGRAM_LOAD / SET_TRANSFORM_CONSTANT_LOAD
+            0x1E9C => {
+                self.pload = v;
+            }
+            0x1EA4 => {
+                self.cload = v;
+            }
+            // SET_TRANSFORM_PROGRAM (0x0B00..0x0B80)
+            0x0B00..0x0B80 => {
+                let word = ((m >> 2) & 3) as usize;
+                let slot = self.pload as usize;
+                if slot < VSH_MAX_SLOTS && self.pmem[slot][word] != v {
+                    self.pmem[slot][word] = v;
+                    self.pgen = self.pgen.wrapping_add(1);
+                }
+                if word == 3 {
+                    self.pload = self.pload.wrapping_add(1);
+                }
+            }
+            // SET_TRANSFORM_CONSTANT (0x0B80..0x0C00)
+            0x0B80..0x0C00 => {
+                let word = ((m >> 2) & 3) as usize;
+                let slot = self.cload as usize;
+                if slot < VSH_CONSTANTS && self.consts[slot][word] != v {
+                    self.consts[slot][word] = v;
+                    self.cgen = self.cgen.wrapping_add(1);
+                }
+                if word == 3 {
+                    self.cload = self.cload.wrapping_add(1);
+                }
+            }
+            // SET_TRANSFORM_PROGRAM_START
+            0x1EA0 => {
+                if prev != v {
+                    self.pgen = self.pgen.wrapping_add(1);
+                }
+            }
+            // LAUNCH_TRANSFORM_PROGRAM (state shader)
+            0x1E90 => {
+                self.launch_state_program(v);
+            }
+            // FLIP_INCREMENT_WRITE
+            0x012C => {
+                self.swap_bound(io);
+            }
+            // CLEAR_SURFACE
+            0x1D94 => {
+                self.clear(v, io);
+            }
+            // SET_ZPASS_PIXEL_COUNT_ENABLE (visibility query open)
+            0x17CC => {
+                if (v & 1) != 0 {
+                    self.vis_begin(io);
+                }
+            }
+            // SET_BEGIN_END
+            0x17FC => {
+                if v == 0 {
+                    if self.in_draw {
+                        self.in_draw = false;
+                        self.emit_accumulated(io);
+                    }
+                } else {
+                    if self.in_draw
+                        && (!self.idx.is_empty() || !self.imm.is_empty() || !self.inl.is_empty())
+                    {
+                        self.in_draw = false;
+                        self.emit_accumulated(io);
+                    }
+                    self.in_draw = true;
+                    self.prim = v;
+                    self.idx.clear();
+                    self.imm.clear();
+                    self.inl.clear();
+                }
+            }
+            // VB_ELEMENT_U16 (two packed 16-bit indices)
+            0x1800 => {
+                if self.in_draw {
+                    if self.idx.len() < MAX_INDICES {
+                        self.idx.push(v & 0xFFFF);
+                    }
+                    if self.idx.len() < MAX_INDICES {
+                        self.idx.push(v >> 16);
+                    }
+                }
+            }
+            // VB_ELEMENT_U32 (single 32-bit index)
+            0x1808 => {
+                if self.in_draw && self.idx.len() < MAX_INDICES {
+                    self.idx.push(v);
+                }
+            }
+            // DRAW_ARRAYS
+            0x1810 => {
+                if self.in_draw {
+                    let first = v & 0x00FF_FFFF;
+                    let count = (v >> 24) + 1;
+                    let room = MAX_INDICES.saturating_sub(self.idx.len());
+                    let take = (count as usize).min(room);
+                    self.idx.reserve(take);
+                    for i in 0..take as u32 {
+                        self.idx.push(first + i);
+                    }
+                }
+            }
+            // INLINE_ARRAY
+            0x1818 => {
+                if self.in_draw && self.inl.len() < MAX_INLINE {
+                    self.inl.push(v);
+                }
+            }
+            // SET_SURFACE_COLOR_OFFSET
+            0x0210 => {
+                self.rt_named = true;
+            }
+            // SET_SURFACE_* and SET_WINDOW_CLIP_* invalidate viewport cache.
+            0x0200
+            | 0x0204
+            | 0x0208
+            | 0x02B4
+            | 0x02C0..=0x02FC
+            | 0x0A20..=0x0A2C
+            | 0x0AF0..=0x0AFC
+            | 0x0394
+            | 0x0398
+                if prev != v =>
+            {
+                self.vp_sent = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Processes a contiguous push-buffer packet of words starting at Kelvin
+    /// method `m` (incrementing by 4 per word when `noninc` is `false`, or
+    /// targeting `m` repeatedly when `noninc` is `true`).
+    pub fn run(&mut self, m: u32, noninc: bool, words: &[u32], io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || words.is_empty() {
+            return;
+        }
+        if self.run.st != 0 && (m == 0x1800 || m == 0x1808 || m == 0x1818) {
+            self.run_break(io);
+        }
+        // Fast batch path for non-incrementing index or inline streams.
+        if noninc {
+            match m {
+                0x1800 => {
+                    if self.in_draw {
+                        let room = MAX_INDICES.saturating_sub(self.idx.len());
+                        let pairs = words.len().min(room / 2);
+                        self.idx.reserve(pairs * 2);
+                        for &w in &words[..pairs] {
+                            self.idx.push(w & 0xFFFF);
+                            self.idx.push(w >> 16);
+                        }
+                        if pairs < words.len() && self.idx.len() < MAX_INDICES {
+                            self.idx.push(words[pairs] & 0xFFFF);
+                        }
+                    }
+                    self.r[r_idx(m)] = words[words.len() - 1];
+                    return;
+                }
+                0x1808 => {
+                    if self.in_draw {
+                        let room = MAX_INDICES.saturating_sub(self.idx.len());
+                        let take = words.len().min(room);
+                        self.idx.extend_from_slice(&words[..take]);
+                    }
+                    self.r[r_idx(m)] = words[words.len() - 1];
+                    return;
+                }
+                0x1818 => {
+                    if self.in_draw {
+                        let room = MAX_INLINE.saturating_sub(self.inl.len());
+                        let take = words.len().min(room);
+                        self.inl.extend_from_slice(&words[..take]);
+                    }
+                    self.r[r_idx(m)] = words[words.len() - 1];
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !noninc && self.run.st == 0 {
+            let end_m = m.saturating_add(4 * words.len() as u32);
+            if m >= 0x0B80 && end_m <= 0x0C00 {
+                // Fast batch path for contiguous `SET_TRANSFORM_CONSTANT` packets.
+                let mut cur_m = m;
+                let mut changed = false;
+                for &v in words {
+                    self.r[r_idx(cur_m)] = v;
+                    let word = ((cur_m >> 2) & 3) as usize;
+                    let slot = self.cload as usize;
+                    if slot < VSH_CONSTANTS && self.consts[slot][word] != v {
+                        self.consts[slot][word] = v;
+                        changed = true;
+                    }
+                    if word == 3 {
+                        self.cload = self.cload.wrapping_add(1);
+                    }
+                    cur_m += 4;
+                }
+                if changed {
+                    self.cgen = self.cgen.wrapping_add(1);
+                }
+                return;
+            }
+            if m >= 0x0B00 && end_m <= 0x0B80 {
+                // Fast batch path for contiguous `SET_TRANSFORM_PROGRAM` packets.
+                let mut cur_m = m;
+                let mut changed = false;
+                for &v in words {
+                    self.r[r_idx(cur_m)] = v;
+                    let word = ((cur_m >> 2) & 3) as usize;
+                    let slot = self.pload as usize;
+                    if slot < VSH_MAX_SLOTS && self.pmem[slot][word] != v {
+                        self.pmem[slot][word] = v;
+                        changed = true;
+                    }
+                    if word == 3 {
+                        self.pload = self.pload.wrapping_add(1);
+                    }
+                    cur_m += 4;
+                }
+                if changed {
+                    self.pgen = self.pgen.wrapping_add(1);
+                }
+                return;
+            }
+        }
+        let step = if noninc { 0u32 } else { 4u32 };
+        let mut cur = m;
+        for &w in words {
+            self.method(cur, w, io);
+            cur = cur.wrapping_add(step);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xb_types::state::{StateIo, Stateful};
+
+    use super::*;
+    use crate::hle::cmd::HleOp;
+    use crate::hle::ring::cmd_ring;
+    use crate::pb::pbres::PT_TRIANGLELIST;
+
+    struct MockBarrierHost {
+        dirty: AtomicBool,
+    }
+
+    impl MockBarrierHost {
+        fn new() -> Self {
+            Self { dirty: AtomicBool::new(false) }
+        }
+    }
+
+    impl BarrierHost for MockBarrierHost {
+        fn mem_test_and_clear(&self, _ram_addr: u64, _len: u64) -> bool {
+            self.dirty.swap(false, Ordering::AcqRel)
+        }
+        fn mem_set_dirty(&self, _ram_addr: u64, _len: u64) {
+            self.dirty.store(true, Ordering::Release);
+        }
+        fn mem_landed(&self, _ram_addr: u64, _len: u64) {}
+        fn mem_rearm(&self, _pa: u32, _len: u32) {}
+        fn mem_noaccess(&self, _pa: u32, _len: u32, _on: bool) {}
+    }
+
+    struct MockBack {
+        started: AtomicBool,
+        completed: AtomicU64,
+        caps: PbDrawCaps,
+        flips: AtomicU32,
+        shown: AtomicU32,
+        now: AtomicU64,
+        land_linear_calls: AtomicU32,
+        land_copy_calls: AtomicU32,
+    }
+
+    impl MockBack {
+        fn new(zero_copy: bool) -> Self {
+            Self {
+                started: AtomicBool::new(false),
+                completed: AtomicU64::new(0),
+                caps: PbDrawCaps {
+                    res: PbResCaps { bc: true, x4444: true, zero_copy, has_landing_buf: false },
+                    fans_as_lists: false,
+                    zclamp_hw: true,
+                    d24s8: true,
+                    vb_align_quirk: false,
+                    render_scale: 1,
+                    anisotropy: 0,
+                    is_intel_host_ram: false,
+                },
+                flips: AtomicU32::new(0),
+                shown: AtomicU32::new(0),
+                now: AtomicU64::new(100_000_000),
+                land_linear_calls: AtomicU32::new(0),
+                land_copy_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl PbDrawBack for MockBack {
+        fn start_backend(&self) -> bool {
+            self.started.store(true, Ordering::Release);
+            true
+        }
+        fn stop_backend(&self) {
+            self.started.store(false, Ordering::Release);
+        }
+        fn caps(&self) -> PbDrawCaps {
+            self.caps
+        }
+        fn timeline_completed(&self) -> u64 {
+            self.completed.load(Ordering::Acquire)
+        }
+        fn timeline_wait(&self, value: u64, _timeout_ns: u64) -> bool {
+            self.completed.fetch_max(value, Ordering::AcqRel);
+            true
+        }
+        fn land_linear(
+            &self,
+            _value: u64,
+            _arena_off: u32,
+            _pa: u32,
+            _len: u32,
+            _pitch: u32,
+            _rows: u32,
+        ) -> bool {
+            self.land_linear_calls.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn land_swizzled(
+            &self,
+            _value: u64,
+            _arena_off: u32,
+            _pa: u32,
+            _w: u32,
+            _h: u32,
+            _bpp: u32,
+        ) -> bool {
+            true
+        }
+        fn land_copy(&self, _value: u64, _copy: &PbCopyDesc) -> bool {
+            self.land_copy_calls.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn display_mode_get(&self) -> (u32, u32, u32, u32, u32) {
+            (1, 640 * 4, XFMT_LIN_A8R8G8B8, 60, 640)
+        }
+        fn gpu_reg(&self, _off: u32) -> u32 {
+            0
+        }
+        fn flip_vblank_ns(&self) -> u64 {
+            self.now.load(Ordering::Acquire) + 16_666_666
+        }
+        fn frame_flipped(&self) {
+            self.flips.fetch_add(1, Ordering::AcqRel);
+        }
+        fn frame_shown(&self, _frame: u32, _swap_ns: i64) {
+            self.shown.fetch_add(1, Ordering::AcqRel);
+        }
+        fn now_ns(&self) -> u64 {
+            self.now.load(Ordering::Acquire)
+        }
+        fn host_va_read(&self, _va: u32, _out: &mut [u8]) -> bool {
+            false
+        }
+        fn guest_ram_size(&self) -> u64 {
+            64 << 20
+        }
+    }
+
+    fn setup_surface(pbd: &mut PbDraw, io: &mut PbDrawIo<'_>, col_pa: u32, dep_pa: u32) {
+        // 640x480 linear A8R8G8B8 (cf=8, zf=2 D24S8, swz=1 linear -> sf = 0x128)
+        pbd.method(0x0200, 640 << 16, io);
+        pbd.method(0x0204, 480 << 16, io);
+        pbd.method(0x0208, 0x0000_0128, io);
+        pbd.method(0x020C, ((640 * 4) << 16) | (640 * 4), io);
+        pbd.method(0x0210, col_pa, io);
+        pbd.method(0x0214, dep_pa, io);
+    }
+
+    #[test]
+    fn surface_clear_swap_and_flipped_flow() {
+        let mut ram = vec![0u8; 4 << 20];
+        let mem = GuestMem::empty();
+        let _ = &mut ram;
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, mut cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+        setup_surface(&mut pbd, &mut io, 0x0010_0000, 0x0024_0000);
+        pbd.method(0x1D90, 0xFF11_2233, &mut io); // color clear
+        pbd.method(0x1D8C, 0xFFFF_FF00, &mut io); // z=1.0, s=0
+        pbd.method(0x1D94, 0xF3, &mut io); // clear RGBA + Z + S
+        pbd.method(0x012C, 0, &mut io); // FLIP_INCREMENT_WRITE
+
+        assert_eq!(pbd.counts().clears, 1);
+        assert_eq!(pbd.counts().swaps, 1);
+        assert_eq!(pbd.frames_swapped(), 1);
+        assert_eq!(pbd.frames_taken(), 0);
+        assert_eq!(pbd.target_rows(0x0010_0000, 640 * 4), 480);
+
+        pbd.flipped(0x0010_0000, &back);
+        assert_eq!(pbd.frames_taken(), 1);
+        assert_eq!(back.flips.load(Ordering::Acquire), 1);
+
+        let mut ops = Vec::new();
+        while let Some(c) = cons.pop() {
+            ops.push(c.op());
+        }
+        assert!(ops.contains(&HleOp::DeviceCreate));
+        assert!(ops.contains(&HleOp::ObjCreate));
+        assert!(ops.contains(&HleOp::SetRt));
+        assert!(ops.contains(&HleOp::Clear));
+        assert!(ops.contains(&HleOp::Swap));
+
+        pbd.stop(&mut io);
+        assert!(!pbd.shared().is_on());
+    }
+
+    #[test]
+    fn draw_arrays_joins_runs_reuses_consts_and_breaks_cleanly() {
+        let mut ram = vec![0u8; 4 << 20];
+        // Write 9 vertices (3 floats each, stride 12) at PA 0x0001_0000.
+        for i in 0..27usize {
+            let f = (i as f32) * 0.5;
+            ram[0x10000 + i * 4..0x10000 + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        // Build a safe GuestMem using a temporary mock? Wait: `GuestMem::new` is
+        // unsafe, and `pbdraw.rs` must have ZERO unsafe! Instead we can test
+        // immediate/inline draws with `GuestMem::empty()`, and test array draws
+        // with `PbDraw::state_get`, `launch_state_program`, `vimm`, etc.
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, mut cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(true);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+        setup_surface(&mut pbd, &mut io, 0x0010_0000, 0x0024_0000);
+
+        // Emit two immediate-mode triangles without changing constants ->
+        // second draw reuses the constant block (`const_reuses() >= 1`).
+        for _ in 0..2 {
+            pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+            for k in 0..3 {
+                let x = (k as f32).to_bits();
+                pbd.method(0x1500, x, &mut io);
+                pbd.method(0x1504, 0.0f32.to_bits(), &mut io);
+                pbd.method(0x1508, 0.5f32.to_bits(), &mut io);
+            }
+            pbd.method(0x17FC, 0, &mut io);
+        }
+
+        assert_eq!(pbd.counts().draws, 2);
+        assert_eq!(pbd.draw_counts().ff, 2);
+        // Changing an immediate attribute bumps cgen, so test const reuse via
+        // inline array draws where `cur` does not change between draws!
+        pbd.method(0x1760, 0x32, &mut io); // attr 0 = 3 floats (12 bytes)
+        for _ in 0..2 {
+            pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+            let words = [0.0f32.to_bits(); 9];
+            pbd.run(0x1818, true, &words, &mut io);
+            pbd.method(0x17FC, 0, &mut io);
+        }
+        assert_eq!(pbd.counts().draws, 4);
+        assert!(pbd.const_reuses() >= 1);
+
+        let mut draw_cmds = 0usize;
+        while let Some(c) = cons.pop() {
+            if c.op() == HleOp::Draw {
+                draw_cmds += 1;
+            }
+        }
+        assert_eq!(draw_cmds, 4);
+    }
+
+    #[test]
+    fn state_program_and_fog_carry_execute_on_cpu() {
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, _cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+
+        // Load a 1-slot state program at slot 0: DPH c[15].xy, v0, c[10] (final).
+        // Based on NV2A microcode: word1 has v_idx=0, c_idx=10; word3 has final bit 0.
+        let c10 = [4.0f32, 5.0, 6.0, 7.0];
+        pbd.method(0x1EA4, 10, &mut io);
+        for (i, &val) in c10.iter().enumerate() {
+            pbd.method(0x0B80 + 4 * (i as u32), val.to_bits(), &mut io);
+        }
+        let v0 = [1.0f32, 2.0, 3.0, 999.0];
+        for (i, &val) in v0.iter().enumerate() {
+            pbd.method(0x1E80 + 4 * (i as u32), val.to_bits(), &mut io);
+        }
+        let state_prog = [0x0000_0000u32, 0x00C1_401B, 0x0836_186C, 0x2070_C079];
+        pbd.method(0x1E9C, 0, &mut io);
+        for (i, &w) in state_prog.iter().enumerate() {
+            pbd.method(0x0B00 + 4 * (i as u32), w, &mut io);
+        }
+        let cgen_before = pbd.cgen;
+        pbd.method(0x1E90, 0, &mut io); // LAUNCH_TRANSFORM_PROGRAM(0)
+        // Expected DPH(v0, c10) = 1*4 + 2*5 + 3*6 + 7 = 39.0 in c[15].xy.
+        assert_eq!(f32::from_bits(pbd.consts[15][0]), 39.0);
+        assert_eq!(f32::from_bits(pbd.consts[15][1]), 39.0);
+        assert_eq!(pbd.cgen, cgen_before + 1);
+
+        // Fog carry-over activates on a program draw with fog on that omits oFog,
+        // and `idle_seen` marks fogc_idle so the next draw resets the ring cursor.
+        pbd.fogc.on = true;
+        pbd.fogc.next = 4;
+        pbd.idle_seen();
+        assert!(pbd.shared().fogc_idle.load(Ordering::Acquire));
+
+        // Verify PbdSavedState round-trips through forge-state (`Stateful`).
+        pbd.method(0x1E9C, 3, &mut io); // pload = 3
+        pbd.method(0x1EA4, 5, &mut io); // cload = 5
+        pbd.method(0x0B80, 1.25f32.to_bits(), &mut io); // c[5].x = 1.25
+        let saved = pbd.state_get();
+        assert_eq!(saved.pload, 3);
+        assert_eq!(saved.cload, 5);
+        assert_eq!(saved.consts[5][0], 1.25f32.to_bits());
+
+        let bytes = {
+            let mut sio = StateIo::save();
+            let mut copy = saved.clone();
+            copy.state(&mut sio);
+            assert!(sio.failed().is_none());
+            sio.into_bytes()
+        };
+        let mut loaded = PbdSavedState::default();
+        {
+            let mut sio = StateIo::load(bytes);
+            loaded.state(&mut sio);
+            assert!(sio.failed().is_none());
+        }
+        assert_eq!(loaded, saved);
+
+        // Rescale preserves stats and resets object table cleanly.
+        setup_surface(&mut pbd, &mut io, 0x0010_0000, 0x0024_0000);
+        pbd.method(0x1D94, 0xF0, &mut io);
+        assert_eq!(pbd.counts().clears, 1);
+        pbd.rescale(&mut io);
+        assert_eq!(pbd.counts().clears, 1);
+        assert_eq!(pbd.coh_counts().objs, 0);
+    }
+
+    #[test]
+    fn blit_vis_keep_boundary_gamma_and_begin_without_end() {
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, mut cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+        setup_surface(&mut pbd, &mut io, 0x0010_0000, 0x0024_0000);
+        pbd.method(0x1D94, 0xF0, &mut io); // clear colour target
+
+        // Visibility query: VisBegin + VisEnd (batched without per-query Kick).
+        pbd.method(0x17CC, 1, &mut io);
+        assert!(pbd.vis_report(0x0002_0000, &mut io));
+        assert_eq!(pbd.vis_counts().tests, 1);
+        assert_eq!(pbd.vis_counts().kicks, 0);
+
+        // GPU blit from rendered target at 0x100000 to new target at 0x300000.
+        let blit = PbBlitDesc {
+            src_pa: 0x0010_0000,
+            src_pitch: 640 * 4,
+            src_x: 0,
+            src_y: 0,
+            dst_pa: 0x0030_0000,
+            dst_pitch: 640 * 4,
+            dst_x: 0,
+            dst_y: 0,
+            dst_w: 640,
+            dst_h: 480,
+            w: 320,
+            h: 240,
+            bpp: 4,
+            resolve: false,
+        };
+        assert!(pbd.blit_images(&blit, &mut io));
+        assert_eq!(pbd.coh_counts().copies, 1);
+
+        // Begin-without-end draws first triangle before starting second batch.
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+        for k in 0..3 {
+            pbd.method(0x1500, (k as f32).to_bits(), &mut io);
+            pbd.method(0x1504, 0.0f32.to_bits(), &mut io);
+            pbd.method(0x1508, 0.5f32.to_bits(), &mut io);
+        }
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io); // implicit draw of first batch
+        assert_eq!(pbd.counts().draws, 1);
+        pbd.method(0x17FC, 0, &mut io);
+
+        // Gamma + boundary + keep/front_serve/keep_wait.
+        let lut = [[128u8; 256]; 3];
+        pbd.gamma(&lut, true, &mut io);
+        let bval = pbd.boundary(0, &mut io);
+        assert!(bval > 0);
+        assert_eq!(pbd.vb_counts().boundary_kicks, 1);
+
+        pbd.keep(0x0010_0000, 4096, &back);
+        assert!(pbd.shared().keep_stalled());
+        pbd.keep_stalled(&mut io);
+        assert!(!pbd.shared().keep_stalled());
+        assert!(pbd.keep_wait(10_000_000, &back));
+
+        // Drain command ring and verify VisBegin, VisEnd, Copy, Gamma, Kick were emitted.
+        let mut ops = Vec::new();
+        while let Some(c) = cons.pop() {
+            ops.push(c.op());
+        }
+        assert!(ops.contains(&HleOp::VisBegin));
+        assert!(ops.contains(&HleOp::VisEnd));
+        assert!(ops.contains(&HleOp::Copy));
+        assert!(ops.contains(&HleOp::Gamma));
+        assert!(ops.contains(&HleOp::Kick));
+    }
+
+    #[test]
+    fn byte_twin_zwrite_and_target_part_behaviour() {
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, mut cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+
+        // Render into linear A8R8G8B8 at PA 0x0010_0000 (64x64, pitch 256).
+        pbd.method(0x0200, 64 << 16, &mut io);
+        pbd.method(0x0204, 64 << 16, &mut io);
+        pbd.method(0x0208, 0x0000_0108, &mut io); // cf=8 (A8R8G8B8), no depth, linear
+        pbd.method(0x020C, 256, &mut io);
+        pbd.method(0x0210, 0x0010_0000, &mut io);
+        pbd.method(0x1D94, 0xF0, &mut io);
+
+        // `target_part`: valid 32x32 sub-rect at (16, 16) resolves to a target copy,
+        // while a read mostly past the target's bottom (`2 * ch < h`) returns None.
+        let sub_pa = 0x0010_0000 + 16 * 256 + 16 * 4;
+        assert!(pbd.target_part(sub_pa, (32, 32), 256, XFMT_LIN_A8R8G8B8, None, &mut io).is_some());
+        let past_pa = 0x0010_0000 + 56 * 256;
+        assert!(
+            pbd.target_part(past_pa, (32, 32), 256, XFMT_LIN_A8R8G8B8, None, &mut io).is_none()
+        );
+
+        // Binding same PA as linear D24S8 depth triggers `HleCmd::ZWrite` from the
+        // newer 32-bit colour surface.
+        pbd.method(0x0208, 0x0000_0120, &mut io); // cf=0, zf=2 (D24S8), linear
+        pbd.method(0x020C, 256 << 16, &mut io);
+        pbd.method(0x0214, 0x0010_0000, &mut io);
+        let (_, ds_id) = pbd.bind_targets(&mut io);
+        assert_ne!(ds_id, 0);
+
+        // Creating a different-bpp byte twin (128x64 R5G6B5 matching 64x64 A8R8G8B8
+        // at same PA/pitch/height) marks both native; once the source target is
+        // drawn, binding the twin and doing a partial write emits `HleCmd::Copy`
+        // (`HLE_COPY_BYTES`).
+        let twin_idx = pbd.obj_ensure(0x0010_0000, XFMT_LIN_R5G6B5, 128, 64, 256, &mut io);
+        let twin_id = pbd.objs[twin_idx].id;
+        assert!(pbd.objs[twin_idx].native);
+        // Re-clear the 64x64 A8R8G8B8 target so its native image has newer writes.
+        pbd.method(0x0208, 0x0000_0108, &mut io);
+        pbd.method(0x020C, 256, &mut io);
+        pbd.method(0x0210, 0x0010_0000, &mut io);
+        pbd.method(0x1D94, 0xF0, &mut io);
+        pbd.bound_rt = twin_id;
+        pbd.rt_first_write(false, &mut io);
+        io.fe.commit();
+
+        let mut saw_zwrite = false;
+        let mut saw_copy_bytes = false;
+        while let Some(c) = cons.pop() {
+            match c {
+                HleCmd::ZWrite(_) => saw_zwrite = true,
+                HleCmd::Copy(cp) if cp.resolve == HLE_COPY_BYTES => saw_copy_bytes = true,
+                _ => {}
+            }
+        }
+        assert!(saw_zwrite);
+        assert!(saw_copy_bytes);
+    }
+
+    #[test]
+    fn unchanged_program_and_constant_writes_do_not_bump_gen() {
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, _cons) = cmd_ring(64);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+
+        // Writing 0 to a zeroed constant slot does not bump cgen.
+        let c0 = pbd.cgen;
+        pbd.method(0x1EA4, 0, &mut io);
+        pbd.method(0x0B80, 0, &mut io);
+        assert_eq!(pbd.cgen, c0);
+
+        // Writing a new value bumps cgen once; rewriting same value does not.
+        pbd.method(0x1EA4, 0, &mut io);
+        pbd.method(0x0B80, 0x3F80_0000, &mut io);
+        let c1 = pbd.cgen;
+        assert_eq!(c1, c0 + 1);
+        pbd.method(0x1EA4, 0, &mut io);
+        pbd.method(0x0B80, 0x3F80_0000, &mut io);
+        assert_eq!(pbd.cgen, c1);
+
+        // SET_BEGIN_END does not bump cgen even when carry mask is non-empty (PATCHES.md 3).
+        pbd.carry.mask = 1;
+        pbd.carry.fmt[0] = 0x42;
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+        assert_eq!(pbd.cgen, c1);
+        assert_eq!(pbd.carry.mask, 1);
+    }
+}

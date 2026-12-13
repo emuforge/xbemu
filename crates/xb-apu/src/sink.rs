@@ -154,11 +154,11 @@ pub trait AudioSink: Send + Sync {
 }
 
 /// The device's first fills are left out of the largest period seen: a
-/// stream asks for its whole buffer as it starts (out.c `fill`).
+/// stream asks for its whole buffer as it starts.
 const WARMUP_CALLBACKS: u32 = 64;
 
 /// One producer (the frame thread), one consumer (the device's callback):
-/// two counters and a buffer, as in out.c.
+/// two counters and a ring buffer.
 struct Ring {
     channels: Channels,
     /// Samples; the slot of sample `n` is `n % buf.len()`.
@@ -218,8 +218,8 @@ impl Ring {
         self.head.store(head + samples.len() as u64, Ordering::Release);
     }
 
-    /// The device's callback (out.c `fill`): what the ring has, the rest
-    /// silence. Never waits. Returns the sample frames that were audio.
+    /// The device's callback: what the ring has, the rest silence. Never
+    /// waits. Returns the sample frames that were audio.
     fn fill(&self, out: &mut [i16]) -> usize {
         let ch = self.channels.count();
         if self.paused.load(Ordering::Acquire) {

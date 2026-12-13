@@ -306,9 +306,11 @@ impl Session {
                 saved.map_or_else(|e| json!({"error": e}), |()| json!({"ok": true}))
             }
             Command::Load(name) => {
+                let files = self.folder.join("files");
+                let store = files.is_dir().then_some(files.as_path());
                 let loaded = std::fs::read(self.state_file(name))
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| self.core.load_state(&bytes, None));
+                    .and_then(|bytes| self.core.load_state(&bytes, store));
                 if loaded.is_ok() {
                     // The route goes back too. A state of another session
                     // was reached in a way that is not known.

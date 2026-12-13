@@ -51,14 +51,9 @@ jobs:
           path: |
             target/docker
             !target/docker/dist
-          key: checks-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('Cargo.lock', 'tools/fetch-deps.sh', 'docker/Dockerfile') }}-${{ github.sha }}
+          key: checks-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('Cargo.lock', 'docker/Dockerfile') }}-${{ github.sha }}
           restore-keys: |
-            checks-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('Cargo.lock', 'tools/fetch-deps.sh', 'docker/Dockerfile') }}-
-
-      - name: Fetch the third-party sources
-        env:
-          XBEMU_BUILD_IMAGE: xbemu-build:ci
-        run: tools/in-container.sh tools/fetch-deps.sh
+            checks-${{ steps.rust.outputs.toolchain }}-${{ hashFiles('Cargo.lock', 'docker/Dockerfile') }}-
 
       - name: Format
         env:
@@ -175,8 +170,6 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
-      - name: Fetch the third-party sources
-        run: xbemu/tools/fetch-deps.sh
       # forge's script, as for every emulator: emuforge's key for pushes to main and version tags
       - name: Build the app
         env:

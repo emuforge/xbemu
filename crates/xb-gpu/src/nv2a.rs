@@ -47,9 +47,8 @@ const ALARM_LATE_NS: u32 = 1_000_000_000;
 /// waits (the clock can stop or jump).
 const ALARM_POLL_NS: u64 = 20_000_000;
 
-/// The renderer's push-buffer decoder as the register front end drives it
-/// (the `hle_pb_*` functions of `pb/pbmode.h` and `pb/pbdraw.h`). Every
-/// method may be called from any thread.
+/// The renderer's push-buffer decoder as the register front end drives it.
+/// Every method may be called from any thread.
 pub trait Decoder: Send + Sync {
     /// The decoder should look at the FIFO again (`hle_pb_kick`).
     fn kick(&self);

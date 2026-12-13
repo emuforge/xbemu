@@ -13,7 +13,7 @@ level those libraries use it. There is no BIOS, no boot ROM and no dashboard.
 | Thread | Runs | Rules |
 |---|---|---|
 | guest CPU | guest code, kernel exports, device register handlers, interrupt dispatch | the only thread that touches the `Cpu`, the kernel state and the guest's address space. `xb-core` creates it at boot; the machine is built on it |
-| GPU | the vendored renderer's decoder and Vulkan back end | talks to the machine only through the host interface in `xb-gpu` |
+| GPU | the push-buffer decoder and Vulkan back end (`xb-gpu`) | talks to the machine only through `GpuHost` in `xb-gpu` |
 | APU | audio frames (voice processor, DSP) | reads and writes guest RAM by physical address |
 | I/O workers | slow file and disc reads | complete requests back to the guest CPU thread |
 | front end | window, input, audio output | calls the `xb-core` API, which never blocks it; in the standalone app this is forge-app's event loop thread, and there is no thread of the app's own that emulates |
@@ -130,21 +130,11 @@ not, the kernel resumes with `RunFlags::exit_when_interruptible`.
 | `xb-cpu-interp` | interpreter backend, with a code generator on AArch64 |
 | `xb-kernel` | kernel exports, objects, scheduler, memory manager |
 | `xb-devices` | OHCI, hub, XID pad, legacy ports, AC'97, NIC stub |
-| `xb-gpu` | NV2A register front end (Rust) and the renderer (vendored C) |
-| `xb-apu` | MCPX APU (vendored C) with a Rust interface |
+| `xb-gpu` | NV2A register front end, push-buffer decoder, shader compiler, and Vulkan renderer (pure Rust) |
+| `xb-apu` | MCPX APU: voice processor, DSP56300 core, and x86-64 JIT recompiler (pure Rust) |
 | `xb-core` | the machine and the public API |
 | `apps/xbemu` | the standalone app: forge-app with a thin layer over `xb-core` |
 | `apps/xbemu-lab` | the compatibility lab: titles without a window, unattended or driven live |
-
-### Vendored C
-
-`vendor/xbased-hle` (the GPU renderer, about 40k lines) and `vendor/xbased-apu`
-(about 25k lines) are the only C in the tree. Each is built by its crate's
-`build.rs` and reached through one Rust interface. The renderer includes
-nothing from the rest of xbased; it calls the machine through `host.h`, which
-`xb-gpu` implements in Rust.
-
-Both are to be replaced with Rust, piece by piece (`ROADMAP.md`).
 
 ## The menu
 

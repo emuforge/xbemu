@@ -1,11 +1,10 @@
 # The NV2A front end and the renderer's host interface
 
-`xb-gpu` is two things joined at one C header. The **register front end**
-(Rust) is the NV2A as the guest's Direct3D sees it. The **renderer** (C,
-`vendor/xbased-hle`) decodes the push buffer and draws with Vulkan. The
-renderer asks for everything through `hw/xbox/hle/host.h`; `xb-gpu`
-implements that header and forwards what only the machine can answer to the
-`GpuHost` trait.
+`xb-gpu` has two sides in pure Rust. The **register front end**
+(`nv2a.rs`, `timing.rs`, `regs.rs`) is the NV2A as the guest's Direct3D sees
+it. The **renderer** (`hle/`, `pb/`, `shader/`, `tex.rs`, `vsh_cpu.rs`, `vk/`)
+decodes the push buffer, compiles NV2A shaders to SPIR-V, and draws with
+Vulkan (`ash`). It reaches the machine through the `GpuHost` trait.
 
 ## Register front end
 

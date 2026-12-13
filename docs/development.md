@@ -6,13 +6,11 @@ Apple silicon also builds and runs locally.
 ## Building
 
 Needed on the host: the Rust toolchain named in `rust-toolchain.toml`,
-`clang` and `clang++`, `cmake`, `ninja` or `make`, `python3`, a C++ standard
-library, the development packages the window, audio and gamepad crates link
-against (`docker/Dockerfile` has the list for Debian), and at run time a
-Vulkan loader with a Vulkan 1.1+ driver.
+a C linker (`cc`/`clang` + `lld` on Linux), the development packages the
+window, audio and gamepad crates link against (`docker/Dockerfile` has the
+list), and at run time a Vulkan loader with a Vulkan 1.1+ driver.
 
 ```
-tools/fetch-deps.sh                 # once: the renderer's third-party sources into third_party/
 cargo build --release -p xbemu
 ./xbemu path/to/game.cci            # builds if needed, then runs
 ```
@@ -22,8 +20,7 @@ cargo build --release -p xbemu
 any current distribution, and packaged as a tarball and an AppImage
 (`docs/releasing.md`). It needs Docker or Podman and nothing else.
 
-The vendored C (the renderer and the APU) is compiled `-O3` in every
-profile; the Rust profiles are in the root `Cargo.toml`. Use `--release`
+The Rust build profiles are in the root `Cargo.toml`. Use `--release`
 for anything about speed.
 
 ## Running
@@ -87,9 +84,8 @@ use their own (`--data-dir target/test-data`).
 | `XBEMU_GPU_RAM_COPY` | the renderer | guest RAM copied to the GPU as on a discrete one, not imported (to compare) |
 | `XBEMU_TITLES_DIR` | tests | the titles stash, instead of `titles/` (below) |
 | `XBEMU_TEST_LOG`, `XBEMU_TEST_SECONDS`, `XBEMU_TEST_HDD` | `xb-kernel`'s `tests/title_boot.rs` | its log level, time limit and a hard disk to start from |
-| `XBEMU_DEPS_DIR` | `xb-gpu`'s build | where the third-party sources are, instead of `third_party/` |
-| `XBASED_HLE_*`, `XBASED_GPU`, `DEBUG_XBASED_*` | the renderer | the vendored renderer's debug switches (`crates/xb-gpu/README.md`) |
-| `NC_APU_*`, `XBASED_DSP_REC`, `XBASED_APU_STATS` | the APU | the vendored APU's (`crates/xb-apu/README.md`) |
+| `XBASED_HLE_*`, `XBASED_GPU` | `xb-gpu` | renderer device selection and debug switches (`crates/xb-gpu/README.md`) |
+| `XBASED_DSP_REC`, `XBASED_APU_STATS` | `xb-apu` | APU debug switches (`crates/xb-apu/README.md`) |
 
 ### `XBEMU_SCRIPT`
 
@@ -236,7 +232,7 @@ adb install -r target/android/xbemu.apk
 
 Started from its icon, it asks for a game with the system's file picker, and reads only that file. `adb shell am start -n org.emuforge.xbemu/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'` starts it with a game in its own folder on the phone (`/sdcard/Android/data/org.emuforge.xbemu/files`, where `log.txt` is too). The icon is `packaging/android`, which `../forge/tools/android-icon.sh assets/logo/xbemu-icon.svg` makes from the logo.
 
-It needs the third-party sources first (`tools/fetch-deps.sh`). Android lets an app read a picked file only through the picker, so xbemu opens its disc images as forge-app opens games (`xb_formats::block::set_opener` with forge-disc's `opened::open`). A split CCI opens from the picker only as one part: the parts beside it are not the app's to read.
+Android lets an app read a picked file only through the picker, so xbemu opens its disc images as forge-app opens games (`xb_formats::block::set_opener` with forge-disc's `opened::open`). A split CCI opens from the picker only as one part: the parts beside it are not the app's to read.
 
 ## The documentation
 

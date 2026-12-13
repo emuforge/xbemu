@@ -2,14 +2,14 @@
 //! OpenGL imports, so the picture never leaves the GPU, or as pixels.
 //!
 //! **One pass a picture.** The newest front frame (the display image the
-//! title flipped to, `vk/display.h`) is read by one compute dispatch on the
-//! renderer's queue, under its lock. With FXAA on (the setting
-//! [`crate::Gpu::set_fxaa`]) it is FXAA 3.11 Quality (Timothy Lottes) as
-//! PCSX2 tunes it, the presenter's, at the frame's size. Then the display's
-//! gamma ramp, which the Xbox applies at scanout. The pass writes RGBA rows,
-//! eight bits each and alpha 255, the top row first, into a buffer: one that
-//! is shared ([`crate::Gpu::shared_picture`]) or one of ours that the host
-//! reads ([`crate::Gpu::read_picture`], [`crate::Gpu::read_picture_now`]).
+//! title flipped to) is read by one compute dispatch on the renderer's queue,
+//! under its lock. With FXAA on (the setting [`crate::Gpu::set_fxaa`]) it is
+//! FXAA 3.11 Quality (Timothy Lottes) as PCSX2 tunes it, at the frame's size.
+//! Then the display's gamma ramp, which the Xbox applies at scanout. The pass
+//! writes RGBA rows, eight bits each and alpha 255, the top row first, into a
+//! buffer: one that is shared ([`crate::Gpu::shared_picture`]) or one of ours
+//! that the host reads ([`crate::Gpu::read_picture`],
+//! [`crate::Gpu::read_picture_now`]).
 //!
 //! **What is new.** A frame is taken once its writes are submitted (queue
 //! order then puts the pass after them, and each writer of a display image
@@ -20,23 +20,25 @@
 //!
 //! **Waking.** [`State::wake`] is called by the renderer when a frame becomes
 //! the front one, when the front one's work completes, and when the gamma
-//! ramp changes (`hle_host_frame_front`), and calls the front end's waker.
+//! ramp changes, and calls the front end's waker.
 //!
 //! The shared buffers and the protocol of the two semaphores are in
 //! [`Shared`]. Nothing here is part of the console's state, and it changes
 //! nothing that the title sees.
 
-use std::ffi::{CString, c_void};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use ash::vk::{self, Handle};
+use ash::vk;
 
-use crate::ffi::{self, HleDispFrame};
+use crate::engine::EngineShared;
 use crate::nv2a::lock;
 use crate::os;
+use crate::shader::spv::{ShaderStage, SpirvTarget, compile_glsl};
+use crate::vk::back::VkBack;
+use crate::vk::display::{DispFrame, DisplayRing};
 
 /// One buffer of the GPU's memory that the front end imports once. Its
 /// pictures ([`SharedPicture`]) are rows of RGBA, eight bits each, the top
@@ -148,8 +150,7 @@ const OUT_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
 
 /// The pass: the front frame (binding 0) through FXAA (flags bit 0) and the
 /// ramp (binding 1, bit 1: 768 bytes, red's 256 first) into rows of `stride`
-/// words (binding 2). FXAA is the presenter's, word for word, with the
-/// fragment's coordinate given as an argument.
+/// words (binding 2).
 const SHADER: &str = r#"#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
@@ -238,9 +239,6 @@ void main() {
 }
 "#;
 
-/// `HLE_SHADER_COMPUTE` (`shader/glsl_compile.h`).
-const HLE_SHADER_COMPUTE: i32 = 2;
-
 /// A front end's waker.
 pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -249,13 +247,13 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 /// The same key is the same picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
-    display: u32,
+    display: u64,
     value: u64,
     fxaa: bool,
     ramp: u32,
 }
 
-/// Everything of this module in the process's GPU (`ffi::Shared`).
+/// Everything of this module in [`EngineShared`].
 #[derive(Default)]
 pub(crate) struct State {
     pass: Mutex<Option<Pass>>,
@@ -277,14 +275,9 @@ impl State {
     }
 }
 
-/// The renderer's device as ash sees it: the same instance, device and queue,
-/// with function tables of our own.
+/// Handle to the renderer's Vulkan backend and sharing capabilities.
 struct Vk {
-    _entry: ash::Entry,
-    device: ash::Device,
-    queue: vk::Queue,
-    family: u32,
-    kinds: vk::PhysicalDeviceMemoryProperties,
+    back: Arc<VkBack>,
     #[cfg(unix)]
     memory_fd: ash::khr::external_memory_fd::Device,
     #[cfg(unix)]
@@ -296,51 +289,27 @@ struct Vk {
 }
 
 impl Vk {
-    /// The renderer's device, once it exists.
-    fn new() -> Result<Vk, String> {
-        let mut inst: *mut c_void = std::ptr::null_mut();
-        let (mut phys, mut dev, mut queue) = (inst, inst, inst);
-        let mut family = 0u32;
-        // SAFETY: every pointer is valid for one write.
-        if !unsafe { ffi::hle_vk_handles(&mut inst, &mut phys, &mut dev, &mut queue, &mut family) }
-        {
-            return Err("the renderer has no Vulkan device yet".into());
-        }
-        let mut uuids = ([0u8; 16], [0u8; 16]);
-        // SAFETY: both arrays are valid for 16 bytes; the device exists.
-        let fd_share = unsafe { ffi::hle_vk_ids(&mut uuids.0, &mut uuids.1) };
-        // SAFETY: loads the Vulkan library the renderer's device came from;
-        // nothing else is initialized by it.
-        let entry = unsafe { crate::headless::load_entry() }
-            .map_err(|e| format!("no Vulkan library: {e}"))?;
-        // SAFETY: the renderer's instance and device live until the process
-        // ends; this loads function tables for them, nothing more.
-        let (instance, device) = unsafe {
-            let instance = ash::Instance::load(
-                entry.static_fn(),
-                vk::Instance::from_raw(inst as usize as u64),
-            );
-            let device =
-                ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(dev as usize as u64));
-            (instance, device)
-        };
-        let physical = vk::PhysicalDevice::from_raw(phys as usize as u64);
-        // SAFETY: the physical device is the instance's.
-        let kinds = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let no_share = Self::why_no_share(&instance, physical, fd_share);
-        Ok(Vk {
+    fn new(back: Arc<VkBack>) -> Vk {
+        let dev = back.device();
+        let instance = dev.instance();
+        let physical = dev.physical();
+        let device = dev.device();
+        let uuids = (dev.device_uuid(), dev.driver_uuid());
+        let no_share = Self::why_no_share(instance, physical, dev.can_export_fd());
+        Vk {
             #[cfg(unix)]
-            memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
+            memory_fd: ash::khr::external_memory_fd::Device::new(instance, device),
             #[cfg(unix)]
-            semaphore_fd: ash::khr::external_semaphore_fd::Device::new(&instance, &device),
-            _entry: entry,
-            device,
-            queue: vk::Queue::from_raw(queue as usize as u64),
-            family,
-            kinds,
+            semaphore_fd: ash::khr::external_semaphore_fd::Device::new(instance, device),
+            back,
             uuids,
             no_share,
-        })
+        }
+    }
+
+    #[inline]
+    fn device(&self) -> &ash::Device {
+        self.back.device().device()
     }
 
     /// Why buffers and binary semaphores of this device cannot be exported as
@@ -402,7 +371,8 @@ impl Vk {
         want: vk::MemoryPropertyFlags,
         prefer: vk::MemoryPropertyFlags,
     ) -> Option<u32> {
-        let types = &self.kinds.memory_types[..self.kinds.memory_type_count as usize];
+        let kinds = self.back.device().mem_props();
+        let types = &kinds.memory_types[..kinds.memory_type_count as usize];
         let fits = |i: usize, flags: vk::MemoryPropertyFlags| {
             bits >> i & 1 == 1 && types[i].property_flags.contains(flags)
         };
@@ -421,7 +391,7 @@ impl Vk {
         usage: vk::BufferUsageFlags,
         read: bool,
     ) -> Result<Buffer, String> {
-        let d = &self.device;
+        let d = self.device();
         let info = vk::BufferCreateInfo::default().size(size).usage(usage);
         // SAFETY: `info` is complete; every object made here is destroyed on
         // the failure paths, or owned by the result.
@@ -438,7 +408,7 @@ impl Vk {
                 d.destroy_buffer(buffer, None);
                 return Err("no memory the host can read".into());
             };
-            let coherent = self.kinds.memory_types[kind as usize]
+            let coherent = self.back.device().mem_props().memory_types[kind as usize]
                 .property_flags
                 .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
             let info = vk::MemoryAllocateInfo::default()
@@ -476,7 +446,7 @@ impl Vk {
     /// memory, exported as an opaque file descriptor.
     #[cfg(unix)]
     fn exported_buffer(&self, size: u64) -> Result<(Buffer, OwnedFd), String> {
-        let d = &self.device;
+        let d = self.device();
         let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
         let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
         let info =
@@ -540,21 +510,20 @@ impl Vk {
     /// A binary semaphore, exported as an opaque file descriptor.
     #[cfg(unix)]
     fn exported_semaphore(&self) -> Result<(vk::Semaphore, OwnedFd), String> {
+        let d = self.device();
         let opaque = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(opaque);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
         // SAFETY: as in `exported_buffer`.
         unsafe {
-            let made = self
-                .device
-                .create_semaphore(&info, None)
-                .map_err(|e| format!("a shared semaphore: {e}"))?;
+            let made =
+                d.create_semaphore(&info, None).map_err(|e| format!("a shared semaphore: {e}"))?;
             match self.semaphore_fd.get_semaphore_fd(
                 &vk::SemaphoreGetFdInfoKHR::default().semaphore(made).handle_type(opaque),
             ) {
                 Ok(fd) => Ok((made, OwnedFd::from_raw_fd(fd))),
                 Err(e) => {
-                    self.device.destroy_semaphore(made, None);
+                    d.destroy_semaphore(made, None);
                     Err(format!("exporting a semaphore: {e}"))
                 }
             }
@@ -569,7 +538,7 @@ struct Buffer {
     /// Its size, in bytes.
     size: u64,
     /// Its memory's.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only exported on Unix"))]
     allocation: u64,
     /// The host's view of the memory (null: not mapped).
     map: *mut u8,
@@ -585,8 +554,8 @@ impl Buffer {
     unsafe fn destroy(self, ctx: &Vk) {
         // SAFETY: the caller's.
         unsafe {
-            ctx.device.destroy_buffer(self.buffer, None);
-            ctx.device.free_memory(self.memory, None);
+            ctx.device().destroy_buffer(self.buffer, None);
+            ctx.device().free_memory(self.memory, None);
         }
     }
 
@@ -600,7 +569,7 @@ impl Buffer {
             let range =
                 vk::MappedMemoryRange::default().memory(self.memory).offset(0).size(vk::WHOLE_SIZE);
             // SAFETY: the memory is mapped whole.
-            unsafe { ctx.device.invalidate_mapped_memory_ranges(&[range]) }
+            unsafe { ctx.device().invalidate_mapped_memory_ranges(&[range]) }
                 .map_err(|e| format!("reading the picture: {e}"))?;
         }
         // SAFETY: the caller's; the mapping lives as long as `self`.
@@ -640,8 +609,8 @@ impl Slot {
         // SAFETY: the caller's.
         unsafe {
             self.out.destroy(ctx);
-            ctx.device.destroy_semaphore(self.ready, None);
-            ctx.device.destroy_semaphore(self.released, None);
+            ctx.device().destroy_semaphore(self.ready, None);
+            ctx.device().destroy_semaphore(self.released, None);
         }
     }
 }
@@ -671,7 +640,6 @@ struct Late {
 
 /// The display's gamma ramp as the pass applies it.
 struct Ramp {
-    /// `hle_disp_gamma`'s sequence number of it.
     seen: u32,
     rgb: [[u8; 256]; 3],
     identity: bool,
@@ -697,18 +665,15 @@ enum After {
     Shared { released: Option<vk::Semaphore>, ready: vk::Semaphore },
 }
 
-/// A front frame that is ours until it is dropped: the slot held and the
-/// display images kept (`hle_disp_use_begin`).
-struct Held(HleDispFrame);
+/// A front frame pinned until dropped: holds the display slot pin.
+struct Held {
+    display: Arc<DisplayRing>,
+    frame: DispFrame,
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // SAFETY: the slot was acquired inside `hle_disp_use_begin`, and the
-        // work that reads it, if any, is submitted.
-        unsafe {
-            ffi::hle_disp_release(self.0.slot);
-            ffi::hle_disp_use_end();
-        }
+        self.display.release_front(self.frame.slot);
     }
 }
 
@@ -742,13 +707,13 @@ struct Pass {
 unsafe impl Send for Pass {}
 
 impl Pass {
-    fn new() -> Result<Pass, String> {
-        let ctx = Vk::new()?;
-        let words = compile(SHADER)?;
-        let d = &ctx.device;
+    fn new(back: Arc<VkBack>) -> Result<Pass, String> {
+        let vk13 = back.device().caps().vk13;
+        let ctx = Vk::new(back);
+        let words = compile(SHADER, vk13)?;
+        let d = ctx.device();
         // SAFETY: every structure is complete and lives until its call
-        // returns. What is made before a failure is left to the process (one
-        // failure at most: the error goes to the caller, who stops asking).
+        // returns.
         unsafe {
             let sampler = d
                 .create_sampler(
@@ -826,7 +791,7 @@ impl Pass {
             let pool = d
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(ctx.family)
+                        .queue_family_index(ctx.back.device().queue_family())
                         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                     None,
                 )
@@ -882,13 +847,15 @@ impl Pass {
 
     /// Takes the display's gamma ramp when it changed.
     fn follow_ramp(&mut self) {
-        let mut rgb = [[0u8; 256]; 3];
-        let mut identity = true;
-        let mut seen = self.ramp.seen;
-        // SAFETY: `rgb` is the `uint8_t[3][256]` the function fills; the
-        // other two are valid for writes.
-        if unsafe { ffi::hle_disp_gamma(rgb.as_mut_ptr(), &mut identity, &mut seen) } {
-            self.ramp = Ramp { seen, rgb, identity };
+        let (seen, active, lut) = self.vk.back.display().gamma_snapshot();
+        if seen != self.ramp.seen {
+            let mut rgb = [[0u8; 256]; 3];
+            for (i, &[r, g, b]) in lut.iter().enumerate() {
+                rgb[0][i] = r;
+                rgb[1][i] = g;
+                rgb[2][i] = b;
+            }
+            self.ramp = Ramp { seen, rgb, identity: !active };
         }
     }
 
@@ -896,25 +863,17 @@ impl Pass {
     /// front before its writes were submitted is waited for (up to a second).
     fn take(&self, last: Option<Key>, fxaa: bool, wait: bool) -> Option<(Held, Key)> {
         let deadline = Instant::now() + Duration::from_secs(1);
+        let display = Arc::clone(self.vk.back.display());
+        let timeline = self.vk.back.timeline();
         loop {
-            let mut f = HleDispFrame::default();
-            // SAFETY: the display exists (the back end runs: the callers'
-            // check), and `f` is valid for a write. A frame acquired is
-            // released by `Held`.
-            let held = unsafe {
-                ffi::hle_disp_use_begin();
-                if !ffi::hle_disp_acquire(&mut f) {
-                    ffi::hle_disp_use_end();
-                    return None;
-                }
-                Held(f)
-            };
-            let key = Key { display: f.r#gen, value: f.value, fxaa, ramp: self.ramp.seen };
+            let frame = display.acquire_front()?;
+            let held = Held { display: Arc::clone(&display), frame };
+            let key =
+                Key { display: frame.generation, value: frame.value, fxaa, ramp: self.ramp.seen };
             if last == Some(key) {
                 return None;
             }
-            // SAFETY: a plain getter.
-            if f.value <= unsafe { ffi::hle_tl_submitted() } {
+            if frame.ready || frame.value <= timeline.submitted() {
                 return Some((held, key));
             }
             drop(held);
@@ -931,7 +890,7 @@ impl Pass {
         if !work.busy {
             return Ok(());
         }
-        let d = &self.vk.device;
+        let d = self.vk.device();
         // SAFETY: the fence is ours and was submitted with the pass.
         unsafe {
             d.wait_for_fences(&[work.fence], true, FENCE_NS)
@@ -952,14 +911,13 @@ impl Pass {
     /// says when it is done.
     fn dispatch(
         &mut self,
-        frame: &HleDispFrame,
+        frame: &DispFrame,
         key: Key,
         out: vk::Buffer,
         stride: u32,
         after: &After,
     ) -> Result<usize, String> {
-        // SAFETY: a plain getter.
-        if unsafe { ffi::hle_vk_lost() } {
+        if self.vk.back.device().is_lost() {
             return Err("the GPU's device was lost".into());
         }
         let index = self.next;
@@ -977,12 +935,12 @@ impl Pass {
                 }
             }
         }
-        let (w, h) = (frame.w, frame.h);
+        let (w, h) = (frame.width, frame.height);
         let work = &self.ring[index];
-        let d = &self.vk.device;
+        let d = self.vk.device();
         let image = [vk::DescriptorImageInfo::default()
             .sampler(self.sampler)
-            .image_view(vk::ImageView::from_raw(frame.view))
+            .image_view(frame.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let ramp = [vk::DescriptorBufferInfo::default()
             .buffer(self.ramps.buffer)
@@ -1027,10 +985,9 @@ impl Pass {
                 .size(vk::WHOLE_SIZE)
         };
         #[cfg(unix)]
-        let family = self.vk.family;
+        let family = self.vk.back.device().queue_family();
         // SAFETY: the descriptor set and command buffer are this entry's,
-        // whose last pass is done; the image view is the held frame's (its
-        // image stays until `Held` is dropped, after the submission), in
+        // whose last pass is done; the image view is the held frame's, in
         // SHADER_READ_ONLY_OPTIMAL; every buffer is large enough for what is
         // written (`range`); the barriers name buffers of this device.
         unsafe {
@@ -1116,14 +1073,12 @@ impl Pass {
             .wait_semaphores(&waits)
             .wait_dst_stage_mask(&stages)
             .signal_semaphores(&signals);
-        // SAFETY: the renderer's queue, under its lock; the command buffer is
-        // complete, the fence unsignaled, and the semaphores follow the
-        // protocol of `Shared` (a `released` waited on once for each signal).
-        let submitted = unsafe {
-            ffi::hle_vk_queue_lock();
-            let r = d.queue_submit(self.vk.queue, &[info], work.fence);
-            ffi::hle_vk_queue_unlock();
-            r
+        let submitted = {
+            let _q = self.vk.back.device().lock_queue();
+            // SAFETY: the renderer's queue, under its lock; the command buffer is
+            // complete, the fence unsignaled, and the semaphores follow the
+            // protocol of `Shared`.
+            unsafe { d.queue_submit(self.vk.back.device().queue(), &[info], work.fence) }
         };
         submitted.map_err(|e| format!("submitting the picture's pass: {e}"))?;
         self.ring[index].busy = true;
@@ -1145,7 +1100,7 @@ impl Pass {
             for b in self.late.buffers.iter_mut().filter_map(Option::take).chain(self.now.take()) {
                 b.destroy(ctx);
             }
-            let d = &ctx.device;
+            let d = ctx.device();
             for w in &self.ring {
                 d.destroy_fence(w.fence, None);
             }
@@ -1193,7 +1148,7 @@ impl SharedSet {
                         unsafe {
                             out.destroy(ctx);
                             for (s, _) in [ready, released].into_iter().flatten() {
-                                ctx.device.destroy_semaphore(s, None);
+                                ctx.device().destroy_semaphore(s, None);
                             }
                         }
                         return Err(why);
@@ -1255,21 +1210,10 @@ impl SharedSet {
     }
 }
 
-/// GLSL to SPIR-V with the renderer's compiler, for its device's version.
-fn compile(source: &str) -> Result<Vec<u32>, String> {
-    let text = CString::new(source).map_err(|e| e.to_string())?;
-    let mut n = 0usize;
-    // SAFETY: `text` is NUL-terminated; the result is NULL or `n` words that
-    // are ours to free with `g_free`.
-    unsafe {
-        let words = ffi::hle_glsl_compile(HLE_SHADER_COMPUTE, text.as_ptr(), &mut n);
-        if words.is_null() {
-            return Err("the pass's shader did not compile (the log has why)".into());
-        }
-        let out = std::slice::from_raw_parts(words, n).to_vec();
-        ffi::g_free(words.cast());
-        Ok(out)
-    }
+/// GLSL to SPIR-V with the pure-Rust compiler, for its device's version.
+fn compile(source: &str, vk13: bool) -> Result<Vec<u32>, String> {
+    let target = if vk13 { SpirvTarget::Vulkan13 } else { SpirvTarget::Vulkan11 };
+    compile_glsl(ShaderStage::Compute, source, target)
 }
 
 /// The ramp that changes nothing.
@@ -1283,17 +1227,19 @@ fn identity_ramp() -> [[u8; 256]; 3] {
     rgb
 }
 
-/// Whether the renderer's display exists and nothing is shut down.
-fn live(s: &ffi::Shared) -> bool {
-    // SAFETY: plain getters.
-    !s.closed.load(std::sync::atomic::Ordering::Acquire)
-        && unsafe { ffi::hle_back_running() && ffi::hle_vk_ready() }
+/// Returns the running [`VkBack`] when the renderer is live and not shut down.
+fn live_back(s: &EngineShared) -> Option<Arc<VkBack>> {
+    if s.closed.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let back = s.vk_back()?;
+    back.is_running().then_some(back)
 }
 
 /// The pass, made at the first call that needs it.
-fn pass(slot: &mut Option<Pass>) -> Result<&mut Pass, String> {
+fn pass(slot: &mut Option<Pass>, back: Arc<VkBack>) -> Result<&mut Pass, String> {
     if slot.is_none() {
-        let made = Pass::new()?;
+        let made = Pass::new(back)?;
         log::debug!(
             target: "gpu",
             "pictures for the front end: {}",
@@ -1305,28 +1251,26 @@ fn pass(slot: &mut Option<Pass>) -> Result<&mut Pass, String> {
 }
 
 /// A look for a new frame: the frame counter, and the vblank's pickups when
-/// it keeps to the display's refreshes (as the presenter's looks are).
-fn look(s: &ffi::Shared) {
+/// it keeps to the display's refreshes.
+fn look(s: &EngineShared, back: &VkBack) {
     let now = os::monotonic_ns();
-    s.present.count(now);
+    s.present.count(now, back.display().stats().swaps);
     if s.nv.vblank_locked() && !s.nv.vblank_timed() {
         s.nv.display_pickup(now);
     }
 }
 
 /// [`crate::Gpu::uuids`].
-pub(crate) fn uuids(s: &ffi::Shared) -> Option<([u8; 16], [u8; 16])> {
-    if !live(s) {
-        return None;
-    }
+pub(crate) fn uuids(s: &EngineShared) -> Option<([u8; 16], [u8; 16])> {
+    let back = live_back(s)?;
     let mut guard = lock(&s.share.pass);
-    let pass = pass(&mut guard).ok()?;
+    let pass = pass(&mut guard, back).ok()?;
     pass.vk.no_share.is_none().then_some(pass.vk.uuids)
 }
 
 /// [`crate::Gpu::share_pictures`].
 #[cfg(unix)]
-pub(crate) fn share_pictures(s: &ffi::Shared, on: bool) -> Result<(), String> {
+pub(crate) fn share_pictures(s: &EngineShared, on: bool) -> Result<(), String> {
     let mut guard = lock(&s.share.pass);
     if !on {
         if let Some(pass) = guard.as_mut()
@@ -1338,10 +1282,10 @@ pub(crate) fn share_pictures(s: &ffi::Shared, on: bool) -> Result<(), String> {
         }
         return Ok(());
     }
-    if !live(s) {
+    let Some(back) = live_back(s) else {
         return Err("the renderer is not running".into());
-    }
-    let pass = pass(&mut guard)?;
+    };
+    let pass = pass(&mut guard, back)?;
     if let Some(why) = &pass.vk.no_share {
         return Err(why.clone());
     }
@@ -1353,15 +1297,15 @@ pub(crate) fn share_pictures(s: &ffi::Shared, on: bool) -> Result<(), String> {
 
 /// [`crate::Gpu::shared_picture`].
 #[cfg(unix)]
-pub(crate) fn shared_picture(s: &ffi::Shared) -> Result<Shared, String> {
-    if !live(s) {
+pub(crate) fn shared_picture(s: &EngineShared) -> Result<Shared, String> {
+    let Some(back) = live_back(s) else {
         return Ok(Shared::default());
-    }
+    };
     let mut guard = lock(&s.share.pass);
     let Some(pass) = guard.as_mut().filter(|p| p.set.is_some()) else {
         return Err("pictures are not shared (Gpu::share_pictures)".into());
     };
-    look(s);
+    look(s, &back);
     // Sets the front end has let go of.
     let set = pass.set.as_mut().expect("checked above");
     set.retired.iter_mut().for_each(|(_, calls)| *calls = calls.saturating_sub(1));
@@ -1378,60 +1322,67 @@ pub(crate) fn shared_picture(s: &ffi::Shared) -> Result<Shared, String> {
     }
     pass.follow_ramp();
     let last = pass.set.as_ref().and_then(|set| set.last);
+    let display = Arc::clone(pass.vk.back.display());
+    let _use_guard = display.lock_use();
     let Some((held, key)) = pass.take(last, s.present.settings.fxaa(), false) else {
         return Ok(Shared::default());
     };
-    let f = held.0;
-    let stride = stride(f.w);
+    let f = held.frame;
+    let stride = stride(f.width);
     let set = pass.set.as_mut().expect("checked above");
-    set.fit(&pass.vk, u64::from(stride) * u64::from(f.h))?;
+    set.fit(&pass.vk, u64::from(stride) * u64::from(f.height))?;
     let index = set.pick().ok_or("no shared buffer is free")?;
     let slot = &set.slots[index];
     let (out, id, ready) = (slot.out.buffer, slot.id, slot.ready);
     let released = (slot.turn == Turn::Released).then_some(slot.released);
     pass.dispatch(&f, key, out, stride, &After::Shared { released, ready })?;
     drop(held);
+    drop(_use_guard);
     let set = pass.set.as_mut().expect("checked above");
     set.hand_out(index);
     set.last = Some(key);
     s.present.set_shown();
     Ok(Shared {
         buffers: std::mem::take(&mut set.unsent),
-        picture: Some(SharedPicture { id, size: (f.w, f.h), offset: 0, stride }),
+        picture: Some(SharedPicture { id, size: (f.width, f.height), offset: 0, stride }),
     })
 }
 
 /// [`crate::Gpu::read_picture`].
 pub(crate) fn read_picture(
-    s: &ffi::Shared,
+    s: &EngineShared,
     into: &mut Vec<u8>,
 ) -> Result<Option<(u32, u32)>, String> {
-    if !live(s) {
+    let Some(back) = live_back(s) else {
         return Ok(None);
-    }
+    };
     let mut guard = lock(&s.share.pass);
-    let pass = pass(&mut guard)?;
-    look(s);
+    let pass = pass(&mut guard, back.clone())?;
+    look(s, &back);
     pass.follow_ramp();
     let pending = pass.late.pending.take();
     // This call's pass first, so the GPU works while the last one is copied.
-    if let Some((held, key)) = pass.take(pass.late.last, s.present.settings.fxaa(), false) {
-        let f = held.0;
-        let index = pending.map_or(0, |(i, _, _)| 1 - i);
-        let bytes = u64::from(f.w) * u64::from(f.h) * 4;
-        let buffer = &mut pass.late.buffers[index];
-        if buffer.as_ref().is_none_or(|b| b.size < bytes) {
-            if let Some(old) = buffer.take() {
-                // SAFETY: its last pass was waited for when it was read.
-                unsafe { old.destroy(&pass.vk) };
+    {
+        let display = Arc::clone(pass.vk.back.display());
+        let _use_guard = display.lock_use();
+        if let Some((held, key)) = pass.take(pass.late.last, s.present.settings.fxaa(), false) {
+            let f = held.frame;
+            let index = pending.map_or(0, |(i, _, _)| 1 - i);
+            let bytes = u64::from(f.width) * u64::from(f.height) * 4;
+            let buffer = &mut pass.late.buffers[index];
+            if buffer.as_ref().is_none_or(|b| b.size < bytes) {
+                if let Some(old) = buffer.take() {
+                    // SAFETY: its last pass was waited for when it was read.
+                    unsafe { old.destroy(&pass.vk) };
+                }
+                *buffer = Some(pass.vk.host_buffer(bytes, OUT_USAGE, true)?);
             }
-            *buffer = Some(pass.vk.host_buffer(bytes, OUT_USAGE, true)?);
+            let out = buffer.as_ref().expect("made above").buffer;
+            let work = pass.dispatch(&f, key, out, f.width * 4, &After::Host)?;
+            drop(held);
+            pass.late.pending = Some((index, (f.width, f.height), work));
+            pass.late.last = Some(key);
         }
-        let out = buffer.as_ref().expect("made above").buffer;
-        let work = pass.dispatch(&f, key, out, f.w * 4, &After::Host)?;
-        drop(held);
-        pass.late.pending = Some((index, (f.w, f.h), work));
-        pass.late.last = Some(key);
     }
     let Some((index, (w, h), work)) = pending else { return Ok(None) };
     pass.finish(work)?;
@@ -1446,20 +1397,22 @@ pub(crate) fn read_picture(
 
 /// [`crate::Gpu::read_picture_now`].
 pub(crate) fn read_picture_now(
-    s: &ffi::Shared,
+    s: &EngineShared,
     into: &mut Vec<u8>,
 ) -> Result<Option<(u32, u32)>, String> {
-    if !live(s) {
+    let Some(back) = live_back(s) else {
         return Ok(None);
-    }
+    };
     let mut guard = lock(&s.share.pass);
-    let pass = pass(&mut guard)?;
+    let pass = pass(&mut guard, back)?;
     pass.follow_ramp();
+    let display = Arc::clone(pass.vk.back.display());
     let Some((held, key)) = pass.take(None, s.present.settings.fxaa(), true) else {
         return Ok(None);
     };
-    let f = held.0;
-    let bytes = u64::from(f.w) * u64::from(f.h) * 4;
+    let _use_guard = display.lock_use();
+    let f = held.frame;
+    let bytes = u64::from(f.width) * u64::from(f.height) * 4;
     if pass.now.as_ref().is_none_or(|b| b.size < bytes) {
         if let Some(old) = pass.now.take() {
             // SAFETY: its last pass was waited for below.
@@ -1468,19 +1421,20 @@ pub(crate) fn read_picture_now(
         pass.now = Some(pass.vk.host_buffer(bytes, OUT_USAGE, true)?);
     }
     let out = pass.now.as_ref().expect("made above").buffer;
-    let work = pass.dispatch(&f, key, out, f.w * 4, &After::Host)?;
+    let work = pass.dispatch(&f, key, out, f.width * 4, &After::Host)?;
     drop(held);
+    drop(_use_guard);
     pass.finish(work)?;
     let buffer = pass.now.as_ref().expect("made above");
     // SAFETY: mapped, large enough, and its pass is done.
     let rows = unsafe { buffer.read(&pass.vk, bytes as usize)? };
     into.clear();
     into.extend_from_slice(rows);
-    Ok(Some((f.w, f.h)))
+    Ok(Some((f.width, f.height)))
 }
 
 /// Frees the pass and its buffers ([`crate::Gpu::shutdown`]).
-pub(crate) fn shutdown(s: &ffi::Shared) {
+pub(crate) fn shutdown(s: &EngineShared) {
     if let Some(pass) = lock(&s.share.pass).take() {
         pass.destroy();
     }
@@ -1494,138 +1448,25 @@ pub(crate) mod testing {
 
     use super::*;
 
-    /// The frames shown so far (their swap numbers).
-    static SWAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
     /// See [`crate::Gpu::show_test_picture`].
     pub(crate) fn show(
-        s: &ffi::Shared,
+        s: &EngineShared,
         width: u32,
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        if !live(s) {
+        let Some(back) = live_back(s) else {
             return Err("the renderer is not running".into());
-        }
+        };
         let bytes = width as usize * height as usize * 4;
         if rgba.len() != bytes {
             return Err(format!("{} bytes for {width}x{height}", rgba.len()));
         }
-        let mut guard = lock(&s.share.pass);
-        let pass = pass(&mut guard)?;
-        let ctx = &pass.vk;
-        let swap = SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        // SAFETY: plain values; with no title's push buffer, nothing else
-        // sizes or writes the display.
-        let target = unsafe {
-            if ffi::hle_disp_init(width, height) != 0 {
-                return Err("the display could not be made".into());
-            }
-            let at = ffi::hle_disp_begin_write(swap, ffi::hle_tl_submitted());
-            if at < 0 {
-                return Err("no display slot is free".into());
-            }
-            vk::Image::from_raw(ffi::hle_disp_image(at))
-        };
-        let staging = ctx.host_buffer(bytes as u64, vk::BufferUsageFlags::TRANSFER_SRC, false)?;
-        let d = &ctx.device;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let to = |old, new, src, dst| {
-            vk::ImageMemoryBarrier::default()
-                .old_layout(old)
-                .new_layout(new)
-                .src_access_mask(src)
-                .dst_access_mask(dst)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(target)
-                .subresource_range(range)
-        };
-        // SAFETY: the staging buffer is mapped, coherent and `bytes` long; the slot's
-        // image is reserved for this write; the command buffer is recorded,
-        // submitted under the queue lock and waited for before anything here
-        // is destroyed. The image ends in SHADER_READ_ONLY_OPTIMAL with a
-        // barrier over all later commands, as the render thread's writes do.
-        unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.map, bytes);
-            let cb = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pass.pool)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| e.to_string())?[0];
-            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
-                .map_err(|e| e.to_string())?;
-            d.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to(
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                )],
-            );
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
-            d.cmd_copy_buffer_to_image(
-                cb,
-                staging.buffer,
-                target,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            d.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to(
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::MEMORY_READ,
-                )],
-            );
-            d.end_command_buffer(cb).map_err(|e| e.to_string())?;
-            let fence =
-                d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
-            let list = [cb];
-            ffi::hle_vk_queue_lock();
-            let r = d.queue_submit(
-                ctx.queue,
-                &[vk::SubmitInfo::default().command_buffers(&list)],
-                fence,
-            );
-            ffi::hle_vk_queue_unlock();
-            let r = r.and_then(|()| d.wait_for_fences(&[fence], true, FENCE_NS));
-            d.destroy_fence(fence, None);
-            d.free_command_buffers(pass.pool, &list);
-            staging.destroy(ctx);
-            r.map_err(|e| format!("the test picture's upload: {e}"))?;
-            ffi::hle_disp_present(swap);
-        }
-        Ok(())
+        back.show_test_picture(width, height, rgba)
     }
 
     /// See [`crate::Gpu::test_gamma_seq`].
-    pub(crate) fn gamma_seq() -> u32 {
-        // SAFETY: a plain getter.
-        unsafe { ffi::hle_disp_gamma_seq() }
+    pub(crate) fn gamma_seq(s: &EngineShared) -> u32 {
+        s.vk_back().map_or(0, |b| b.test_gamma_seq())
     }
 }

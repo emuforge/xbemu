@@ -14,7 +14,7 @@ fn main() {
     if let Some(log) = git(&["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]) {
         println!("cargo:rerun-if-changed={log}");
     }
-    let sources = ["apps", "crates", "vendor", "Cargo.toml", "Cargo.lock"];
+    let sources = ["apps", "crates", "Cargo.toml", "Cargo.lock"];
     for source in sources {
         println!("cargo:rerun-if-changed=../../{source}");
     }

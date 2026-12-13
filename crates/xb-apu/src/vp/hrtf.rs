@@ -1,0 +1,434 @@
+//! 31-tap Head-Related Transfer Function (HRTF) binaural filter for 3D voices.
+//!
+//! Performs per-ear 31-tap HRIR convolution with fractional interaural time
+//! difference (ITD) linear interpolation and per-frame parameter ramping across
+//! 32 samples, using a mirrored delay line and reversed, zero-padded tap arrays
+//! so each convolution window is contiguous, as the reference does.
+
+use xb_types::state::{StateIo, Stateful};
+
+use crate::regs::NUM_SAMPLES_PER_FRAME;
+
+/// Number of samples processed per HRTF frame.
+pub const HRTF_SAMPLES_PER_FRAME: usize = NUM_SAMPLES_PER_FRAME;
+
+/// Number of active HRIR convolution taps per ear.
+pub const HRTF_NUM_TAPS: usize = 31;
+
+/// Padded tap array length (31 taps plus 1 trailing zero tap for 32-wide alignment).
+pub const HRTF_TAPS_PADDED: usize = 32;
+
+/// Maximum interaural time difference delay in samples.
+pub const HRTF_MAX_DELAY_SAMPLES: usize = 42;
+
+/// Single-copy delay line length (`HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES`).
+pub const HRTF_BUFLEN: usize = HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES;
+
+/// Total number of entries in the voice processor's HRTF table.
+pub const HRTF_ENTRY_COUNT: usize = crate::regs::HRTF_ENTRY_COUNT;
+
+/// Mirrored delay buffer length (two copies of [`HRTF_BUFLEN`] plus 2 guard slots).
+const HRTF_MIRROR_BUF_LEN: usize = 2 * HRTF_BUFLEN + 2;
+
+/// A single entry in the voice processor's HRTF lookup table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HrtfEntry {
+    /// 31-tap HRIR filter coefficients for `[left, right]` ears.
+    pub hrir: [[f32; HRTF_NUM_TAPS]; 2],
+    /// Interaural time difference in samples (positive delays left, negative delays right).
+    pub itd: f32,
+}
+
+impl HrtfEntry {
+    /// Creates a zero-initialized HRTF table entry.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { hrir: [[0.0; HRTF_NUM_TAPS]; 2], itd: 0.0 }
+    }
+
+    /// Saves or loads the HRTF entry through `io`.
+    pub fn state(&mut self, io: &mut StateIo) {
+        io.io(&mut self.hrir);
+        io.io(&mut self.itd);
+    }
+}
+
+impl Default for HrtfEntry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stateful for HrtfEntry {
+    fn state(&mut self, io: &mut StateIo) {
+        Self::state(self, io);
+    }
+}
+
+/// Per-ear delay line and reversed HRIR coefficient state for [`HrtfFilter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HrtfChannel {
+    /// Mirrored delay line holding the last [`HRTF_BUFLEN`] samples at `i` and
+    /// `i + HRTF_BUFLEN`, with two guard elements for the padded zero tap.
+    pub buf: [f32; HRTF_MIRROR_BUF_LEN],
+    /// Active HRIR coefficients stored reversed (`tap k` at `HRTF_NUM_TAPS - 1 - k`)
+    /// with a trailing zero at index `HRTF_NUM_TAPS`.
+    pub hrir_coeff_cur: [f32; HRTF_TAPS_PADDED],
+    /// Target HRIR coefficients for the current frame, in the same reversed layout.
+    pub hrir_coeff_tar: [f32; HRTF_TAPS_PADDED],
+}
+
+impl HrtfChannel {
+    /// Creates a zero-initialized HRTF channel state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0.0; HRTF_MIRROR_BUF_LEN],
+            hrir_coeff_cur: [0.0; HRTF_TAPS_PADDED],
+            hrir_coeff_tar: [0.0; HRTF_TAPS_PADDED],
+        }
+    }
+
+    /// Saves or loads the channel state through `io`.
+    pub fn state(&mut self, io: &mut StateIo) {
+        io.io(&mut self.buf);
+        io.io(&mut self.hrir_coeff_cur);
+        io.io(&mut self.hrir_coeff_tar);
+    }
+}
+
+impl Default for HrtfChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stateful for HrtfChannel {
+    fn state(&mut self, io: &mut StateIo) {
+        Self::state(self, io);
+    }
+}
+
+/// Stateful stereo HRTF convolution filter for a single 3D voice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HrtfFilter {
+    /// Current write position in the mirrored delay line (`0..HRTF_BUFLEN`).
+    pub buf_pos: usize,
+    /// Per-ear delay lines and HRIR coefficients (`[left, right]`).
+    pub ch: [HrtfChannel; 2],
+    /// Current interaural time difference (samples).
+    pub itd_cur: f32,
+    /// Target interaural time difference (samples).
+    pub itd_tar: f32,
+    /// Whether parameters have been established from a previous frame. When false,
+    /// the next frame starts immediately at the target parameters without ramping.
+    pub params_set: bool,
+}
+
+impl HrtfFilter {
+    /// Creates a zero-initialized HRTF filter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf_pos: 0,
+            ch: [HrtfChannel::new(), HrtfChannel::new()],
+            itd_cur: 0.0,
+            itd_tar: 0.0,
+            params_set: false,
+        }
+    }
+
+    /// Resets the entire filter (delay lines, coefficients, ITD, and ramp flag) to zero.
+    #[inline]
+    pub fn init(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Clears only the delay-line history and write position, preserving coefficients.
+    #[inline]
+    pub fn clear_history(&mut self) {
+        self.buf_pos = 0;
+        self.ch[0].buf.fill(0.0);
+        self.ch[1].buf.fill(0.0);
+    }
+
+    /// Sets the target HRIR coefficients and ITD for the next frame.
+    ///
+    /// Taps are applied as written without normalization, reversed into the padded
+    /// internal buffer, and `itd` is clamped to `[-HRTF_MAX_DELAY_SAMPLES, HRTF_MAX_DELAY_SAMPLES]`,
+    /// matching hardware behavior as the reference does.
+    #[inline]
+    pub fn set_target_params(&mut self, hrir_coeff: &[[f32; HRTF_NUM_TAPS]; 2], itd: f32) {
+        let max_delay = HRTF_MAX_DELAY_SAMPLES as f32;
+        self.itd_tar = itd.min(max_delay).max(-max_delay);
+
+        for (channel, coeff) in self.ch.iter_mut().zip(hrir_coeff.iter()) {
+            for (dst, &src) in
+                channel.hrir_coeff_tar[..HRTF_NUM_TAPS].iter_mut().rev().zip(coeff.iter())
+            {
+                *dst = src;
+            }
+            channel.hrir_coeff_tar[HRTF_NUM_TAPS] = 0.0;
+        }
+    }
+
+    /// Sets target parameters directly from an [`HrtfEntry`].
+    #[inline]
+    pub fn set_target_entry(&mut self, entry: &HrtfEntry) {
+        self.set_target_params(&entry.hrir, entry.itd);
+    }
+
+    /// Commits target HRIR coefficients and ITD into the current active parameters.
+    #[inline]
+    pub fn settle_parameters(&mut self) {
+        for channel in &mut self.ch {
+            channel.hrir_coeff_cur = channel.hrir_coeff_tar;
+        }
+        self.itd_cur = self.itd_tar;
+    }
+
+    /// Returns `true` when current ITD and HRIR coefficients match their targets,
+    /// allowing per-sample coefficient interpolation to be skipped.
+    #[inline]
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        if self.itd_cur != self.itd_tar {
+            return false;
+        }
+        for channel in &self.ch {
+            for (&cur, &tar) in channel.hrir_coeff_cur.iter().zip(channel.hrir_coeff_tar.iter()) {
+                if cur.to_bits() != tar.to_bits() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Processes one 32-sample stereo frame through the HRTF filter.
+    ///
+    /// On a voice's first frame (`!self.params_set`), parameters snap immediately to
+    /// their target values. On subsequent frames where parameters changed, HRIR taps
+    /// and ITD ramp linearly across the 32 samples and settle at the end of the frame,
+    /// as the reference does.
+    pub fn process(
+        &mut self,
+        input: &[[f32; 2]; HRTF_SAMPLES_PER_FRAME],
+        output: &mut [[f32; 2]; HRTF_SAMPLES_PER_FRAME],
+    ) {
+        if !self.params_set {
+            self.settle_parameters();
+            self.params_set = true;
+        }
+        let settled = self.is_settled();
+
+        for (n, (inp, out)) in input.iter().zip(output.iter_mut()).enumerate() {
+            let iw = (n as f32) / (HRTF_SAMPLES_PER_FRAME as f32);
+            let itd = if settled {
+                self.itd_cur
+            } else {
+                self.itd_cur + (self.itd_tar - self.itd_cur) * iw
+            };
+            let pos = self.buf_pos % HRTF_BUFLEN;
+
+            for (ch, channel) in self.ch.iter_mut().enumerate() {
+                // Push new sample into both copies of the mirrored delay line.
+                let sample = inp[ch];
+                channel.buf[pos] = sample;
+                channel.buf[pos + HRTF_BUFLEN] = sample;
+
+                // Interaural time difference (channel delay): positive delays left,
+                // negative delays right.
+                let sign = if ch == 0 { 1.0_f32 } else { -1.0_f32 };
+                let d = (itd * sign).clamp(0.0, HRTF_MAX_DELAY_SAMPLES as f32);
+                let di = d as usize;
+                let dfrac = d - (di as f32);
+
+                // HRIR convolution: tap k reads the sample (di + k) back,
+                // buf[pos + HRTF_BUFLEN - di - k], traversed reversed from tap 30 up.
+                let w_base = pos + HRTF_BUFLEN - di - (HRTF_NUM_TAPS - 1);
+                let tar = (!settled).then_some(&channel.hrir_coeff_tar);
+                out[ch] = hrtf_dot(&channel.hrir_coeff_cur, tar, iw, &channel.buf, w_base, dfrac);
+            }
+
+            self.buf_pos = (pos + 1) % HRTF_BUFLEN;
+        }
+
+        self.settle_parameters();
+    }
+
+    /// Saves or loads the filter state through `io`.
+    pub fn state(&mut self, io: &mut StateIo) {
+        io.io(&mut self.buf_pos);
+        io.io(&mut self.ch);
+        io.io(&mut self.itd_cur);
+        io.io(&mut self.itd_tar);
+        io.io(&mut self.params_set);
+        if io.loading() {
+            self.buf_pos %= HRTF_BUFLEN;
+        }
+    }
+}
+
+impl Default for HrtfFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stateful for HrtfFilter {
+    fn state(&mut self, io: &mut StateIo) {
+        Self::state(self, io);
+    }
+}
+
+/// Evaluates the 32-element dot product of padded HRIR coefficients against a
+/// contiguous delay window, optionally interpolating taps across the frame (`tar`)
+/// and delay samples fractionally (`dfrac`).
+#[inline]
+fn hrtf_dot(
+    c: &[f32; HRTF_TAPS_PADDED],
+    tar: Option<&[f32; HRTF_TAPS_PADDED]>,
+    iw: f32,
+    buf: &[f32; HRTF_MIRROR_BUF_LEN],
+    w_base: usize,
+    dfrac: f32,
+) -> f32 {
+    let interp = dfrac > 0.0;
+    let w0 = 1.0 - dfrac;
+    let w = &buf[w_base..w_base + HRTF_TAPS_PADDED];
+    let w_prev = &buf[w_base - 1..w_base - 1 + HRTF_TAPS_PADDED];
+    let mut acc = 0.0_f32;
+
+    match (tar, interp) {
+        (None, false) => {
+            for (&cm, &wm) in c.iter().zip(w.iter()) {
+                acc += cm * wm;
+            }
+        }
+        (None, true) => {
+            for ((&cm, &wm), &wp) in c.iter().zip(w.iter()).zip(w_prev.iter()) {
+                let s = wm * w0 + wp * dfrac;
+                acc += cm * s;
+            }
+        }
+        (Some(tar), false) => {
+            for ((&cm, &tm), &wm) in c.iter().zip(tar.iter()).zip(w.iter()) {
+                let coeff = cm + (tm - cm) * iw;
+                acc += coeff * wm;
+            }
+        }
+        (Some(tar), true) => {
+            for (((&cm, &tm), &wm), &wp) in
+                c.iter().zip(tar.iter()).zip(w.iter()).zip(w_prev.iter())
+            {
+                let coeff = cm + (tm - cm) * iw;
+                let s = wm * w0 + wp * dfrac;
+                acc += coeff * s;
+            }
+        }
+    }
+
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_unit_tap_applies_fractional_itd_delay_to_left_channel() {
+        let mut filter = HrtfFilter::new();
+        let mut hrir = [[0.0_f32; HRTF_NUM_TAPS]; 2];
+        hrir[0][0] = 1.0;
+        hrir[1][0] = 1.0;
+        // Positive ITD delays left channel by 2.5 samples, right channel by 0.
+        filter.set_target_params(&hrir, 2.5);
+
+        let mut input = [[0.0_f32; 2]; HRTF_SAMPLES_PER_FRAME];
+        input[0] = [1.0, 1.0];
+        let mut output = [[0.0_f32; 2]; HRTF_SAMPLES_PER_FRAME];
+        filter.process(&input, &mut output);
+
+        // Right channel sees impulse immediately at sample 0.
+        assert_eq!(output[0][1], 1.0);
+        assert_eq!(output[1][1], 0.0);
+
+        // Left channel sees impulse split equally between samples 2 and 3.
+        assert_eq!(output[0][0], 0.0);
+        assert_eq!(output[1][0], 0.0);
+        assert!((output[2][0] - 0.5).abs() < 1e-6);
+        assert!((output[3][0] - 0.5).abs() < 1e-6);
+        assert_eq!(output[4][0], 0.0);
+    }
+
+    #[test]
+    fn coefficient_change_ramps_linearly_over_32_samples() {
+        let mut filter = HrtfFilter::new();
+        let mut hrir = [[0.0_f32; HRTF_NUM_TAPS]; 2];
+        hrir[0][0] = 1.0;
+        hrir[1][0] = 1.0;
+        filter.set_target_params(&hrir, 0.0);
+
+        // Prime first frame with DC = 1.0 (snaps directly to 1.0).
+        let dc = [[1.0_f32, 1.0_f32]; HRTF_SAMPLES_PER_FRAME];
+        let mut out = [[0.0_f32; 2]; HRTF_SAMPLES_PER_FRAME];
+        filter.process(&dc, &mut out);
+        assert_eq!(out[0][0], 1.0);
+        assert_eq!(out[31][0], 1.0);
+
+        // Change tap 0 to 0.0; next frame ramps across 32 steps.
+        hrir[0][0] = 0.0;
+        filter.set_target_params(&hrir, 0.0);
+        assert!(!filter.is_settled());
+        filter.process(&dc, &mut out);
+        assert!(filter.is_settled());
+
+        assert!((out[0][0] - 1.0).abs() < 1e-6);
+        assert!((out[16][0] - 0.5).abs() < 1e-6);
+        assert!((out[31][0] - (1.0 / 32.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn maximum_itd_delay_stays_within_bounds_over_many_frames() {
+        let mut filter = HrtfFilter::new();
+        let mut entry = HrtfEntry::new();
+        entry.hrir[0][HRTF_NUM_TAPS - 1] = 0.5;
+        entry.hrir[1][HRTF_NUM_TAPS - 1] = 0.5;
+        entry.itd = 100.0; // Clamped to +HRTF_MAX_DELAY_SAMPLES (42).
+        filter.set_target_entry(&entry);
+        assert_eq!(filter.itd_tar, HRTF_MAX_DELAY_SAMPLES as f32);
+
+        let input = [[0.25_f32, -0.25_f32]; HRTF_SAMPLES_PER_FRAME];
+        let mut output = [[0.0_f32; 2]; HRTF_SAMPLES_PER_FRAME];
+        for _ in 0..8 {
+            filter.process(&input, &mut output);
+        }
+        assert!((output[31][0] - 0.125).abs() < 1e-6);
+        assert!((output[31][1] + 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hrtf_savestate_round_trips_exact_state() {
+        let mut filter = HrtfFilter::new();
+        let mut entry = HrtfEntry::new();
+        entry.hrir[0][0] = 0.75;
+        entry.hrir[1][5] = -0.25;
+        entry.itd = -3.25;
+        filter.set_target_entry(&entry);
+
+        let input = [[0.5_f32, -0.5_f32]; HRTF_SAMPLES_PER_FRAME];
+        let mut output = [[0.0_f32; 2]; HRTF_SAMPLES_PER_FRAME];
+        filter.process(&input, &mut output);
+
+        let mut save = StateIo::save();
+        filter.state(&mut save);
+        let bytes = save.into_bytes();
+
+        let mut restored = HrtfFilter::new();
+        let mut load = StateIo::load(bytes);
+        restored.state(&mut load);
+        assert!(load.failed().is_none());
+        assert_eq!(restored, filter);
+    }
+}

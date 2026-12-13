@@ -153,6 +153,12 @@ pub struct TrackerStats {
 pub struct WriteTracker {
     protector: Arc<dyn PageProtector>,
     state: Box<[AtomicU8]>,
+    /// 1 bit per page: set when `(state & (CLEAN | STICKY)) != CLEAN`
+    /// (i.e. `test_and_clear` cannot fast-path return `false`).
+    dirty_bits: Box<[AtomicU64]>,
+    /// 1 bit per page: set when `(state & CLEAN) != 0`
+    /// (i.e. `set_dirty` cannot fast-path skip `transition`).
+    clean_bits: Box<[AtomicU64]>,
     lock: Mutex<()>,
     events: RwLock<Option<Arc<dyn TrackerEvents>>>,
     /// The last spurious fault: `pa << 32 | count`.
@@ -161,6 +167,30 @@ pub struct WriteTracker {
     stale_accesses: AtomicU64,
     spurious_faults: AtomicU64,
     protect_calls: AtomicU64,
+}
+
+#[inline]
+fn any_bit_set(bits: &[AtomicU64], pages: std::ops::Range<usize>) -> bool {
+    if pages.is_empty() {
+        return false;
+    }
+    let w0 = pages.start >> 6;
+    let w1 = (pages.end - 1) >> 6;
+    let first_mask = !0u64 << (pages.start & 63);
+    let rem = pages.end & 63;
+    let last_mask = if rem == 0 { !0u64 } else { (1u64 << rem) - 1 };
+    if w0 == w1 {
+        return (bits[w0].load(Ordering::Acquire) & first_mask & last_mask) != 0;
+    }
+    if (bits[w0].load(Ordering::Acquire) & first_mask) != 0 {
+        return true;
+    }
+    for word in &bits[(w0 + 1)..w1] {
+        if word.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+    }
+    (bits[w1].load(Ordering::Acquire) & last_mask) != 0
 }
 
 fn access_of(state: u8) -> Access {
@@ -179,9 +209,13 @@ impl WriteTracker {
     /// called until a page's access changes.
     #[must_use]
     pub fn new(ram_size: u32, protector: Arc<dyn PageProtector>) -> Self {
+        let npages = (ram_size / PAGE_SIZE) as usize;
+        let nwords = npages.div_ceil(64);
         Self {
             protector,
-            state: (0..ram_size / PAGE_SIZE).map(|_| AtomicU8::new(0)).collect(),
+            state: (0..npages).map(|_| AtomicU8::new(0)).collect(),
+            dirty_bits: (0..nwords).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            clean_bits: (0..nwords).map(|_| AtomicU64::new(0)).collect(),
             lock: Mutex::new(()),
             events: RwLock::new(None),
             spurious: AtomicU64::new(0),
@@ -189,6 +223,44 @@ impl WriteTracker {
             stale_accesses: AtomicU64::new(0),
             spurious_faults: AtomicU64::new(0),
             protect_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Sets any bitmap bits that will be `1` for `new` (caller holds `self.lock`).
+    #[inline]
+    fn mark_bits_set(&self, page: usize, new: u8) {
+        let word = page >> 6;
+        let bit = 1u64 << (page & 63);
+        if (new & (CLEAN | STICKY)) != CLEAN {
+            let cur = self.dirty_bits[word].load(Ordering::Relaxed);
+            if (cur & bit) == 0 {
+                self.dirty_bits[word].store(cur | bit, Ordering::Release);
+            }
+        }
+        if (new & CLEAN) != 0 {
+            let cur = self.clean_bits[word].load(Ordering::Relaxed);
+            if (cur & bit) == 0 {
+                self.clean_bits[word].store(cur | bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Updates both bitmaps to exactly reflect `new` (caller holds `self.lock`).
+    #[inline]
+    fn sync_bits(&self, page: usize, new: u8) {
+        let word = page >> 6;
+        let bit = 1u64 << (page & 63);
+        let want_dirty = (new & (CLEAN | STICKY)) != CLEAN;
+        let cur_d = self.dirty_bits[word].load(Ordering::Relaxed);
+        let next_d = if want_dirty { cur_d | bit } else { cur_d & !bit };
+        if next_d != cur_d {
+            self.dirty_bits[word].store(next_d, Ordering::Release);
+        }
+        let want_clean = (new & CLEAN) != 0;
+        let cur_c = self.clean_bits[word].load(Ordering::Relaxed);
+        let next_c = if want_clean { cur_c | bit } else { cur_c & !bit };
+        if next_c != cur_c {
+            self.clean_bits[word].store(next_c, Ordering::Release);
         }
     }
 
@@ -259,10 +331,15 @@ impl WriteTracker {
             };
             self.protect(start, n, access);
             if !tighten {
-                for s in &self.state[start..start + n] {
+                for (i, s) in self.state[start..start + n].iter().enumerate() {
                     if let Some(new) = f(s.load(Ordering::Acquire)) {
                         s.store(new, Ordering::Release);
+                        self.sync_bits(start + i, new);
                     }
+                }
+            } else {
+                for (i, s) in self.state[start..start + n].iter().enumerate() {
+                    self.sync_bits(start + i, s.load(Ordering::Acquire));
                 }
             }
         };
@@ -276,9 +353,11 @@ impl WriteTracker {
             let access = access_of(new);
             if access == access_of(old) {
                 s.store(new, Ordering::Release);
+                self.sync_bits(p, new);
                 flush(&mut run, &mut f);
                 continue;
             }
+            self.mark_bits_set(p, new);
             if tighten {
                 s.store(new, Ordering::Release);
             }
@@ -325,8 +404,14 @@ impl WriteTracker {
     /// and will be told (by the next call) of any store made after. False
     /// for a range outside RAM.
     pub fn test_and_clear(&self, pa: u32, len: u32) -> bool {
+        let pages = self.pages(pa, len);
+        // Fast path: 64-page bitmap check when every page is already clean and
+        // not sticky, avoiding both per-page byte loads and `self.lock`.
+        if !any_bit_set(&self.dirty_bits, pages.clone()) {
+            return false;
+        }
         let mut written = false;
-        self.transition(self.pages(pa, len), true, |s| {
+        self.transition(pages, true, |s| {
             written |= s & CLEAN == 0 || s & STICKY != 0;
             Some((s | CLEAN) & !STICKY)
         });
@@ -353,7 +438,7 @@ impl WriteTracker {
         // racing with this either stored its clean mark before the look
         // (the lock is taken as before) or reports the page written and its
         // caller reads the bytes after, which were stored before this call.
-        if self.state[pages.clone()].iter().all(|s| s.load(Ordering::Acquire) & CLEAN == 0) {
+        if !any_bit_set(&self.clean_bits, pages.clone()) {
             return;
         }
         self.transition(pages, false, |s| (s & CLEAN != 0).then_some(s & !CLEAN));

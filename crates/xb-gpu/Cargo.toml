@@ -1,6 +1,6 @@
 [package]
 name = "xb-gpu"
-description = "NV2A GPU: register front end and the push-buffer renderer (vendored C, Vulkan)."
+description = "NV2A GPU: register front end and pure-Rust Vulkan push-buffer renderer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
-build = "build.rs"
-links = "xbased_hle"
 
 [lints]
 workspace = true
@@ -24,17 +22,9 @@ testing = []
 xb-types = { path = "../xb-types" }
 log = "0.4.29"
 libc = "0.2.190"
-# MIT OR Apache-2.0. The headless surface (headless.rs); the renderer itself
-# is C and loads Vulkan through volk.
+# MIT OR Apache-2.0. Pure-Rust Vulkan bindings for the renderer and headless surface.
 ash = "0.38.0"
-
-[build-dependencies]
-cc = { version = "1.2.62", features = ["parallel"] }
-cmake = "0.1.58"
 
 [dev-dependencies]
 # Itself, with the tests' functions (`testing`).
 xb-gpu = { path = ".", features = ["testing"] }
-ash-window = "0.13.0"
-winit = "0.30.13"
-raw-window-handle = "0.6.2"

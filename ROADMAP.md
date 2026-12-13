@@ -6,8 +6,7 @@ Where xbemu is going. `docs/status.md` says where it is.
 
 - Run original Xbox games and homebrew straight from a disc image, with the
   console's kernel reimplemented on the host: no BIOS, no dashboard.
-- A core in pure Rust. The GPU renderer and the audio processor are vendored
-  C today and are the two pieces left to port.
+- A core in pure Rust, with no vendored C/C++ code.
 - Full speed on modest hardware, and wide compatibility, measured title
   by title.
 - A core that keeps
@@ -40,9 +39,7 @@ Where xbemu is going. `docs/status.md` says where it is.
    [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
    and an automatic measurement of it. Then work where a measurement shows a title
    bound by the emulator.
-4. **The renderer and the APU in Rust**, piece by piece, each checked
-   against the C it replaces.
-5. **Platforms**, below.
+4. **Platforms**, below.
 
 ## Platforms
 

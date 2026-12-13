@@ -45,29 +45,24 @@ jobs:
           path: forge
           persist-credentials: false
 
-      - name: Install MoltenVK and the C build's tools
+      - name: Install MoltenVK
         run: |
           set -eu
           # Only what is fetched is tried again
           for n in 1 2 3 4 5; do
-            brew install molten-vk ninja && break
+            brew install molten-vk && break
             [ "$n" -lt 5 ] || exit 1
             sleep $((n * 10))
           done
           brew list --versions molten-vk
 
-      # The crates and the third-party sources, not the build's own output:
-      # a release is built from nothing
+      # The crates, not the build's own output: a release is built from nothing
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            xbemu/third_party
-          key: build-sources-macos-${{ hashFiles('xbemu/Cargo.lock', 'xbemu/tools/fetch-deps.sh') }}
-
-      - name: Fetch the third-party sources
-        run: xbemu/tools/fetch-deps.sh
+          key: build-sources-macos-${{ hashFiles('xbemu/Cargo.lock') }}
 
       - name: Build and package
         env:

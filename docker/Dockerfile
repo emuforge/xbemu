@@ -6,12 +6,12 @@
 # has. That is the build's floor; nothing newer may be linked in.
 FROM quay.io/pypa/manylinux_2_28_x86_64:latest
 
-# clang and lld: the vendored C is built with clang, as bitcode for the
-# link's LTO. alsa-lib and systemd (libudev) are the two libraries the
-# binary links; the window system and Vulkan are loaded at run time.
-# squashfs-tools and file are the AppImage's.
+# clang and lld: linker toolchain for Linux release builds. alsa-lib and
+# systemd (libudev) are the two libraries the binary links; the window system
+# and Vulkan are loaded at run time. squashfs-tools and file are the
+# AppImage's.
 RUN dnf install -y --setopt=install_weak_deps=False \
-        clang lld cmake ninja-build python3 git \
+        clang lld git \
         alsa-lib-devel systemd-devel \
         squashfs-tools file \
     && dnf clean all

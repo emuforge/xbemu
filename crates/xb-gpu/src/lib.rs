@@ -1,5 +1,5 @@
-//! NV2A GPU: the register front end (Rust) and the push-buffer renderer
-//! (vendored C, Vulkan).
+//! NV2A GPU: the register front end and the push-buffer Vulkan renderer, in
+//! pure Rust.
 //!
 //! A title's Direct3D drives the NV2A directly: it writes registers in the
 //! 16 MiB window at physical `0xFD00_0000` and fills a push buffer in guest
@@ -7,12 +7,11 @@
 //!
 //! * [`nv2a`] and [`timing`] are the registers as the guest sees them, the
 //!   interrupt line, the vertical blank and flip pacing.
-//! * The renderer under `vendor/xbased-hle` decodes the push buffer and
-//!   draws with Vulkan. It is built by `build.rs` and reaches the machine
-//!   only through its `host.h`, which [`ffi`] implements and forwards to a
-//!   [`GpuHost`] the machine provides.
-//! * [`present`] puts the picture and the core's overlay in the front end's
-//!   window.
+//! * `hle`, `pb`, `shader`, `tex`, `vsh_cpu`, and `vk` decode channel 0's
+//!   push buffer, track render-target coherence, compile NV2A shaders to
+//!   SPIR-V, and render with Vulkan (`ash`).
+//! * [`present`] holds presentation settings, overlay validation, and
+//!   frame-rate counters.
 //! * [`share`] gives the picture to a front end that draws it itself: in
 //!   buffers its OpenGL imports, or as pixels.
 //!
@@ -21,9 +20,8 @@
 //! The machine creates one [`Gpu`] ([`Gpu::new`]), maps the register window
 //! and forwards guest accesses to [`Gpu::mmio_read`] / [`Gpu::mmio_write`],
 //! wires its write tracker to [`MemEvents`], and calls [`Gpu::title_start`]
-//! once the XBE is mapped. The front end takes a [`Presenter`] and calls
-//! [`Presenter::present`] in a loop on one thread, or draws the picture
-//! itself: [`Gpu::shared_picture`] or [`Gpu::read_picture`], woken by
+//! once the XBE is mapped. The front end draws the picture itself via
+//! [`Gpu::shared_picture`] or [`Gpu::read_picture`], woken by
 //! [`Gpu::set_frame_waker`].
 //!
 //! # Threads
@@ -33,40 +31,55 @@
 //! | guest CPU | the machine | `mmio_read`/`mmio_write`, `title_start`, the [`MemEvents`] callbacks from page faults |
 //! | `nv2a-vblank` | [`Gpu::new`] | raises the vertical blank every frame of the video mode on the host clock |
 //! | `nv2a-ptimer` | [`Gpu::new`] | PTIMER's alarm interrupt on the guest's clock |
-//! | decode (`hle-pb`), render (`hle.render`), timeline, pipeline workers | the renderer, at `title_start` | the push buffer to Vulkan |
-//! | presenting | the front end | [`Presenter::present`] |
+//! | decode (`hle-pb`), render (`hle.render`), pipeline workers | the renderer, at `title_start` | the push buffer to Vulkan |
 //!
 //! Every method of [`Gpu`], [`Presenter`] and [`MemEvents`] may be called
 //! from any thread unless its documentation names one.
-//!
-//! # One per process
-//!
-//! The renderer keeps its state in C globals and has no teardown (its render
-//! thread is detached and the Vulkan device lives until the process exits),
-//! so a process can create one `Gpu`. Titles can follow each other in it
-//! ([`Gpu::title_stop`], [`Gpu::title_start`]). [`Gpu::shutdown`] stops the title's
-//! decoding, the timers and presentation and saves the shader caches; it
-//! does not free the device.
-//!
-//! `unsafe` is allowed in this crate: it calls C. The foreign functions are
-//! all declared in [`ffi`].
 
-pub mod ffi;
+mod engine;
 pub mod headless;
+#[expect(
+    dead_code,
+    reason = "internal HLE module exposes complete hardware/API surface and unit-tested helpers"
+)]
+mod hle;
 pub mod host;
 pub mod nv2a;
 mod os;
+#[expect(
+    dead_code,
+    reason = "internal push-buffer module exposes complete hardware/API surface and unit-tested helpers"
+)]
+mod pb;
 pub mod present;
 pub mod regs;
+#[expect(
+    dead_code,
+    reason = "internal shader module exposes complete hardware/API surface and unit-tested helpers"
+)]
+mod shader;
 pub mod share;
+#[expect(
+    dead_code,
+    reason = "internal texture module exposes complete NV2A format table and unit-tested helpers"
+)]
+mod tex;
 pub mod timing;
+#[expect(
+    dead_code,
+    reason = "internal Vulkan module exposes complete backend API surface and unit-tested helpers"
+)]
+mod vk;
+#[expect(
+    dead_code,
+    reason = "internal VSH CPU module exposes complete NV2A ISA surface and unit-tested helpers"
+)]
+mod vsh_cpu;
 
-use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use xb_types::irq::IrqHub;
 use xb_types::settings::{Aspect, Settings};
@@ -82,9 +95,12 @@ pub use share::SharedPicture;
 #[cfg(unix)]
 pub use share::{Shared, SharedBuffer};
 
-use ffi::{CDecoder, HostClock};
-use nv2a::{Nv2a, lock};
+use engine::EngineShared;
+use hle::mem::StaleNeighbourKind;
+use nv2a::lock;
+use pb::pbstate::{FullPbState, PBD_STATE_TAG, PBD_STATE_VERSION};
 use present::{PresentSettings, PresentShared};
+use vk::pipeasync::{PipeMode, PipeOptions};
 
 /// Physical address of the register window.
 pub const NV2A_MMIO_BASE: u32 = 0xFD00_0000;
@@ -100,7 +116,7 @@ pub enum ShaderMode {
     /// skipped until it is ready.
     Async,
     /// New pipelines compile on worker threads while interpreter pipelines
-    /// draw in their place. The reference's default.
+    /// draw in their place. The default.
     #[default]
     Hybrid,
 }
@@ -156,11 +172,9 @@ impl GpuConfig {
 /// Why a [`Gpu`] could not be created.
 #[derive(Debug)]
 pub enum GpuError {
-    /// This process already created a GPU (see "One per process" in the
-    /// crate documentation).
+    /// This process already has an active GPU.
     AlreadyCreated,
-    /// The cache directory could not be created or its path cannot be given
-    /// to C.
+    /// The cache directory could not be created.
     CacheDir(std::io::Error),
 }
 
@@ -237,9 +251,8 @@ pub struct GpuStats {
 /// Counts of the title's draws since boot, for judging the cost per draw.
 ///
 /// A draw is cheapest when it shares the previous draw's constants block
-/// and is joined with its neighbours into one host draw (the vendored
-/// `vk/batch.c`); a title whose draws do neither pays for each one on the
-/// decoder and the render thread.
+/// and is joined with its neighbours into one host draw; a title whose draws
+/// do neither pays for each one on the decoder and the render thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawStats {
     /// Draws the decoder emitted.
@@ -252,9 +265,9 @@ pub struct DrawStats {
     pub batches: u64,
 }
 
-/// The NV2A. One per process.
+/// The NV2A. One active instance per process.
 pub struct Gpu {
-    shared: &'static ffi::Shared,
+    shared: Arc<EngineShared>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -263,80 +276,61 @@ impl Gpu {
     /// threads, and the renderer's host side. No Vulkan yet; the device is
     /// created at [`Gpu::title_start`].
     ///
-    /// `host` is the machine; the GPU keeps it for the life of the process
-    /// (the renderer's threads can call it at any time, even after
-    /// [`Gpu::shutdown`]). `ram` and `ram_size` are the host's view of
+    /// `host` is the machine; `ram` and `ram_size` are the host's view of
     /// guest physical RAM (the mapping `xb_types::mem::PhysMem` reads).
     /// `irq` is the machine's interrupt hub; the GPU drives `Irq::Gpu`.
-    /// `surface` is the front end's window, or `None` to render without
-    /// presenting.
+    /// `surface` is kept for API compatibility; front ends render through
+    /// [`Gpu::shared_picture`] or [`Gpu::read_picture`].
     ///
     /// The vblank starts at once. Call [`Gpu::set_paused`] to hold it.
     ///
     /// # Errors
     ///
-    /// [`GpuError::AlreadyCreated`] on a second call in one process;
+    /// [`GpuError::AlreadyCreated`] on a second active GPU in one process;
     /// [`GpuError::CacheDir`] if `config.cache_dir` cannot be created.
     ///
     /// # Safety
     ///
     /// `ram` must be valid for reads and writes of `ram_size` bytes from any
-    /// thread **for the rest of the process's life**: the renderer's threads
-    /// read and write guest RAM through it (as a device's DMA does) and have
-    /// no end. The mapping must tolerate those accesses racing with the
-    /// guest's (a shared memory mapping does).
+    /// thread until [`Gpu::shutdown`] completes (or `Gpu` is dropped). The
+    /// mapping must tolerate those accesses racing with the guest's (a shared
+    /// memory mapping does).
     pub unsafe fn new(
         host: Arc<dyn GpuHost>,
         ram: *mut u8,
         ram_size: u32,
         irq: Arc<IrqHub>,
         config: GpuConfig,
-        surface: Option<Arc<dyn SurfaceProvider>>,
+        _surface: Option<Arc<dyn SurfaceProvider>>,
     ) -> Result<Self, GpuError> {
         std::fs::create_dir_all(&config.cache_dir).map_err(GpuError::CacheDir)?;
-        let mut base = config.cache_dir.to_string_lossy().into_owned();
-        if !base.ends_with('/') {
-            base.push('/');
-        }
-        let base = CString::new(base).map_err(|e| {
-            GpuError::CacheDir(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
-        })?;
 
-        let nv = Nv2a::new(irq, CDecoder, HostClock(host.clone()), ram_size);
         let present =
             PresentShared::new(PresentSettings::new(config.aspect, config.fxaa, config.show_fps));
-        let shared = Box::new(ffi::Shared::new(
-            nv,
-            host,
-            surface,
-            base,
-            clamp_scale(config.render_scale),
-            clamp_anisotropy(config.anisotropy),
-            present,
-        ));
-        let shared = shared.install().map_err(|_| GpuError::AlreadyCreated)?;
-
-        // SAFETY: the renderer's start-up sequence, in the reference's order:
-        // RAM first, then `hle_init`. `ram` is valid for `ram_size` bytes for
-        // the process's life (the caller's contract). Nothing else has called
-        // into the renderer yet (`install` succeeded once), so its globals
-        // are ours to initialize; `g_hle.posture` is written through a raw
-        // pointer before any renderer thread exists.
-        unsafe {
-            ffi::hle_guestmem_init(ram, u64::from(ram_size), 0);
-            ffi::hle_init();
-            (&raw mut ffi::g_hle.posture).write(ffi::HLE_POSTURE_REPLACE);
-            ffi::hle_pipe_set_options(
-                config.shaders == ShaderMode::Async,
-                config.prebuild_shaders,
-                config.shaders == ShaderMode::Hybrid,
-            );
-            // Whatever takes the frames applies the display's gamma ramp:
-            // the presenter where it draws, `share` in its pass.
-            ffi::hle_disp_gamma_by_consumer(true);
-            ffi::hle_present_set_vsync(config.vsync);
-        }
-        shared.started.store(true, Ordering::Release);
+        let pipe_opts = PipeOptions::from_mode(
+            match config.shaders {
+                ShaderMode::Sync => PipeMode::Sync,
+                ShaderMode::Async => PipeMode::Async,
+                ShaderMode::Hybrid => PipeMode::Hybrid,
+            },
+            config.prebuild_shaders,
+        );
+        // SAFETY: Caller's contract guarantees `ram` is valid for `ram_size`
+        // bytes across all GPU threads until shutdown.
+        let shared = unsafe {
+            EngineShared::new(
+                host,
+                ram,
+                ram_size,
+                irq,
+                config.cache_dir.clone(),
+                clamp_scale(config.render_scale),
+                clamp_anisotropy(config.anisotropy),
+                config.vsync,
+                pipe_opts,
+                present,
+            )?
+        };
         log::debug!(
             target: "gpu",
             "nv2a: {} MiB, render scale {}x, caches in {}",
@@ -345,12 +339,13 @@ impl Gpu {
             config.cache_dir.display(),
         );
 
-        let spawn = |name: &str, body: fn(&'static ffi::Shared)| {
+        let spawn = |name: &str, body: fn(&EngineShared)| {
+            let s = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
                     xb_types::thread::pacing();
-                    body(shared);
+                    body(&s);
                 })
                 .expect("spawning a GPU timer thread")
         };
@@ -406,39 +401,9 @@ impl Gpu {
     /// readable XBE ([`FatalKind::Title`]). The same value is kept for
     /// [`Gpu::fatal`].
     pub fn title_start(&self) -> Result<TitleInfo, Fatal> {
-        let s = self.shared;
-        // SAFETY: `hle_init` ran in `new`. `hle_title_start` reads guest
-        // memory through `hle_va_rw` and starts the renderer's threads; it is
-        // not reentrant, and callers are on the one guest-CPU thread.
-        unsafe { ffi::hle_title_start() };
-        // SAFETY: the title's fields of `g_hle` are written by
-        // `hle_title_start` on this thread only; plain reads of initialized
-        // integers.
-        let (fp, title_id, timedate) = unsafe {
-            let g = &raw const ffi::g_hle;
-            ((*g).fp, (*g).title_id, (*g).timedate)
-        };
-        let unavailable = ffi::unavailable_text();
-        // SAFETY: plain getters.
-        let (active, running) = unsafe { (ffi::hle_pb_active(), ffi::hle_back_running()) };
-        let failure = if !unavailable.is_empty() {
-            Some((FatalKind::Driver, unavailable))
-        } else if fp == 0 || !active {
-            Some((
-                FatalKind::Title,
-                "no usable XBE header at 0x00010000: the renderer is idle".to_owned(),
-            ))
-        } else if !running {
-            Some((FatalKind::Driver, "the Vulkan back end did not start".to_owned()))
-        } else {
-            None
-        };
-        if let Some((kind, text)) = failure {
-            s.set_fatal(kind, text);
-            return Err(self.fatal().expect("a fatal was just recorded"));
-        }
-        log::debug!(target: "gpu", "title {title_id:08x} in push-buffer mode");
-        Ok(TitleInfo { title_id, timedate })
+        let info = self.shared.title_start()?;
+        log::debug!(target: "gpu", "title {:08x} in push-buffer mode", info.title_id);
+        Ok(info)
     }
 
     /// The kernel's `AvSetDisplayMode(…, Mode, Format, Pitch, FrameBuffer)`:
@@ -457,14 +422,12 @@ impl Gpu {
         );
         self.shared.nv.set_refresh(hz);
         self.shared.nv.set_av_mode(mode);
-        if self.shared.started.load(Ordering::Acquire) {
-            // SAFETY: plain values; documented as callable from any thread
-            // (pb/pbmode.h), and `hle_init` ran.
-            unsafe {
-                ffi::hle_pb_display_mode(pitch, format, hz, self.shared.nv.av_mode_width());
-                if frame_buffer != 0 {
-                    ffi::hle_pb_display_fb(frame_buffer);
-                }
+        let width = self.shared.nv.av_mode_width();
+        self.shared.set_display_mode(pitch, format, hz, width);
+        if let Some(pm) = self.shared.pb_mode() {
+            pm.display_mode(pitch, format, hz, width);
+            if frame_buffer != 0 {
+                pm.display_fb(frame_buffer);
             }
         }
     }
@@ -504,22 +467,23 @@ impl Gpu {
     /// Render scale, 1 to 4: what the renderer sizes its images by when it
     /// next makes its device. [`Gpu::rescale`] makes that now.
     pub fn set_render_scale(&self, scale: u8) {
-        self.shared.render_scale.store(clamp_scale(scale), Ordering::Relaxed);
+        let clamped = clamp_scale(scale);
+        self.shared.render_scale.store(clamped, Ordering::Relaxed);
+        if let Some(back) = self.shared.vk_back() {
+            back.set_render_scale(clamped);
+        }
     }
 
     /// Applies a changed render scale to a running title: the renderer
     /// writes what it drew back to guest memory, forgets its targets and
-    /// textures and makes them again at the scale from that memory (the
-    /// vendored `hle_pb_rescale`). Call with the guest CPU paused; it waits
-    /// up to a second for the decoder. False when the decoder did not come
-    /// round in that time (it does it when it next runs) or no title runs.
+    /// textures and makes them again at the scale from that memory. Call with
+    /// the guest CPU paused; it waits up to a second for the decoder. False
+    /// when the decoder did not come round in that time or no title runs.
     pub fn rescale(&self) -> bool {
-        if !self.shared.started.load(Ordering::Acquire) {
+        let Some(pm) = self.shared.pb_mode() else {
             return false;
-        }
-        // SAFETY: callable from any thread once the renderer runs; it sets a
-        // request, kicks the decode thread and polls for its answer.
-        unsafe { ffi::hle_pb_active() && ffi::hle_pb_rescale(1_000_000_000) }
+        };
+        pm.active() && pm.rescale(1_000_000_000)
     }
 
     /// Stops the push-buffer decoder between two passes for a savestate:
@@ -528,23 +492,20 @@ impl Gpu {
     /// [`Gpu::unpark`] after. False if the decoder did not stop in two
     /// seconds (nothing is parked then).
     pub fn park(&self) -> bool {
-        if !self.shared.started.load(Ordering::Acquire) {
+        let Some(pm) = self.shared.pb_mode() else {
             return true;
-        }
-        // SAFETY: callable from any thread once the renderer runs.
-        let parked = unsafe { ffi::hle_pb_park(false, 2_000_000_000) };
+        };
+        let parked = pm.park(false, 2_000_000_000);
         if !parked {
-            // SAFETY: as above; withdraws the request.
-            unsafe { ffi::hle_pb_unpark() };
+            pm.unpark();
         }
         parked
     }
 
     /// Lets a parked decoder go on.
     pub fn unpark(&self) {
-        if self.shared.started.load(Ordering::Acquire) {
-            // SAFETY: callable from any thread once the renderer runs.
-            unsafe { ffi::hle_pb_unpark() };
+        if let Some(pm) = self.shared.pb_mode() {
+            pm.unpark();
         }
     }
 
@@ -554,19 +515,14 @@ impl Gpu {
     /// [`Gpu::title_stop`]. False if the decoder did not come round in two
     /// seconds; memory is then as it stands.
     pub fn write_back(&self) -> bool {
-        if !self.shared.started.load(Ordering::Acquire) {
+        let Some(pm) = self.shared.pb_mode() else {
+            return true;
+        };
+        if !pm.active() {
             return true;
         }
-        // SAFETY: callable from any thread once the renderer runs; the
-        // request is served by the decode thread, idle or stalled, and the
-        // wait only polls for that and for the GPU.
-        unsafe {
-            if !ffi::hle_pb_active() {
-                return true;
-            }
-            ffi::hle_pbd_keep(0, self.shared.nv.ram_size());
-            ffi::hle_pbd_keep_wait(2_000_000_000)
-        }
+        pm.keep(0, self.shared.nv.ram_size());
+        pm.keep_wait(2_000_000_000)
     }
 
     /// Ends the title for a restart: the decoder stops, the GPU finishes,
@@ -576,32 +532,18 @@ impl Gpu {
     /// memory. From then on nothing of this title lands in guest memory.
     /// False if the decoder or the GPU did not finish in two seconds: its
     /// work could still land there, and no other title can start.
-    ///
-    /// The next title starts anew even if it is the same XBE, which
-    /// `hle_title_start` alone would take for the one that runs.
     pub fn title_stop(&self) -> bool {
-        let s = self.shared;
-        if !s.started.load(Ordering::Acquire) {
-            return true;
-        }
-        // Parking sends what the decoder gathered and waits for the last of
-        // it. The timeline alone does not know of commands that the render
-        // thread has not submitted yet.
         if !self.park() {
             return false;
         }
-        s.nv.restart(|| {
-            // SAFETY: `hle_init` ran. `hle_title_stop` ends the parked decode
-            // thread and joins it; the request to park is then withdrawn.
-            // The guest is stopped (the caller's contract) and `restart`
-            // holds the vertical blank off, the one other caller that kicks
-            // the decoder.
-            unsafe {
-                ffi::hle_title_stop();
-                ffi::hle_pb_unpark();
-            }
-            Self::drain()
-        })
+        let ok = self.shared.nv.restart(|| {
+            self.shared.stop_pb_mode();
+            self.shared.drain()
+        });
+        let bh = self.shared.barrier_host();
+        self.shared.barrier.clear_stale(&bh);
+        self.shared.barrier.report_reset(&bh);
+        ok
     }
 
     /// Writes the pipeline cache and the record of the pipelines made, as
@@ -609,66 +551,47 @@ impl Gpu {
     /// [`Gpu::title_stop`] returned `true`. False if there was nothing to
     /// write: the renderer never ran, or it lost its device.
     pub fn save_caches(&self) -> bool {
-        let s = self.shared;
-        if !s.started.load(Ordering::Acquire) || s.fatal_set.load(Ordering::Acquire) {
+        if self.shared.fatal_set.load(Ordering::Acquire) {
             return false;
         }
-        // SAFETY: plain getter.
-        if !unsafe { ffi::hle_back_running() } {
+        let Some(back) = self.shared.vk_back() else {
+            return false;
+        };
+        if !back.is_running() {
             return false;
         }
-        // SAFETY: the decoder is gone and the render thread has finished
-        // what it queued (`title_stop`, the caller's contract), so nothing
-        // else touches the caches' bookkeeping; as in `shutdown`.
-        unsafe { ffi::hle_back_save_caches() };
+        back.save_caches();
         log::debug!(target: "gpu", "shader caches saved");
         true
     }
 
-    /// Waits up to two seconds, with the decoder stopped, for the render
-    /// thread and the GPU to finish what it queued.
-    fn drain() -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        // SAFETY: plain getters, any thread.
-        while unsafe {
-            ffi::hle_back_running() && ffi::hle_tl_completed() < ffi::hle_tl_submitted()
-        } {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        true
-    }
-
     /// Saves the GPU's state, or replaces it with the stream's: the
-    /// register front end and the decoder's (the vendored records, as
-    /// bytes; a state of another build of them fails). The decoder must be
-    /// parked ([`Gpu::park`]). Loading, the decoder forgets its targets and
-    /// textures and makes them again from guest memory, which the caller
-    /// has already replaced.
+    /// register front end (`NV2A` v1) and the push-buffer decoder (`PBD ` v2).
+    /// The decoder must be parked ([`Gpu::park`]). Loading, the decoder
+    /// forgets its targets and textures and makes them again from guest
+    /// memory, which the caller has already replaced.
     pub fn state(&self, io: &mut xb_types::state::StateIo) {
         let loading = io.loading();
         io.section(*b"NV2A", 1, |io, _| self.shared.nv.state(io));
-        io.section(*b"PBD ", 1, |io, _| {
-            let started = self.shared.started.load(Ordering::Acquire);
-            let mut bytes = if loading || !started {
-                Vec::new()
+        io.section(PBD_STATE_TAG, PBD_STATE_VERSION, |io, version| {
+            if loading && version != PBD_STATE_VERSION {
+                io.fail("the state's renderer part is of another format");
+                return;
+            }
+            let pm = self.shared.pb_mode();
+            let mut full = if loading {
+                FullPbState::default()
             } else {
-                // SAFETY: the decoder is parked (the caller's contract); a
-                // NULL buffer only asks for the size.
-                let need = unsafe { ffi::hle_pb_state_bytes(std::ptr::null_mut(), 0) };
-                let mut b = vec![0u8; need];
-                // SAFETY: as above; `b` is valid for `b.len()` bytes.
-                let wrote = unsafe { ffi::hle_pb_state_bytes(b.as_mut_ptr(), b.len()) };
-                b.truncate(wrote.min(need));
-                b
+                pm.as_ref().and_then(|p| p.state_save()).unwrap_or_default()
             };
-            io.blob(&mut bytes);
-            if loading && io.failed().is_none() && started && !bytes.is_empty() {
-                // SAFETY: the decoder is parked; `bytes` is valid for its length.
-                if !unsafe { ffi::hle_pb_state_put(bytes.as_ptr(), bytes.len()) } {
-                    io.fail("the state's renderer part is of another build");
+            full.state_body(io, version);
+            if loading && io.failed().is_none() && full.active {
+                if let Some(p) = pm {
+                    if !p.state_load(&full) {
+                        io.fail("the renderer could not restore the saved decoder state");
+                    }
+                } else {
+                    io.fail("no active renderer decoder to restore saved state into");
                 }
             }
         });
@@ -677,18 +600,19 @@ impl Gpu {
     /// Forced anisotropic filtering (0, 2, 4, 8, 16): applies to samplers
     /// the renderer creates from now on.
     pub fn set_anisotropy(&self, level: u8) {
-        self.shared.anisotropy.store(clamp_anisotropy(level), Ordering::Relaxed);
+        let clamped = clamp_anisotropy(level);
+        self.shared.anisotropy.store(clamped, Ordering::Relaxed);
+        if let Some(back) = self.shared.vk_back() {
+            back.set_anisotropy(clamped.max(1));
+        }
     }
 
-    /// Vertical sync of the window's presents: the swapchain is made again
-    /// at the next present.
+    /// Vertical sync preference.
     pub fn set_vsync(&self, on: bool) {
-        // SAFETY: sets two plain flags the presenter reads at its next frame
-        // (documented "applied at the next frame", vk/swapchain.h).
-        unsafe { ffi::hle_present_set_vsync(on) };
+        self.shared.vsync.store(on, Ordering::Relaxed);
     }
 
-    /// Picture shape; eased in over a fifth of a second.
+    /// Picture shape.
     pub fn set_aspect(&self, aspect: Aspect) {
         self.shared.present.settings.set_aspect(aspect);
     }
@@ -698,7 +622,7 @@ impl Gpu {
         self.shared.present.settings.set_fxaa(on);
     }
 
-    /// The frame rate in the window's corner (drawn by the presenter).
+    /// The frame rate in the window's corner.
     pub fn set_show_fps(&self, on: bool) {
         self.shared.present.settings.set_show_fps(on);
     }
@@ -717,15 +641,9 @@ impl Gpu {
     // ---- pause, status, shutdown ----
 
     /// The guest is paused (`true`) or runs again: while paused no vblank is
-    /// raised and PTIMER's alarm does not fire. Presentation is unaffected:
-    /// [`Presenter::present`] keeps showing the last frame and the overlay.
+    /// raised and PTIMER's alarm does not fire.
     pub fn set_paused(&self, paused: bool) {
         self.shared.nv.set_paused(paused);
-        if paused && self.shared.started.load(Ordering::Acquire) {
-            // SAFETY: tells the renderer's stutter monitor not to measure the
-            // pause; a no-op when the monitor is not built in.
-            unsafe { ffi::hle_hitch_pause() };
-        }
     }
 
     /// The host display refreshed at `ns` (`CLOCK_MONOTONIC`), as a
@@ -761,29 +679,28 @@ impl Gpu {
     /// Counters and frame rate.
     #[must_use]
     pub fn stats(&self) -> GpuStats {
-        let s = self.shared;
+        let s = &self.shared;
         let mut st = GpuStats {
             vblanks: s.nv.vblank_count(),
             frame: s.present.stats(),
             ..GpuStats::default()
         };
-        // SAFETY: getters documented as callable from any thread; the back
-        // end's are read only once it runs (its locks exist then).
-        unsafe {
-            if ffi::hle_back_running() {
-                let d = ffi::hle_disp_stats();
-                st.frames = ffi::hle_back_swap_count();
-                st.flips = d.presented;
-                st.dropped = d.dropped;
-                st.presents = ffi::hle_present_count();
-                let (mut ff, mut skipped, mut tex_defs) = (0u64, 0u64, 0u64);
-                ffi::hle_pbd_draw_counts(&mut st.draws.draws, &mut ff, &mut skipped, &mut tex_defs);
-                st.draws.shared_constants = ffi::hle_pbd_const_reuses();
-                ffi::hle_batch_stats(&mut st.draws.batches, &mut st.draws.joined);
+        if let Some(back) = s.vk_back() {
+            if back.is_running() {
+                let d = back.display().stats();
+                let b = back.batch_stats();
+                st.frames = back.swap_count();
+                st.flips = d.swaps;
+                st.dropped = d.drops;
+                st.draws.batches = b.batches;
+                st.draws.joined = b.joined;
             }
-            let (mut done, mut total) = (0u32, 0u32);
-            ffi::hle_pipe_progress(&mut done, &mut total);
-            st.prebuild = (done, total);
+            st.prebuild = back.prebuild_progress();
+        }
+        if let Some(pbd) = s.pb_draw_shared() {
+            let dc = pbd.draw_counts();
+            st.draws.draws = dc.draws;
+            st.draws.shared_constants = pbd.const_reuses();
         }
         st
     }
@@ -791,13 +708,13 @@ impl Gpu {
     /// The handle the front end presents with.
     #[must_use]
     pub fn presenter(&self) -> Presenter {
-        Presenter { shared: self.shared }
+        Presenter { shared: Arc::clone(&self.shared) }
     }
 
     /// The renderer's write-tracking callbacks, for the machine's tracker.
     #[must_use]
     pub fn mem_events(&self) -> MemEvents {
-        MemEvents { shared: self.shared }
+        MemEvents { shared: Arc::clone(&self.shared) }
     }
 
     // ---- pictures for a front end that draws them itself (`share`) ----
@@ -811,7 +728,7 @@ impl Gpu {
     /// shares only with an OpenGL whose UUIDs are the same.
     #[must_use]
     pub fn uuids(&self) -> Option<([u8; 16], [u8; 16])> {
-        share::uuids(self.shared)
+        share::uuids(&self.shared)
     }
 
     /// Turns sharing on ([`Gpu::shared_picture`]) or off. On: the first
@@ -824,7 +741,7 @@ impl Gpu {
     /// text says why). The pixels ([`Gpu::read_picture`]) work regardless.
     #[cfg(unix)]
     pub fn share_pictures(&self, on: bool) -> Result<(), String> {
-        share::share_pictures(self.shared, on)
+        share::share_pictures(&self.shared, on)
     }
 
     /// The newest frame the title flipped to, through FXAA when it is on
@@ -835,7 +752,7 @@ impl Gpu {
     /// setting and the ramp as they were (or no frame yet). [`Shared`] says
     /// what the front end has to do. Never blocks on the GPU; takes the
     /// renderer's queue lock for one submission. Counts the frame for
-    /// [`FrameStats`] as [`Presenter::present`] does. One thread at a time.
+    /// [`FrameStats`]. One thread at a time.
     ///
     /// # Errors
     ///
@@ -844,7 +761,7 @@ impl Gpu {
     /// reads pixels.
     #[cfg(unix)]
     pub fn shared_picture(&self) -> Result<Shared, String> {
-        share::shared_picture(self.shared)
+        share::shared_picture(&self.shared)
     }
 
     /// The pixels of a picture, through the same pass into memory the host
@@ -861,7 +778,7 @@ impl Gpu {
     ///
     /// The pass failed, or its memory could not be made.
     pub fn read_picture(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
-        share::read_picture(self.shared, into)
+        share::read_picture(&self.shared, into)
     }
 
     /// The front frame as it is now, through the same pass, into `into` as
@@ -875,7 +792,7 @@ impl Gpu {
     ///
     /// As [`Gpu::read_picture`].
     pub fn read_picture_now(&self, into: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
-        share::read_picture_now(self.shared, into)
+        share::read_picture_now(&self.shared, into)
     }
 
     /// Sets what is called, from any thread and with no lock of the GPU's
@@ -897,7 +814,7 @@ impl Gpu {
     /// the upload failed.
     #[cfg(feature = "testing")]
     pub fn show_test_picture(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-        share::testing::show(self.shared, width, height, rgba)
+        share::testing::show(&self.shared, width, height, rgba)
     }
 
     /// For tests: the display's gamma ramp's sequence number, which changes
@@ -905,46 +822,25 @@ impl Gpu {
     #[cfg(feature = "testing")]
     #[must_use]
     pub fn test_gamma_seq(&self) -> u32 {
-        share::testing::gamma_seq()
+        share::testing::gamma_seq(&self.shared)
     }
 
-    /// Stops the GPU: presentation, the vblank and alarm threads, and the
-    /// title's decoding; then writes the pipeline cache and the record of
-    /// the pipelines made. Call after the guest CPU has stopped for good.
-    /// Idempotent; also run on drop.
-    ///
-    /// The Vulkan device and the renderer's idle threads stay until the
-    /// process exits (the renderer has no teardown).
+    /// Stops the GPU: presentation, the vblank and alarm threads, the title's
+    /// decoding, and the Vulkan backend; writes the pipeline cache and the
+    /// record of the pipelines made. Call after the guest CPU has stopped for
+    /// good. Idempotent; also run on drop.
     pub fn shutdown(&self) {
-        let s = self.shared;
+        let s = &self.shared;
         if s.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        // A present under way finishes first; later ones return at once.
         s.present.wait_idle();
         share::shutdown(s);
         s.nv.stop();
         for t in lock(&self.threads).drain(..) {
             let _ = t.join();
         }
-        if !s.started.load(Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: `hle_init` ran. `hle_title_stop` joins the decode thread;
-        // the guest is stopped (the caller's contract), so nothing kicks it
-        // meanwhile.
-        unsafe { ffi::hle_title_stop() };
-        // SAFETY: plain getter.
-        if unsafe { ffi::hle_back_running() } && !s.fatal_set.load(Ordering::Acquire) {
-            // The render thread finishes what the decoder queued, then idles.
-            Self::drain();
-            // SAFETY: the decoder is gone and the render thread has no
-            // commands, so nothing else touches the cache's bookkeeping; the
-            // write itself is the one the renderer's own save worker does off
-            // the render thread.
-            unsafe { ffi::hle_back_save_caches() };
-            log::debug!(target: "gpu", "shader caches saved");
-        }
+        s.shutdown_backend();
         log::debug!(target: "gpu", "nv2a: stopped");
     }
 }
@@ -955,90 +851,38 @@ impl Drop for Gpu {
     }
 }
 
-/// Presents the picture in the front end's window. Cheap to copy.
-///
-/// The front end calls [`Presenter::present`] in a loop on **one** thread
-/// (any thread; its main thread or one made for it). That thread is where
-/// the surface is created ([`SurfaceProvider::create_surface`]) and where the
-/// swapchain lives.
-#[derive(Clone, Copy)]
+/// Handle to presentation status and settings. Cheap to clone.
+#[derive(Clone)]
 pub struct Presenter {
-    shared: &'static ffi::Shared,
+    shared: Arc<EngineShared>,
 }
 
 impl Presenter {
-    /// Draws one refresh into the window, whose drawable is `width` by
-    /// `height` pixels now: the newest frame the title flipped to,
-    /// letterboxed to the aspect setting, with FXAA if set, the display's
-    /// gamma ramp, the frame rate if set and the overlay over the picture.
-    ///
-    /// Blocks for about one frame at most: for the swapchain's next image
-    /// when there is something new to draw, or up to 4 ms for a new frame
-    /// when there is not (the window keeps the last picture). Passing a new
-    /// size is all a resize needs; the swapchain is made again.
-    ///
-    /// Returns `false` when nothing could be drawn: the renderer is not up
-    /// yet (before [`Gpu::title_start`]), there is no surface, the window
-    /// has no area, or the GPU was shut down. The caller should wait a few
-    /// milliseconds before trying again.
-    ///
-    /// While the guest is paused this keeps working: the last frame and the
-    /// current overlay are shown.
+    /// Direct window swapchain presentation (unused by front ends that draw
+    /// via [`Gpu::shared_picture`] / [`Gpu::read_picture`]); always returns
+    /// `false`.
     pub fn present(&self, width: u32, height: u32) -> bool {
-        present::present(self.shared, width, height)
+        present::present(&self.shared, width, height)
     }
 
-    /// Replaces the overlay: an RGBA image composited over the game picture
-    /// at every present, stretched to the picture's rectangle (so it keeps
-    /// its place and shape under any window size or aspect setting), or
-    /// `None` to remove it. The pixels are copied. Any thread; takes effect
-    /// at the next present.
-    ///
-    /// Returns `false` if the image's size is 0 or over 8192 or `rgba` is
-    /// shorter than `width * height * 4`.
+    /// Validates an overlay RGBA image. Returns `false` if the image's size
+    /// is 0 or over 8192 or `rgba` is shorter than `width * height * 4`.
     pub fn set_overlay(&self, image: Option<OverlayImage<'_>>) -> bool {
         self.shared.present.set_overlay(image)
     }
 
-    /// The window (or its surface) was replaced: the next present drops the
-    /// swapchain and the old surface and asks the [`SurfaceProvider`] for a
-    /// new one. A surface the driver reports lost is replaced without this.
-    pub fn reset_surface(&self) {
-        self.shared.present.reset_surface();
+    /// No-op kept for API compatibility.
+    pub fn reset_surface(&self) {}
+
+    /// No-op kept for API compatibility (returns `false`).
+    pub fn screenshot(&self, _path: &std::path::Path) -> bool {
+        false
     }
 
-    /// Asks for a picture of the window as the next present draws it (the
-    /// frame placed and filtered, the overlay over it), written to `path`: a
-    /// JPEG if the name ends in `.jpg`, else a 32-bit BMP. Poll
-    /// [`Presenter::screenshot_result`] for the outcome. Returns `false` if
-    /// the path cannot be given to C (over 500 bytes or an interior NUL).
-    pub fn screenshot(&self, path: &std::path::Path) -> bool {
-        let Some(c) = path_cstring(path) else { return false };
-        self.shared.present.screenshot(c);
-        true
-    }
-
-    /// How the screenshot asked for `path` ended: `None` not yet (or another
-    /// path's), `Some(Ok(()))` written, `Some(Err(why))` not. Reports once.
+    /// No-op kept for API compatibility (returns `None`).
     #[must_use]
-    pub fn screenshot_result(&self, path: &std::path::Path) -> Option<Result<(), String>> {
-        let c = path_cstring(path)?;
-        // SAFETY: a plain getter; false before the presenter's state exists.
-        if !unsafe { ffi::hle_back_running() } {
-            return None;
-        }
-        let mut why = [0 as std::ffi::c_char; 160];
-        // SAFETY: `c` is NUL-terminated and `why` is writable for its length;
-        // the function reads an atomic and copies a string.
-        match unsafe { ffi::hle_present_shot_end(c.as_ptr(), why.as_mut_ptr(), why.len()) } {
-            0 => None,
-            1 => Some(Ok(())),
-            _ => {
-                // SAFETY: the function NUL-terminates `why` within its length.
-                let text = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) };
-                Some(Err(text.to_string_lossy().into_owned()))
-            }
-        }
+    pub fn screenshot_result(&self, _path: &std::path::Path) -> Option<Result<(), String>> {
+        None
     }
 
     /// Frame rate figures.
@@ -1056,34 +900,32 @@ impl Presenter {
 
 /// The renderer's side of write tracking: what the machine's tracker
 /// (`xb-mem`) must call when the guest touches tracked memory, and when the
-/// machine itself writes or frees guest RAM. These are the calls into the
-/// renderer's write barrier (`mem/barrier.c`). Cheap to copy; every method is
+/// machine itself writes or frees guest RAM. Cheap to clone; every method is
 /// a no-op before the renderer is initialized.
 ///
 /// Several of them wait for the GPU on the calling thread (that is their
 /// purpose: the guest's store must not overtake GPU work that reads the old
 /// bytes). They call [`GpuHost::guest_hold`] around the wait.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct MemEvents {
-    shared: &'static ffi::Shared,
+    shared: Arc<EngineShared>,
 }
 
 impl MemEvents {
     #[inline]
     fn live(&self) -> bool {
-        self.shared.started.load(Ordering::Acquire)
+        self.shared.started.load(Ordering::Acquire) && !self.shared.closed.load(Ordering::Acquire)
     }
 
     /// The guest is about to store `len` bytes at physical `pa` on a page
     /// tracking made clean ([`GpuHost::mem_test_and_clear`],
     /// [`GpuHost::mem_rearm`]). Call on the faulting (guest-CPU) thread
     /// before making the page writable; may wait for the GPU.
-    /// (`hle_mem_first_write`.)
     #[inline]
     pub fn first_write(&self, pa: u32, len: u32) {
         if self.live() {
-            // SAFETY: plain values; `hle_init` ran (`live`).
-            unsafe { ffi::hle_mem_first_write(u64::from(pa), len) };
+            let bh = self.shared.barrier_host();
+            self.shared.barrier.first_write(&bh, u64::from(pa), len);
         }
     }
 
@@ -1091,67 +933,64 @@ impl MemEvents {
     /// the image newer than the memory is written into it and the page given
     /// back (through [`GpuHost::mem_noaccess`] with `on = false`), then the
     /// access can run again. `write`: a store, or not known. May wait for the
-    /// GPU. (`hle_mem_stale_access_rw`.)
+    /// GPU.
     #[inline]
     pub fn stale_access(&self, pa: u32, write: bool) {
         if self.live() {
-            // SAFETY: as above.
-            unsafe { ffi::hle_mem_stale_access_rw(pa, write) };
+            let bh = self.shared.barrier_host();
+            self.shared.barrier.stale_access_rw(&bh, pa, write);
         }
     }
 
     /// Whether guest bytes `[lo, hi)` (physical, on one page without access)
     /// are the guest's own beside a render target's. Ask before
     /// [`MemEvents::stale_access`] when the faulting access's span is known.
-    /// (`hle_mem_stale_neighbour`.)
     #[inline]
     #[must_use]
     pub fn stale_neighbour(&self, lo: u32, hi: u32) -> StaleNeighbour {
         if !self.live() {
             return StaleNeighbour::No;
         }
-        // SAFETY: as above.
-        match unsafe { ffi::hle_mem_stale_neighbour(lo, hi) } {
-            1 => StaleNeighbour::Emulate,
-            2 => StaleNeighbour::Reopened,
-            _ => StaleNeighbour::No,
+        let bh = self.shared.barrier_host();
+        match self.shared.barrier.stale_neighbour(&bh, lo, hi) {
+            StaleNeighbourKind::None => StaleNeighbour::No,
+            StaleNeighbourKind::Emulate => StaleNeighbour::Emulate,
+            StaleNeighbourKind::Reopened => StaleNeighbour::Reopened,
         }
     }
 
     /// The host or a device wrote `[pa, pa + len)` through the RAM view: its
     /// CPU cache lines are cleaned before the GPU next reads the pages in
     /// place. The tracker calls this from [`GpuHost::mem_set_dirty`] and
-    /// [`GpuHost::mem_landed`]. (`hle_mem_host_wrote`.)
+    /// [`GpuHost::mem_landed`].
     #[inline]
     pub fn host_wrote(&self, pa: u32, len: u32) {
         if self.live() {
-            // SAFETY: as above.
-            unsafe { ffi::hle_mem_host_wrote(pa, len) };
+            self.shared.barrier.host_wrote(pa, len);
         }
     }
 
     /// Memory in `[pa, pa + len)` written by the host or a device is newer
     /// than any image guarded over it: the guards go. The tracker calls this
     /// from [`GpuHost::mem_set_dirty`] when a page of the range has no guest
-    /// access. (`hle_barrier_unguard_range`.)
+    /// access.
     #[inline]
     pub fn unguard_range(&self, pa: u32, len: u32) {
         if self.live() {
-            // SAFETY: as above.
-            unsafe { ffi::hle_barrier_unguard_range(pa, len) };
+            let bh = self.shared.barrier_host();
+            self.shared.barrier.unguard_range(&bh, pa, len);
         }
     }
 
     /// The kernel freed the guest memory `[pa, pa + len)`: guards over it are
     /// dropped and nothing the GPU drew lands in it later.
-    /// (`hle_barrier_freed`, `hle_tl_land_freed`.)
     #[inline]
     pub fn freed(&self, pa: u32, len: u32) {
         if self.live() {
-            // SAFETY: as above.
-            unsafe {
-                ffi::hle_barrier_freed(pa, len);
-                ffi::hle_tl_land_freed(pa, len);
+            let bh = self.shared.barrier_host();
+            self.shared.barrier.freed(&bh, pa, len);
+            if let Some(back) = self.shared.vk_back() {
+                back.timeline().land_freed(pa, len);
             }
         }
     }
@@ -1160,44 +999,32 @@ impl MemEvents {
     /// read): the GPU progress it must wait for first, or 0 for none. That
     /// thread calls [`MemEvents::wait_fence`] with it before writing and
     /// reports the write with [`GpuHost::mem_set_dirty`] after.
-    /// (`hle_mem_write_fence`.)
     #[inline]
     #[must_use]
     pub fn write_fence(&self, pa: u32, len: u32) -> u64 {
         if !self.live() {
             return 0;
         }
-        // SAFETY: as above.
-        unsafe { ffi::hle_mem_write_fence(pa, len) }
+        let bh = self.shared.barrier_host();
+        self.shared.barrier.write_fence(&bh, pa, len)
     }
 
     /// Waits for the GPU progress [`MemEvents::write_fence`] returned.
-    /// (`hle_mem_wait_fence`.)
     #[inline]
     pub fn wait_fence(&self, value: u64) {
         if value != 0 && self.live() {
-            // SAFETY: as above.
-            unsafe { ffi::hle_mem_wait_fence(value) };
+            let bh = self.shared.barrier_host();
+            self.shared.barrier.wait_fence(&bh, value);
         }
     }
 }
 
-/// `path` for the presenter, whose path buffer holds 512 bytes.
-fn path_cstring(path: &std::path::Path) -> Option<CString> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.len() > 500 {
-        return None;
-    }
-    CString::new(bytes).ok()
+fn clamp_scale(scale: u8) -> u8 {
+    scale.clamp(1, 4)
 }
 
-fn clamp_scale(scale: u8) -> i32 {
-    i32::from(scale.clamp(1, 4))
-}
-
-/// The level at or below `level` among 0, 2, 4, 8, 16, as the reference
-/// rounds it.
-fn clamp_anisotropy(level: u8) -> i32 {
+/// The level at or below `level` among 0, 2, 4, 8, 16.
+fn clamp_anisotropy(level: u8) -> u8 {
     match level {
         16.. => 16,
         8.. => 8,

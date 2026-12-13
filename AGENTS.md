@@ -32,11 +32,8 @@ Set by the project's owner; these outrank convenience.
   full-system emulation.
   The console's own firmware is locked (encrypted), so it is not watched either
   ([where that stops](https://github.com/emuforge/harness/blob/main/guides/firmware.md#why-this-is-allowed-and-where-it-stops)).
-- **Pure Rust is the goal**, here and for every emuforge emulator. The
-  vendored C (the GPU renderer and the APU) is what is left to port. When
-  work touches vendored C, take the chance to move that piece into Rust if it
-  can be done without a known loss of performance; reuse C only behind a
-  narrow seam, and never add to it what Rust can do.
+- **Pure Rust.** Every crate in the workspace, including the GPU renderer and
+  the APU, is pure Rust with no vendored C/C++ libraries.
 - **Efficiency matters.** Titles should run at full speed on modest
   hardware. Measure before and after a change that claims speed.
 - **We talk about what xbemu does and why.** No comparison of xbemu's speed
@@ -85,12 +82,10 @@ Set by the project's owner; these outrank convenience.
 
 xbemu derives from xbased, which derives from hakuX, which derives from xemu.
 That makes GPL-3.0-or-later a requirement, not a choice, for everything here.
-The vendored APU keeps its own notices (LGPL-2.1+, GPL-2.0+, BSD-3).
 
 - The lineage is credited in `ATTRIBUTION.md` and the README, once and
   accurately. Rust source files do not name the files they were written
   from.
-- Vendored C under `vendor/` MUST keep its original headers and notices.
 - A new dependency MUST have a GPLv3-compatible license.
 - No commercial game data, BIOS or EEPROM images go in the repository or CI.
   The lab's small pictures of titles, for the compatibility site, are the one
@@ -119,9 +114,8 @@ implements the trait.
   `xb-apu` and `xb-core`. Every other crate has `#![forbid(unsafe_code)]`, the
   app (`apps/xbemu`) included. Every `unsafe` block MUST have a `// SAFETY:`
   comment and every `unsafe fn` a `# Safety` section.
-- **C code** exists only as vendored libraries under `vendor/` (the GPU
-  renderer and the APU), each behind one crate. New C glue MUST NOT be added
-  when Rust can do the job without a known performance loss.
+- **No vendored C/C++ code.** New C or C++ sources MUST NOT be added to the
+  repository.
 - **Lints:** `cargo clippy --workspace --all-targets -- -D warnings` MUST pass.
   Fix the code rather than `#[allow]`. An exception uses
   `#[expect(..., reason = "...")]`.
@@ -178,10 +172,6 @@ Rules that outlive any one change. Breaking one needs the owner's word.
 - **A setting applies while a title runs** unless the console or the
   machine makes that impossible; one that needs the console turned on
   again says so in the menu (`Setting::at_reset`).
-- **Changes to vendored C** are small, sit inside `#if defined(XBEMU_HOST)`,
-  are marked `xbemu:` in the source and are listed in that directory's
-  `PATCHES.md` with what they change and why. Without the define the file
-  compiles as upstream's.
 
 ## Tests
 

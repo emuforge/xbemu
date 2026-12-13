@@ -17,8 +17,8 @@ on it is on [emuforge.org](https://emuforge.org/emulators/xbemu/compatibility/).
 | CPU: KVM backend | working; a developer option (`XBEMU_CPU=kvm`). Its savestates do not load on the translator |
 | CPU: interpreter | working; the backend of hosts without the other two (macOS on Apple silicon), where hot blocks are compiled to AArch64 code. Slower than the other backends: a title's heavier scenes do not reach full speed |
 | Kernel (HLE) | 219 exports implemented, 36 stand-ins, 82 unimplemented, which stop the guest with a clear message (`docs/hw/kernel-exports.md`) |
-| GPU | the vendored C renderer on Vulkan, behind a Rust register front end; render scale up to 4x. On macOS through MoltenVK, which lacks point-mode polygons, sampler LOD bias and wide lines |
-| Audio | the vendored C APU, 48 kHz stereo output |
+| GPU | pure-Rust NV2A register front end, push-buffer decoder, shader compiler, and Vulkan renderer (`ash`); render scale up to 4x. On macOS through MoltenVK, which lacks point-mode polygons, sampler LOD bias and wide lines |
+| Audio | pure-Rust MCPX APU (voice processor and DSP56300 with x86-64 JIT), 48 kHz stereo output |
 | App | forge-app's, as in every emuforge emulator: window, menu, keys, gamepads, sound, slots and screenshots (`apps/xbemu/README.md`). Pictures are shared with its OpenGL without a copy where both are on one GPU and driver, and go through memory otherwise |
 | Input | up to four gamepads through `gilrs`, with pressure for the analog buttons and both rumble motors; the keyboard plays port 1. The mapping is changed on the menu's Controls page |
 | Menu | Guide button, F1 or Escape; stops the title; settings are saved |
@@ -97,7 +97,7 @@ Known problems with titles:
 
 - Platforms other than Linux x86-64, macOS (Apple silicon), and Android arm64 (`ROADMAP.md`). Intel macOS is deferred until it has a fast CPU backend.
 - A library with the C API, libretro (below), and WebAssembly (live core with
-  vendored C Vulkan renderer, threads and native x86-64/KVM CPU backends).
+  Vulkan renderer, threads and native x86-64/KVM CPU backends).
   `--core` keeps the picture and the sound in the program's own window and sound
   device: a front end cannot take them yet.
 - Memory by name for tools (`read_memory` and `write_memory` on the control
@@ -118,8 +118,8 @@ runs one frame and returns, and it hands over that frame as plain pixels or
 draws it into an OpenGL or Vulkan context that the front end gives it. xbemu
 does not work that way. The Xbox runs by itself, on threads of its own (the
 guest CPU, the GPU's vertical blank, the APU) at the console's own pace, and its
-renderer draws with a Vulkan instance and device of its own, which the C
-renderer makes itself. A frame cannot be asked for, and the picture is on a GPU
+renderer draws with a Vulkan instance and device of its own, which `xb-gpu`
+makes itself. A frame cannot be asked for, and the picture is on a GPU
 that libretro did not give it. forge's libretro adapter therefore refuses a
 console that runs by itself, and the C API does too. To become a libretro core,
 xbemu needs: its renderer to draw with the Vulkan device that libretro's front
@@ -151,6 +151,5 @@ that are known: the rest of the list has not been checked point by point.
 | 5. The base and settings | the base is xbemu's own features. Its settings are a list of data in the app (`apps/xbemu/src/main.rs`), not in the core, so another front end cannot read them. Widescreen applies when the console is turned on again |
 | 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
-| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them, with the debug switches of the vendored C, which have not been checked one by one |
+| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them |
 | 9. Tested in every mode | CI does not run the program: `--core` and `--control` were tested by hand on a hidden screen, as no workflow has a disc |
-| 10. Rust | the renderer and the APU are vendored C |

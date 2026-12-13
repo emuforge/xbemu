@@ -6,9 +6,9 @@
 # With names, it runs only those parts: tools/check.sh format clippy. CI runs
 # each part by its name, so every part is here, and in no workflow.
 #
-# Needs the build's toolchain, cargo-deny and forge-docs (docs/development.md);
-# tools/fetch-deps.sh must have run. The release packages are not built here:
-# tools/docker-build.sh and forge's release/build-macos.sh make those.
+# Needs the build's toolchain, cargo-deny and forge-docs (docs/development.md).
+# The release packages are not built here: tools/docker-build.sh and forge's
+# release/build-macos.sh make those.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { echo "check: $*" >&2; "$@"; }

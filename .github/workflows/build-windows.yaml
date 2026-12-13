@@ -3,8 +3,7 @@ name: Build (Windows)
 # The Windows release build and its portable archive, uploaded as the artifact
 # dist-windows-<arch>. Called by ci.yaml (docs/releasing.md).
 #
-# Built on windows-latest with MSVC + LLVM clang (the vendored C renderer and
-# APU use GNU C extensions) and CMake (for glslang). Packaging is forge's
+# Built on windows-latest with MSVC (pure Rust). Packaging is forge's
 # release/build-windows.sh, the same as for every other emuforge emulator.
 
 on:
@@ -46,18 +45,13 @@ jobs:
           path: forge
           persist-credentials: false
 
-      # The crates and the third-party sources, not the build's own output:
-      # a release is built from nothing
+      # The crates, not the build's own output: a release is built from nothing
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            xbemu/third_party
-          key: build-sources-windows-${{ hashFiles('xbemu/Cargo.lock', 'xbemu/tools/fetch-deps.sh') }}
-
-      - name: Fetch the third-party sources
-        run: xbemu/tools/fetch-deps.sh
+          key: build-sources-windows-${{ hashFiles('xbemu/Cargo.lock') }}
 
       - name: Build and package
         env:

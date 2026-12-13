@@ -1,6 +1,5 @@
-# Build output, and the third-party sources tools/fetch-deps.sh fetches.
+# Build output.
 /target/
-/third_party/
 # A developer's own notes, reference clones and measurements.
 /local/
 # Logs and frame dumps of runs.

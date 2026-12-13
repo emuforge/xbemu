@@ -1,11 +1,10 @@
 //! What the GPU needs from the machine and from the front end.
 //!
-//! The vendored renderer asks its host for everything through one C header,
-//! `vendor/xbased-hle/hw/xbox/hle/host.h`. This crate implements that header
-//! (`ffi.rs`); the parts only the machine can answer are forwarded to a
-//! [`GpuHost`], which `xb-core` implements. The front end supplies a
-//! [`SurfaceProvider`] so the presenter can draw into its window without
-//! knowing which window system made it.
+//! The parts of the machine the renderer needs (guest memory, interrupts,
+//! display timing, and diagnostics) are provided through [`GpuHost`], which
+//! `xb-core` implements. The front end supplies a [`SurfaceProvider`] so the
+//! presenter can draw into its window without knowing which window system made
+//! it.
 
 use std::ffi::{CStr, c_void};
 

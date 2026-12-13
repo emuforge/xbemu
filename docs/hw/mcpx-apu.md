@@ -1,9 +1,7 @@
 # The MCPX APU
 
-The audio processor in the Xbox's MCPX southbridge, as xbemu emulates it.
-Source for everything here: the vendored C
-(`vendor/xbased-apu/native/dev/apu`), cited by file. The Rust side is
-`crates/xb-apu`.
+The audio processor in the Xbox's MCPX southbridge, as xbemu emulates it in
+pure Rust (`crates/xb-apu`).
 
 ## What a title sees
 
@@ -16,14 +14,14 @@ directly: there is no kernel audio API.
 | Interrupt | line 5 (`xb_types::irq::Irq::Apu`), level triggered |
 | Guest RAM | voice table, buffer page tables, notifiers, DSP scratch and FIFOs, all by physical address |
 
-The window has four parts (`apu.c` `route`):
+The window has four parts:
 
 | Offset | Part | Handler |
 |---|---|---|
-| `0x00000` | device registers (`NV_PAPU_*`, `apu_regs.h`) | `apu.c` |
-| `0x20000` | voice processor methods (`NV1BA0_PIO_*`) | `vp/vp.c` |
-| `0x30000` | global processor: its X/Y/P memories, mix buffer, reset | `dsp/gp_ep.c` |
-| `0x50000` | encode processor: its memories, reset | `dsp/gp_ep.c` |
+| `0x00000` | device registers (`NV_PAPU_*`) | `device.rs` |
+| `0x20000` | voice processor methods (`NV1BA0_PIO_*`) | `vp/` |
+| `0x30000` | global processor: its X/Y/P memories, mix buffer, reset | `gp_ep.rs` / `dsp/` |
+| `0x50000` | encode processor: its memories, reset | `gp_ep.rs` / `dsp/` |
 
 Accesses are 32-bit in practice; `Apu::mmio_read`/`mmio_write` take 1, 2 or 4
 bytes.

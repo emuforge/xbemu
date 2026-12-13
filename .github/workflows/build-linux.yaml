@@ -51,15 +51,13 @@ jobs:
           cache-from: type=gha,scope=toolchain-${{ inputs.libc }}-${{ inputs.arch }}
           cache-to: type=gha,mode=max,scope=toolchain-${{ inputs.libc }}-${{ inputs.arch }}
 
-      # The crates and the third-party sources, not the build's own output:
-      # a release is built from nothing
+      # The crates, not the build's own output: a release is built from nothing
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/docker/cargo-home/registry
             target/docker/cargo-home/git
-            target/docker/deps
-          key: build-sources-${{ hashFiles('Cargo.lock', 'tools/fetch-deps.sh') }}
+          key: build-sources-${{ hashFiles('Cargo.lock') }}
 
       - name: Build and package
         env:

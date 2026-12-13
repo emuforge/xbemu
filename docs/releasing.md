@@ -33,7 +33,7 @@ newer on x86-64, which every distribution of the last several years has
 on musl (Alpine, Void's musl flavor) need a build of their own, which is
 planned and will be named `-linux-musl`.
 
-The binary links only the C and C++ runtimes, `libasound` and `libudev`.
+The binary links only the C runtime, `libasound` and `libudev`.
 The window system (Wayland or X11) and Vulkan are loaded at run time from
 the host, so the host's own GPU driver is used. Nothing else is bundled,
 which is why the AppImage is little more than the binary.
@@ -56,7 +56,7 @@ menu. From a terminal it also takes the same arguments as on Linux
 (`xbemu.app/Contents/MacOS/xbemu game.iso`, or `open -a xbemu --args game.iso`).
 
 The build runs on a macOS runner, not in a container: Homebrew's
-`molten-vk` and `ninja`, `tools/fetch-deps.sh`, then forge's
+`molten-vk`, then forge's
 `release/build-macos.sh` with `ARCHS=arm64` and `MOLTENVK=brew`. It builds
 with `MACOSX_DEPLOYMENT_TARGET` 12.0, writes the newer of the binary's and
 MoltenVK's minimum macOS versions into `Info.plist`, refuses a MoltenVK that
