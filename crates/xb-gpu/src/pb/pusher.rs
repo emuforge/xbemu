@@ -162,6 +162,8 @@ pub struct Pusher {
     pub data: u64,
     /// Cumulative jump, call, and return branches followed.
     pub branches: u64,
+    /// Reusable prefetch staging buffer (avoids zeroing 4 KB on every `run`).
+    fetch_buf: Vec<u32>,
 }
 
 impl Pusher {
@@ -171,9 +173,10 @@ impl Pusher {
         Self { dma_base, dma_limit, ..Self::default() }
     }
 
-    /// Resets all pusher state and rebinds it to `[dma_base, dma_base + dma_limit]`.
+    /// Resets all pusher state and rebinds it to `[dma_base, dma_limit]`.
     pub fn reset(&mut self, dma_base: u32, dma_limit: u32) {
-        *self = Self::new(dma_base, dma_limit);
+        let fetch_buf = std::mem::take(&mut self.fetch_buf);
+        *self = Self { dma_base, dma_limit, fetch_buf, ..Self::default() };
     }
 
     fn fail(&mut self, err: PbError, word: u32) -> PbError {
@@ -197,11 +200,17 @@ impl Pusher {
         let mut step = PbStep::Go;
         let mut invalidate = false;
         let run_bit = if self.noninc { PB_RUN_NONINC } else { PB_RUN_INC };
+        let run_map = sink.run_map().map(|m| m as *const [u8; 2048]);
         let mut i = 0usize;
         let n_sz = words.len();
         while i < n_sz && step == PbStep::Go {
-            let allow_run = match sink.run_map() {
-                Some(map) => (map[((self.method >> 2) & 0x7FF) as usize] & run_bit) != 0,
+            let allow_run = match run_map {
+                // SAFETY: `run_map` returns a static or immutable table on `sink` whose address
+                // does not change during `dispatch_words`; if a sink returns a non-static table,
+                // we still only read it when `sink` is not mutated concurrently.
+                Some(ptr) => unsafe {
+                    ((*ptr)[((self.method >> 2) & 0x7FF) as usize] & run_bit) != 0
+                },
                 None => true,
             };
             let mut k = 0usize;
@@ -251,11 +260,31 @@ impl Pusher {
         F: FnMut(u32, &mut [u32]) -> bool,
         S: PbSink,
     {
-        const PB_PREFETCH_WORDS: u32 = 64;
+        const PB_PREFETCH_WORDS: u32 = 256;
         if let Some(err) = self.error {
             return Err(err);
         }
-        let mut buf = [0u32; PB_FETCH_MAX];
+        let mut buf = std::mem::take(&mut self.fetch_buf);
+        if buf.len() < PB_FETCH_MAX {
+            buf.resize(PB_FETCH_MAX, 0);
+        }
+        let res = self.run_with_buf(put, fetch, sink, &mut buf);
+        self.fetch_buf = buf;
+        res
+    }
+
+    fn run_with_buf<F, S>(
+        &mut self,
+        put: u32,
+        fetch: &mut F,
+        sink: &mut S,
+        buf: &mut [u32],
+    ) -> Result<(), PbError>
+    where
+        F: FnMut(u32, &mut [u32]) -> bool,
+        S: PbSink,
+    {
+        const PB_PREFETCH_WORDS: u32 = 256;
         let mut buf_get = 0u32;
         let mut buf_len = 0usize;
         let mut branch_run = 0u32;

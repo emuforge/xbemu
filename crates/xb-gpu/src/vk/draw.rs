@@ -2326,7 +2326,7 @@ struct LastPipeKey {
     stride: u32,
     attr: [u32; HLE_DRAW_ATTRS],
     bind_stride: [u32; HLE_DRAW_MAX_BIND],
-    tex: [u32; HLE_TSS_STAGES],
+    tex_sig: [u32; HLE_TSS_STAGES],
     tex_unset: u32,
     tex_lin: u32,
     tex_ord: u32,
@@ -2485,6 +2485,7 @@ pub struct DrawEngine {
     st_valid: bool,
     state_gen: u64,
     stage_smp_cache: [(u64, u16, bool, u32, vk::Sampler); HLE_TSS_STAGES],
+    decl_cache: Option<(bool, u32, [u32; HLE_DRAW_ATTRS], DeclAttrs)>,
     pipe_cache: [Option<Box<LastPipeCache>>; 8],
     last_draw: Option<HleCmdDraw>,
     more_valid: bool,
@@ -2758,6 +2759,7 @@ impl DrawEngine {
             st_valid: false,
             state_gen: 1,
             stage_smp_cache: [(0, 0, false, 0, default_sampler); HLE_TSS_STAGES],
+            decl_cache: None,
             pipe_cache: [const { None }; 8],
             last_draw: None,
             more_valid: false,
@@ -4041,10 +4043,19 @@ impl DrawEngine {
 
         let prog = draw.vsh != 0;
         let decl = if draw.nbind != 0 {
-            let Ok(d) = self.builder.decl_attrs(draw, prog) else {
-                return;
-            };
-            d
+            if let Some((c_prog, c_nbind, c_attr, c_decl)) = self.decl_cache
+                && c_prog == prog
+                && c_nbind == draw.nbind
+                && c_attr == draw.attr
+            {
+                c_decl
+            } else {
+                let Ok(d) = self.builder.decl_attrs(draw, prog) else {
+                    return;
+                };
+                self.decl_cache = Some((prog, draw.nbind, draw.attr, d));
+                d
+            }
         } else {
             DeclAttrs::default()
         };
@@ -4056,13 +4067,15 @@ impl DrawEngine {
         // so `pc.tex` slots determine `lin_rect` eligibility (matching reference).
         let use_psh = self.state.psh != 0;
         let mut tex_words = [0u32; 4];
+        let mut tex_sig = [0u32; HLE_TSS_STAGES];
         let mut stage_slots = [0u32; 4];
         let mut stage_smps = [self.default_sampler; 4];
         let mut stage_flags = 0u32;
         if use_psh {
             for s in 0..HLE_TSS_STAGES {
-                let (slot, smp_idx, smp_handle) =
+                let (slot, smp_idx, smp_handle, sig) =
                     self.resolve_stage(ctx, draw, s, rt_id, false, &mut stage_flags);
+                tex_sig[s] = sig;
                 stage_slots[s] = slot;
                 stage_smps[s] = smp_handle;
                 tex_words[s] = if self.dev.caps().bindless {
@@ -4080,8 +4093,9 @@ impl DrawEngine {
                 }
                 let ki = s - ff_first;
                 let mut lin = 0u32;
-                let (slot, smp_idx, smp_handle) =
+                let (slot, smp_idx, smp_handle, sig) =
                     self.resolve_stage(ctx, draw, s, rt_id, true, &mut lin);
+                tex_sig[s] = sig;
                 stage_flags |= (((lin >> s) & 1) << ki)
                     | (((lin >> (s + 4)) & 1) << (ki + 4))
                     | (((lin >> (s + 8)) & 1) << (ki + 8));
@@ -4123,6 +4137,7 @@ impl DrawEngine {
                 fast_flags |= 1u8 << (4 + s);
             }
         }
+        let has_surf_tex = (tex_sig[0] | tex_sig[1] | tex_sig[2] | tex_sig[3]) & 0x8000_0000 != 0;
         let fast_key = LastPipeKey {
             state_gen: self.state_gen,
             surf_gen: ctx.surf_pool.meta_gen(),
@@ -4139,11 +4154,11 @@ impl DrawEngine {
             stride: draw.stride,
             attr: draw.attr,
             bind_stride: draw.bind_stride,
-            tex: draw.tex,
+            tex_sig,
             tex_unset: draw.tex_unset,
             tex_lin: draw.tex_lin,
             tex_ord: draw.tex_ord,
-            tex_rect: draw.tex_rect,
+            tex_rect: if has_surf_tex { draw.tex_rect } else { [0; HLE_TSS_STAGES] },
             taps: draw.taps,
             flags: fast_flags,
             ff_lights: draw.ff_lights,
@@ -6042,20 +6057,28 @@ impl DrawEngine {
         rt_id: u32,
         ff_mode: bool,
         flags: &mut u32,
-    ) -> (u32, u32, vk::Sampler) {
+    ) -> (u32, u32, vk::Sampler, u32) {
         let tid = draw.tex[stage];
         let ord = (draw.tex_ord >> (2 * stage)) & 3;
         let is_lin = ((draw.tex_lin >> stage) & 1) != 0;
         let mut lod_down = 0u16;
         let mut d16 = false;
-        let slot = if tid == 0 {
-            0
+        let (slot, tex_sig) = if tid == 0 {
+            (0, 0)
         } else if let Some(t) = ctx.surf_pool.get_tex(tid) {
             let lin_tx = crate::tex::fmt_info(t.xfmt).is_some_and(|fi| fi.is_linear());
             if lin_tx {
                 *flags |= 1u32 << stage;
             }
-            if let Some(&existing) = self.tex_slots.get(&tid) {
+            let sig = if tid == rt_id {
+                tid | 0x8000_0000
+            } else {
+                (t.xfmt & 0xFF)
+                    | (u32::from(t.is_volume) << 8)
+                    | (u32::from(t.faces == 6) << 9)
+                    | (1u32 << 10)
+            };
+            let sl = if let Some(&existing) = self.tex_slots.get(&tid) {
                 existing
             } else {
                 let (v2d, vcube, v3d, layout) = if t.is_volume {
@@ -6070,13 +6093,14 @@ impl DrawEngine {
                 } else {
                     0
                 }
-            }
+            };
+            (sl, sig)
         } else {
             lod_down = self.stage_lod_down(ctx.surf_pool, draw, stage, rt_id);
             let sfmt = Self::shadow_fmt(ctx.surf_pool, tid);
             let force_white = ff_mode && sfmt != 0;
             d16 = !ff_mode && sfmt == 2;
-            if force_white {
+            let sl = if force_white {
                 0
             } else if tid == rt_id
                 && ((draw.taps >> stage) & 1) != 0
@@ -6132,12 +6156,13 @@ impl DrawEngine {
                 }
             } else {
                 0
-            }
+            };
+            (sl, tid | 0x8000_0000)
         };
 
         let cached = self.stage_smp_cache[stage];
         if cached.0 == self.state_gen && cached.1 == lod_down && cached.2 == d16 {
-            return (slot, cached.3, cached.4);
+            return (slot, cached.3, cached.4, tex_sig);
         }
 
         let tss = &self.state.tss[stage];
@@ -6159,7 +6184,7 @@ impl DrawEngine {
         };
         let (smp_idx, smp_handle) = self.get_or_create_sampler(sk);
         self.stage_smp_cache[stage] = (self.state_gen, lod_down, d16, smp_idx, smp_handle);
-        (slot, smp_idx, smp_handle)
+        (slot, smp_idx, smp_handle, tex_sig)
     }
 
     fn get_or_create_sampler(&mut self, key: SamplerKey) -> (u32, vk::Sampler) {

@@ -34,9 +34,9 @@ use crate::hle::ring::{Arena, ArenaAlloc, ArenaSlice, CmdProducer};
 use crate::pb::kelvin::{
     KV_REGS, KelvinShadow, KvSavedState, PS_COUNT, PS_TEXMODES, RS_ALPHABLENDENABLE, RS_CULLMODE,
     RS_DESTBLEND, RS_FOGCOLOR, RS_FOGDENSITY, RS_FOGENABLE, RS_FOGEND, RS_FOGSTART,
-    RS_FOGTABLEMODE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_SRCBLEND, RS_ZENABLE, RS_ZWRITEENABLE,
-    TSS_ADDRESSU, TSS_ADDRESSV, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MINFILTER, color_xfmt,
-    default_nv2a_state, depth_xfmt,
+    RS_FOGTABLEMODE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_SRCBLEND, RS_ZENABLE, RS_ZFUNC,
+    RS_ZWRITEENABLE, TSS_ADDRESSU, TSS_ADDRESSV, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MINFILTER,
+    color_xfmt, default_nv2a_state, depth_xfmt,
 };
 use crate::pb::kvfmt::{blend_factor_forced_alpha, clear_color, color_has_forced_alpha};
 use crate::pb::pbres::{
@@ -7242,8 +7242,31 @@ impl PbDraw {
     /// active vertex array attribute (or from an inline vertex slice `inl_vert`)
     /// so a subsequent draw that disables an array inherits its final value.
     fn carry_latch(&mut self, last_idx: u32, inl_vert: Option<&[u32]>, io: &PbDrawIo<'_>) {
-        let mut inl_off = 0usize;
         let ram = self.ram_bytes(io);
+        if inl_vert.is_none() && self.vbind_cache_valid {
+            let mut m = self.vbind_cache_mask;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let fword = self.reg(0x1760 + 4 * (a as u32));
+                let fmt = fword & 0xFF;
+                let need = vimm_element_bytes(fmt);
+                if need == 0 || need > 16 {
+                    continue;
+                }
+                let base = u64::from(self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF);
+                let stride = u64::from(fword >> 8);
+                let pa = base + stride * u64::from(last_idx);
+                if pa + u64::from(need) <= ram
+                    && io.mem.read_bytes(pa as u32, &mut self.carry.raw[a][..need as usize])
+                {
+                    self.carry.fmt[a] = fmt;
+                    self.carry.mask |= 1u16 << a;
+                }
+            }
+            return;
+        }
+        let mut inl_off = 0usize;
         for a in 0..VIMM_ATTRS {
             let fword = self.reg(0x1760 + 4 * (a as u32));
             if ((fword >> 4) & 0xF) == 0 {
@@ -7273,9 +7296,6 @@ impl PbDraw {
                         let tail = words[w0 + full_words].to_le_bytes();
                         dst[full_words * 4..need_sz].copy_from_slice(&tail[..rem]);
                     }
-                    if need_sz < 16 {
-                        dst[need_sz..].fill(0);
-                    }
                     inl_off += ((attr_bytes(fword) + 3) & !3) as usize;
                     true
                 } else {
@@ -7286,16 +7306,8 @@ impl PbDraw {
                 let base = u64::from(self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF);
                 let stride = u64::from(fword >> 8);
                 let pa = base + stride * u64::from(last_idx);
-                if pa + u64::from(need) <= ram
+                pa + u64::from(need) <= ram
                     && io.mem.read_bytes(pa as u32, &mut self.carry.raw[a][..need_sz])
-                {
-                    if need_sz < 16 {
-                        self.carry.raw[a][need_sz..].fill(0);
-                    }
-                    true
-                } else {
-                    false
-                }
             };
             if ok {
                 self.carry.fmt[a] = fmt;
@@ -7868,7 +7880,16 @@ impl PbDraw {
         cmd.zconst = self.compute_zconst(is_prog, vuse, zscale);
         cmd.ff_ubo = HLE_DRAW_NO_UBO;
         cmd.dbg = 1;
-        cmd.flat2d = u32::from(self.is_flat2d(is_prog, vuse, io));
+        cmd.flat2d = if is_prog
+            && io.back.caps().render_scale > 1
+            && (self.bound_ds == 0
+                || self.last_state.rs[RS_ZENABLE] == 0
+                || self.last_state.rs[RS_ZFUNC] == 0x207)
+        {
+            u32::from(self.is_flat2d(is_prog, vuse, io))
+        } else {
+            0
+        };
 
         Some((is_prog, writes_fog, p_start, p_end))
     }
@@ -8459,28 +8480,54 @@ impl PbDraw {
             return;
         };
 
-        self.raw16.clear();
-        self.raw16.extend(self.idx.iter().map(|&v| (v - lo) as u16));
         let n_out = prim_count_with_fans(eff_pt, n, fans_as_lists);
         if n_out == 0 {
             self.pbres.arena_hold(false, io.arena, io.fe.last_value());
             return;
         }
-        self.idx16.resize(n_out as usize, 0);
-        let written =
-            prim_indices_with_fans(eff_pt, Some(&self.raw16), n, 0, fans_as_lists, &mut self.idx16);
-        let ib_bytes = (written * 2 + 4) as u32;
-        let res_host = BackResHost { back: io.back };
-        let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
-            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
-            return;
+        let written = if !prim_converted_with_fans(eff_pt, fans_as_lists) {
+            let written = self.idx.len();
+            let ib_bytes = (written * 2 + 4) as u32;
+            let res_host = BackResHost { back: io.back };
+            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            let Some(dst) = io.arena.slice_mut(ib_slice) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            for (&v, out) in self.idx.iter().zip(dst.as_chunks_mut::<2>().0) {
+                *out = ((v - lo) as u16).to_le_bytes();
+            }
+            cmd.ib_off = ib_slice.off;
+            written
+        } else {
+            self.raw16.clear();
+            self.raw16.extend(self.idx.iter().map(|&v| (v - lo) as u16));
+            self.idx16.resize(n_out as usize, 0);
+            let written = prim_indices_with_fans(
+                eff_pt,
+                Some(&self.raw16),
+                n,
+                0,
+                fans_as_lists,
+                &mut self.idx16,
+            );
+            let ib_bytes = (written * 2 + 4) as u32;
+            let res_host = BackResHost { back: io.back };
+            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            let Some(dst) = io.arena.slice_mut(ib_slice) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            copy_u16_slice_le(dst, &self.idx16[..written]);
+            cmd.ib_off = ib_slice.off;
+            written
         };
-        let Some(dst) = io.arena.slice_mut(ib_slice) else {
-            self.pbres.arena_hold(false, io.arena, io.fe.last_value());
-            return;
-        };
-        copy_u16_slice_le(dst, &self.idx16[..written]);
-        cmd.ib_off = ib_slice.off;
         cmd.count = written as u32;
 
         let last_v = *self.idx.last().unwrap_or(&lo);
