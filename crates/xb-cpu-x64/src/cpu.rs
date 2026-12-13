@@ -505,7 +505,15 @@ impl X64Cpu {
         let forbidden =
             matches!((info.allowed, needed), (Access::None, _) | (Access::Read, Access::ReadWrite));
         if forbidden {
-            return match bus.page_fault(va, Some(pa), write) {
+            let lazy = write && info.allowed == Access::Read;
+            if lazy {
+                self.mem.set_fault_vpn(Some(va / 4096));
+            }
+            let act = bus.page_fault(va, Some(pa), write);
+            if lazy {
+                self.mem.set_fault_vpn(None);
+            }
+            return match act {
                 FaultAction::Retry => again(self),
                 FaultAction::Raise => Next::Leave(self.raise_pf(va, true, write)),
             };
@@ -517,6 +525,9 @@ impl X64Cpu {
             self.code_writes += 1;
             self.cache.code_written(pa, &self.mem);
             return self.step(eip, None);
+        }
+        if write && self.mem.open_view_if_lazy(va) {
+            return again(self);
         }
         // Nothing forbids the access any more (another thread opened the
         // page between the fault and now): again.

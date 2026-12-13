@@ -142,9 +142,15 @@ impl Kernel {
 
     /// [`Kernel::update_time`] for guest time `now`.
     pub(crate) fn update_time_at(&mut self, now: u64) {
-        let t = (now.saturating_sub(self.ke.boot_ns) / 100).max(self.ke.times_t);
+        let prev = self.ke.times_t;
+        let t = now.saturating_sub(self.ke.boot_ns) / 100;
+        if t <= prev {
+            return;
+        }
         self.ke.times_t = t;
-        self.gm.kw32(self.data_addr_tick(), (t / 10000) as u32);
+        if t / 10000 != prev / 10000 {
+            self.gm.kw32(self.data_addr_tick(), (t / 10000) as u32);
+        }
         self.wr_ksystem_time(self.data_va[crate::ordinals::KE_INTERRUPT_TIME], t);
         self.wr_ksystem_time(
             self.data_va[crate::ordinals::KE_SYSTEM_TIME],

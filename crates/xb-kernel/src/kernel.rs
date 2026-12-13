@@ -1092,11 +1092,32 @@ impl Kernel {
     }
 
     pub(crate) fn kcall(&mut self, p: &mut dyn Platform, ordinal: u32) {
-        // One reading of the clock for both (a kernel call is made hundreds
-        // of thousands of times a second).
-        let now = self.now();
-        self.update_time_at(now);
-        self.clock_tick_at(p, now);
+        // Fast path: when the clock thread is publishing guest time and no
+        // timer, wait timeout, slice or device deadline is within the publish
+        // slack, skip reading the clock on every kernel call (still sampling
+        // exact time every 64 calls so sub-ms tick updates stay crisp).
+        const CLOCK_SLACK_NS: u64 = 5_000_000;
+        if self.dev_started
+            && (self.calls & 63) != 0
+            && let Some(pub_ns) = self.clock.published_ns()
+        {
+            let near = pub_ns.saturating_add(CLOCK_SLACK_NS);
+            let due_soon = self.timer.due.is_some_and(|d| near >= d)
+                || self.ke.wait_due.is_some_and(|d| near >= d)
+                || self.sched.slice_due.is_some_and(|d| near >= d)
+                || self.dev_due.is_some_and(|d| near >= d);
+            if !due_soon {
+                self.update_time_at(pub_ns);
+            } else {
+                let now = self.now();
+                self.update_time_at(now);
+                self.clock_tick_at(p, now);
+            }
+        } else {
+            let now = self.now();
+            self.update_time_at(now);
+            self.clock_tick_at(p, now);
+        }
         self.paging_refresh();
         let esp = self.esp();
         match ordinal {

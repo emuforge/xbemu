@@ -92,8 +92,9 @@ fn unrank(r: u8) -> Access {
 /// Per-physical-page state.
 #[derive(Clone, Default)]
 struct Phys {
-    /// Virtual page numbers that show this page.
-    views: Vec<u32>,
+    /// Virtual page numbers that show this page, paired with the host
+    /// protection [`rank`] currently applied to that view.
+    views: Vec<(u32, u8)>,
     /// Write tracking's restriction, as a [`rank`] (2: none).
     tracker: u8,
     /// The page holds translated code and is write protected for it.
@@ -118,7 +119,7 @@ impl State {
         let old = Pte(pte_tbl[vpn as usize].load(Ordering::Relaxed));
         if old.is_ram() {
             let views = &mut self.phys[(old.pa() / PAGE) as usize].views;
-            if let Some(i) = views.iter().position(|&v| v == vpn) {
+            if let Some(i) = views.iter().position(|&(v, _)| v == vpn) {
                 views.swap_remove(i);
             }
         }
@@ -143,6 +144,9 @@ pub(crate) struct Memory {
     space: GuestSpace,
     pte: Box<[AtomicU32]>,
     state: Mutex<State>,
+    /// Faulting virtual page during a write-tracking store fault (`u32::MAX`
+    /// when none), so opening a clean page only `mprotect`s the faulting view.
+    fault_vpn: AtomicU32,
 }
 
 impl Memory {
@@ -157,7 +161,42 @@ impl Memory {
                 (ram_size / PAGE) as usize
             ],
         };
-        Ok(Self { space, pte: pte.into_boxed_slice(), state: Mutex::new(state) })
+        Ok(Self {
+            space,
+            pte: pte.into_boxed_slice(),
+            state: Mutex::new(state),
+            fault_vpn: AtomicU32::new(u32::MAX),
+        })
+    }
+
+    pub(crate) fn set_fault_vpn(&self, vpn: Option<u32>) {
+        self.fault_vpn.store(vpn.unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+
+    /// Opens a single view that was left read-only while its physical page was
+    /// lazily opened through another view. Returns `true` if the view was
+    /// upgraded so the faulting store can retry.
+    pub(crate) fn open_view_if_lazy(&self, va: u32) -> bool {
+        let vpn = va / PAGE;
+        let mut s = self.lock();
+        let pte = Pte(self.pte[vpn as usize].load(Ordering::Relaxed));
+        if !pte.is_ram() {
+            return false;
+        }
+        let eff_r = rank(s.effective(pte));
+        if eff_r < 2 {
+            return false;
+        }
+        let ppn = (pte.pa() / PAGE) as usize;
+        let Some((_, hr)) = s.phys[ppn].views.iter_mut().find(|(v, _)| *v == vpn) else {
+            return false;
+        };
+        if *hr >= eff_r {
+            return false;
+        }
+        *hr = eff_r;
+        self.space.protect(vpn * PAGE, PAGE as usize, unrank(eff_r));
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -198,7 +237,8 @@ impl Memory {
             s.drop_view(&self.pte, vpn);
             let pte = Pte::ram(pa + i * PAGE, access);
             self.pte[vpn as usize].store(pte.0, Ordering::Release);
-            s.phys[(pte.pa() / PAGE) as usize].views.push(vpn);
+            let hr = rank(s.effective(pte)).min(rank(access));
+            s.phys[(pte.pa() / PAGE) as usize].views.push((vpn, hr));
         }
         // Pages that write tracking or translated code restrict further.
         let mut run: Option<(u32, u32, Access)> = None;
@@ -293,29 +333,36 @@ impl Memory {
             return;
         }
         s.phys[idx].code = on;
-        self.reprotect(&s, idx as u32, 1);
+        self.reprotect(&mut s, idx as u32, 1);
     }
 
     /// Applies the effective protection to every view of physical pages
-    /// `[first, first + n)`, in as few calls as their layout allows.
-    fn reprotect(&self, s: &State, first: u32, n: u32) {
-        if n == 1 {
-            let views = &s.phys[first as usize].views;
-            if views.is_empty() {
-                return;
-            }
-            if views.len() == 1 {
-                let vpn = views[0];
-                let eff = s.effective(Pte(self.pte[vpn as usize].load(Ordering::Relaxed)));
-                self.space.protect(vpn * PAGE, PAGE as usize, eff);
-                return;
-            }
-        }
+    /// `[first, first + n)` whose current host protection differs, in as few
+    /// calls as their layout allows.
+    fn reprotect(&self, s: &mut State, first: u32, n: u32) {
         let mut todo: Vec<(u32, Access)> = Vec::new();
         for ppn in first..first + n {
-            for &vpn in &s.phys[ppn as usize].views {
-                todo.push((vpn, s.effective(Pte(self.pte[vpn as usize].load(Ordering::Relaxed)))));
+            let p = &mut s.phys[ppn as usize];
+            let tracker = p.tracker;
+            let code = p.code;
+            for &mut (vpn, ref mut hr) in &mut p.views {
+                let pte = Pte(self.pte[vpn as usize].load(Ordering::Relaxed));
+                let mut r = rank(pte.access()).min(tracker);
+                if code {
+                    r = r.min(1);
+                }
+                if *hr != r {
+                    *hr = r;
+                    todo.push((vpn, unrank(r)));
+                }
             }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        if todo.len() == 1 {
+            self.space.protect(todo[0].0 * PAGE, PAGE as usize, todo[0].1);
+            return;
         }
         todo.sort_unstable_by_key(|&(vpn, _)| vpn);
         let mut i = 0;
@@ -328,6 +375,55 @@ impl Memory {
             self.space.protect(start * PAGE, (j - i) * PAGE as usize, a);
             i = j;
         }
+    }
+
+    /// Opens only the faulting virtual view `[fault_vpn, fault_vpn + n)` for
+    /// physical pages `[first, first + n)`, leaving sibling views read-only
+    /// until written through (cuts write-fault and rearm `mprotect`s by 3-4x).
+    fn reprotect_fault_view(&self, s: &mut State, first: u32, n: u32, fault_vpn: u32) -> bool {
+        let p0 = Pte(self.pte[fault_vpn as usize].load(Ordering::Relaxed));
+        if !p0.is_ram() || p0.pa() / PAGE != first {
+            return false;
+        }
+        let mut run_start = None;
+        let mut run_len = 0u32;
+        for i in 0..n {
+            let ppn = first + i;
+            let vpn = fault_vpn.wrapping_add(i);
+            let pte = Pte(self.pte[vpn as usize].load(Ordering::Relaxed));
+            if !pte.is_ram() || pte.pa() / PAGE != ppn {
+                break;
+            }
+            let p = &mut s.phys[ppn as usize];
+            let mut r = rank(pte.access()).min(p.tracker);
+            if p.code {
+                r = r.min(1);
+            }
+            if r == 2
+                && let Some((_, hr)) = p.views.iter_mut().find(|(v, _)| *v == vpn)
+                && *hr < 2
+            {
+                *hr = 2;
+                if run_start.is_none() {
+                    run_start = Some(vpn);
+                    run_len = 1;
+                } else if run_start.unwrap() + run_len == vpn {
+                    run_len += 1;
+                } else {
+                    self.space.protect(
+                        run_start.unwrap() * PAGE,
+                        (run_len * PAGE) as usize,
+                        Access::ReadWrite,
+                    );
+                    run_start = Some(vpn);
+                    run_len = 1;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            self.space.protect(start * PAGE, (run_len * PAGE) as usize, Access::ReadWrite);
+        }
+        true
     }
 
     /// Copies guest RAM at virtual `va` into `buf`, page by page through the
@@ -383,15 +479,29 @@ impl PageProtector for Memory {
         let first = pa / PAGE;
         let n = len / PAGE;
         let r = rank(access);
+        let fv = self.fault_vpn.load(Ordering::Relaxed);
+        let lazy_open = r == 2 && fv != u32::MAX;
         // Runs of pages whose state changes are applied together.
         let mut start = None;
+        let mut all_from_read = true;
         for ppn in first..=first + n {
             let changes = ppn < first + n && s.phys[ppn as usize].tracker != r;
             if changes {
+                if s.phys[ppn as usize].tracker != 1 {
+                    all_from_read = false;
+                }
                 s.phys[ppn as usize].tracker = r;
                 start.get_or_insert(ppn);
             } else if let Some(b) = start.take() {
-                self.reprotect(&s, b, ppn - b);
+                let len_pages = ppn - b;
+                if !(lazy_open
+                    && all_from_read
+                    && b == first
+                    && self.reprotect_fault_view(&mut s, b, len_pages, fv))
+                {
+                    self.reprotect(&mut s, b, len_pages);
+                }
+                all_from_read = true;
             }
         }
     }

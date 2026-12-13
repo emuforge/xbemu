@@ -261,10 +261,60 @@ impl PageTable {
     }
 }
 
+/// Lock-free seqlock holding the latest [`Regs`] snapshot for other threads
+/// (avoids taking a `Mutex` on every `Cpu::run` return).
+struct RegsSlot {
+    seq: AtomicU32,
+    words: [AtomicU32; 11],
+}
+
+impl RegsSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            words: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    #[inline]
+    fn store(&self, r: Regs) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        for (slot, val) in self.words[..8].iter().zip(r.gpr) {
+            slot.store(val, Ordering::Relaxed);
+        }
+        self.words[8].store(r.eip, Ordering::Relaxed);
+        self.words[9].store(r.eflags, Ordering::Relaxed);
+        self.words[10].store(r.fs_base, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn load(&self) -> Regs {
+        loop {
+            let s = self.seq.load(Ordering::Acquire);
+            if s & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut gpr = [0u32; 8];
+            for (dst, slot) in gpr.iter_mut().zip(&self.words[..8]) {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            let eip = self.words[8].load(Ordering::Relaxed);
+            let eflags = self.words[9].load(Ordering::Relaxed);
+            let fs_base = self.words[10].load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s {
+                return Regs { gpr, eip, eflags, fs_base };
+            }
+        }
+    }
+}
+
 /// What the CPU wrapper publishes for other threads.
 pub(crate) struct CpuShared {
     pub(crate) table: PageTable,
-    regs: Mutex<Regs>,
+    regs: RegsSlot,
     ran: AtomicBool,
     /// `Exit::Trap` returns: kernel calls and the kernel's return sentinels.
     pub(crate) traps: AtomicU64,
@@ -276,7 +326,7 @@ impl CpuShared {
     pub(crate) fn new() -> Self {
         Self {
             table: PageTable::new(),
-            regs: Mutex::new(Regs::default()),
+            regs: RegsSlot::new(),
             ran: AtomicBool::new(false),
             traps: AtomicU64::new(0),
             exits: AtomicU64::new(0),
@@ -287,7 +337,7 @@ impl CpuShared {
     /// mapping, no registers, no counts.
     pub(crate) fn clear(&self) {
         self.table.clear();
-        *lock(&self.regs) = Regs::default();
+        self.regs.store(Regs::default());
         self.ran.store(false, Ordering::Relaxed);
         self.traps.store(0, Ordering::Relaxed);
         self.exits.store(0, Ordering::Relaxed);
@@ -336,7 +386,7 @@ impl Cpu for MachineCpu {
         if exit == Exit::Trap {
             self.shared.traps.fetch_add(1, Ordering::Relaxed);
         }
-        *lock(&self.shared.regs) = ctx.regs;
+        self.shared.regs.store(ctx.regs);
         self.shared.ran.store(true, Ordering::Relaxed);
         exit
     }
@@ -724,7 +774,7 @@ impl GpuHost for Link {
         if !self.cpu.ran.load(Ordering::Relaxed) {
             return None;
         }
-        let r = *lock(&self.cpu.regs);
+        let r = self.cpu.regs.load();
         Some(CpuRegs {
             gpr: r.gpr,
             eip: r.eip,
@@ -925,7 +975,7 @@ mod tests {
         assert_eq!(cpu.run(&mut ctx, &mut NoBus, RunFlags::default()), Exit::Trap);
         assert_eq!(shared.traps.load(Ordering::Relaxed), 1);
         assert_eq!(shared.exits.load(Ordering::Relaxed), 1);
-        assert_eq!(lock(&shared.regs).eip, 0x1234);
+        assert_eq!(shared.regs.load().eip, 0x1234);
     }
 
     #[test]

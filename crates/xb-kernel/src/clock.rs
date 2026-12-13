@@ -35,6 +35,9 @@ struct ClockShared {
     held_out_ns: AtomicU64,
     held_max_ns: AtomicU64,
     holds: AtomicU32,
+    /// Guest time last published by `tick_thread` (0 when paused or not yet
+    /// published), letting hot kernel calls skip `clock_gettime`.
+    published_ns: AtomicU64,
 }
 
 /// The guest's clock: monotonic nanoseconds that stop while the emulation is
@@ -86,6 +89,7 @@ impl GuestClock {
             held_out_ns: AtomicU64::new(0),
             held_max_ns: AtomicU64::new(0),
             holds: AtomicU32::new(0),
+            published_ns: AtomicU64::new(0),
         }))
     }
 
@@ -125,11 +129,29 @@ impl GuestClock {
         (if still && raw > still_raw { still_raw } else { raw }).wrapping_sub(off)
     }
 
+    /// Guest time last published by the clock thread, or `None` when paused
+    /// or not yet published.
+    #[inline]
+    pub(crate) fn published_ns(&self) -> Option<u64> {
+        if self.0.still.load(Ordering::Relaxed) {
+            return None;
+        }
+        let v = self.0.published_ns.load(Ordering::Acquire);
+        (v != 0).then_some(v)
+    }
+
+    pub(crate) fn publish(&self, ns: u64) {
+        if !self.0.still.load(Ordering::Relaxed) {
+            self.0.published_ns.store(ns.max(1), Ordering::Release);
+        }
+    }
+
     /// Sets the guest's time, for a savestate loaded while it stands still
     /// (the kernel paused): it goes on from `ns` when the kernel runs again.
     pub(crate) fn set_now(&self, ns: u64) {
         let now = self.now_ns();
         let off = self.0.off.load(Ordering::Relaxed);
+        self.0.published_ns.store(0, Ordering::Release);
         self.0.seq.fetch_add(1, Ordering::AcqRel);
         self.0.off.store(off.wrapping_add(now).wrapping_sub(ns), Ordering::Relaxed);
         self.0.seq.fetch_add(1, Ordering::AcqRel);
@@ -154,6 +176,7 @@ impl GuestClock {
             out = raw.saturating_sub(self.0.still_raw.load(Ordering::Relaxed));
             self.0.off.fetch_add(out, Ordering::Relaxed);
         }
+        self.0.published_ns.store(0, Ordering::Release);
         self.0.still.store(still, Ordering::Relaxed);
         self.0.seq.fetch_add(1, Ordering::Release);
         out
@@ -225,16 +248,13 @@ impl GuestClock {
     }
 }
 
-struct WakeState {
-    pending: bool,
-    kicker: Option<Kicker>,
-}
-
 struct WakeShared {
-    state: Mutex<WakeState>,
-    cv: Condvar,
-    /// A host wait is under way (for the census's sampler).
+    pending: AtomicBool,
+    /// A host wait is under way (for the census's sampler and lock-free wake).
     waiting: AtomicBool,
+    wait_mu: Mutex<()>,
+    cv: Condvar,
+    kicker: Mutex<Option<Kicker>>,
 }
 
 /// Brings the guest-CPU thread back to the kernel: kicks the CPU out of guest
@@ -250,21 +270,24 @@ pub struct WakeHandle(Arc<WakeShared>);
 impl WakeHandle {
     pub(crate) fn new() -> Self {
         Self(Arc::new(WakeShared {
-            state: Mutex::new(WakeState { pending: false, kicker: None }),
-            cv: Condvar::new(),
+            pending: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            wait_mu: Mutex::new(()),
+            cv: Condvar::new(),
+            kicker: Mutex::new(None),
         }))
     }
 
     /// Wakes the guest-CPU thread: it looks at interrupt lines, completed I/O
     /// and control requests before running more guest code.
     pub fn wake(&self) {
-        let kicker = {
-            let mut s = lock(&self.0.state);
-            s.pending = true;
-            s.kicker.clone()
-        };
-        self.0.cv.notify_all();
+        self.0.pending.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.0.waiting.load(Ordering::Relaxed) {
+            let _g = lock(&self.0.wait_mu);
+            self.0.cv.notify_all();
+        }
+        let kicker = lock(&self.0.kicker).clone();
         if let Some(k) = kicker {
             k.kick();
         }
@@ -272,7 +295,7 @@ impl WakeHandle {
 
     /// Kicks the CPU without marking work pending (the clock's tick).
     pub(crate) fn kick(&self) {
-        let kicker = lock(&self.0.state).kicker.clone();
+        let kicker = lock(&self.0.kicker).clone();
         if let Some(k) = kicker {
             k.kick();
         }
@@ -280,28 +303,40 @@ impl WakeHandle {
 
     /// The CPU whose `run` a wake interrupts.
     pub(crate) fn set_kicker(&self, kicker: Option<Kicker>) {
-        lock(&self.0.state).kicker = kicker;
+        *lock(&self.0.kicker) = kicker;
     }
 
     /// Whether a wake came since the last look; cleared.
+    #[inline]
     pub(crate) fn take(&self) -> bool {
-        std::mem::take(&mut lock(&self.0.state).pending)
+        if self.0.pending.load(Ordering::Relaxed) {
+            self.0.pending.swap(false, Ordering::AcqRel)
+        } else {
+            false
+        }
     }
 
     /// The idle wait: until a wake, or `timeout`. Returns whether a wake came.
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
-        let mut s = lock(&self.0.state);
-        if !s.pending && !timeout.is_zero() {
+        if self.take() {
+            return true;
+        }
+        if !timeout.is_zero() {
             self.0.waiting.store(true, Ordering::Relaxed);
-            s = self
-                .0
-                .cv
-                .wait_timeout_while(s, timeout, |s| !s.pending)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let mut g = lock(&self.0.wait_mu);
+            if !self.0.pending.load(Ordering::Acquire) {
+                g = self
+                    .0
+                    .cv
+                    .wait_timeout_while(g, timeout, |_| !self.0.pending.load(Ordering::Acquire))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            drop(g);
             self.0.waiting.store(false, Ordering::Relaxed);
         }
-        std::mem::take(&mut s.pending)
+        self.take()
     }
 }
 
@@ -397,6 +432,9 @@ struct TickState {
 struct TickShared {
     state: Mutex<TickState>,
     cv: Condvar,
+    /// Last armed `due` value (`u64::MAX` for `None`) so unchanged `arm` calls
+    /// avoid locking `state`.
+    armed_due: AtomicU64,
     /// Kernel entries so far: a period without one, the guest running its own
     /// code, gets a tick of its own.
     refreshes: AtomicU32,
@@ -419,6 +457,7 @@ impl Ticker {
         let shared = Arc::new(TickShared {
             state: Mutex::new(TickState { due: None, running: false, quit: false }),
             cv: Condvar::new(),
+            armed_due: AtomicU64::new(u64::MAX),
             refreshes: AtomicU32::new(0),
             in_guest: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
@@ -439,6 +478,10 @@ impl Ticker {
 
     /// The earliest due time changed.
     pub(crate) fn arm(&self, due: Option<u64>) {
+        let enc = due.unwrap_or(u64::MAX);
+        if self.shared.armed_due.load(Ordering::Relaxed) == enc {
+            return;
+        }
         let mut s = lock(&self.shared.state);
         if s.due != due {
             let earlier = match (due, s.due) {
@@ -447,9 +490,12 @@ impl Ticker {
                 _ => false,
             };
             s.due = due;
+            self.shared.armed_due.store(enc, Ordering::Release);
             if earlier {
                 self.shared.cv.notify_all();
             }
+        } else {
+            self.shared.armed_due.store(enc, Ordering::Release);
         }
     }
 
@@ -575,6 +621,7 @@ fn tick_thread(shared: &TickShared, clock: &GuestClock, wake: &WakeHandle) {
             continue;
         }
         let now = clock.now_ns();
+        clock.publish(now);
         let period_end = now + CLOCK_PERIOD_NS * periods;
         let wake_at = s.due.map_or(period_end, |d| d.min(period_end));
         let delay = clock.host_delay(wake_at);
@@ -585,9 +632,11 @@ fn tick_thread(shared: &TickShared, clock: &GuestClock, wake: &WakeHandle) {
             continue; // re-armed, stopping, or paused
         }
         let woke = clock.now_ns();
+        clock.publish(woke);
         let mut kick = false;
         if s.due.is_some_and(|d| woke >= d) {
             s.due = None;
+            shared.armed_due.store(u64::MAX, Ordering::Release);
             kick = true;
         }
         let r = shared.refreshes.load(Ordering::Relaxed);
