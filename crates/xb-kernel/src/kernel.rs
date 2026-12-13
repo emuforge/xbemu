@@ -1902,7 +1902,7 @@ impl Kernel {
             && let Some(now_t) = self.clock_now(proof.clock)
         {
             let t = proof.until.map_or(now_t, |u| now_t.min(u));
-            for &(va, lin) in &proof.clock_writes {
+            for &(va, lin, _) in &proof.clock_writes {
                 let _ = self.gm.w32(va, lin.eval(t));
             }
         }

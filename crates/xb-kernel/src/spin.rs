@@ -357,10 +357,12 @@ pub(crate) struct Proof {
     device_state: Vec<(u64, u64)>,
     /// The lines of code it ran, whole.
     code: Vec<(u32, [u8; LINE as usize])>,
-    /// Write-only clock-derived 32-bit stores outside the stack window
-    /// (`(va, lin)`), materialized into guest RAM on wait wakeup so ISRs,
-    /// DPCs and other threads observe the current clock value.
-    pub clock_writes: Vec<(u32, Lin)>,
+    /// Clock-derived 32-bit stores outside the stack window (`(va, lin, check_le)`),
+    /// materialized into guest RAM on wait wakeup so ISRs, DPCs and other threads
+    /// observe the current clock value. When `check_le` is true, the pass read the
+    /// cell before overwriting it (a monotonic "last reading" cache) and `holds`
+    /// requires the stored word to remain `<= lin.eval(now)`.
+    pub clock_writes: Vec<(u32, Lin, bool)>,
 }
 
 impl Proof {
@@ -411,6 +413,16 @@ impl Proof {
             && self.code.iter().all(|(line, bytes)| {
                 let mut now = [0u8; LINE as usize];
                 (env.read)(*line, &mut now) && now == *bytes
+            })
+            && self.clock_writes.iter().all(|&(a, l, check_le)| {
+                if !check_le {
+                    return true;
+                }
+                let mut b = [0u8; 4];
+                let Some(now) = reading(env.kernel, self.clock) else {
+                    return false;
+                };
+                (env.read)(a, &mut b) && u32::from_le_bytes(b) <= l.eval(now)
             })
             && self.read_holds(env)
     }
@@ -471,6 +483,99 @@ pub(crate) fn prove_wait_loop_for(
     env: &Env,
     record_path: bool,
 ) -> Result<Proof, Miss> {
+    prove_wait_loop_inner(regs, env, record_path, true)
+}
+
+struct FixedClock<'a> {
+    inner: &'a dyn KernelView,
+    clock: Clock,
+    reading: u64,
+}
+
+impl KernelView for FixedClock<'_> {
+    fn object(&self, handle: u32) -> u32 {
+        self.inner.object(handle)
+    }
+    fn ethread(&self) -> u32 {
+        self.inner.ethread()
+    }
+    fn waited(&self, object: u32) -> bool {
+        self.inner.waited(object)
+    }
+    fn outranked(&self) -> bool {
+        self.inner.outranked()
+    }
+    fn apc_pending(&self) -> bool {
+        self.inner.apc_pending()
+    }
+    fn perf_counter(&self) -> u64 {
+        if self.clock == Clock::Perf { self.reading } else { self.inner.perf_counter() }
+    }
+    fn tsc(&self) -> Option<u64> {
+        if self.clock == Clock::Tsc { Some(self.reading) } else { self.inner.tsc() }
+    }
+    fn device_read(&self, pa: u32, size: u8) -> Option<u32> {
+        self.inner.device_read(pa, size)
+    }
+    fn device_write(
+        &self,
+        pa: u32,
+        size: u8,
+        value: u32,
+        state: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<Vec<(u64, u64)>> {
+        self.inner.device_write(pa, size, value, state)
+    }
+    fn device_state(&self, key: u64) -> u64 {
+        self.inner.device_state(key)
+    }
+}
+
+fn probe_monotonic_writes(regs: &Regs, env: &Env, proof: &Proof, t_clock: u64, t_mem: u64) -> bool {
+    let overrides: Vec<(u32, [u8; 4])> = proof
+        .clock_writes
+        .iter()
+        .filter(|&&(_, _, rbw)| rbw)
+        .map(|&(a, l, _)| (a, l.eval(t_mem).to_le_bytes()))
+        .collect();
+    let read = |va: u32, buf: &mut [u8]| -> bool {
+        if !(env.read)(va, buf) {
+            return false;
+        }
+        for &(a, bytes) in &overrides {
+            for (i, &byte) in bytes.iter().enumerate() {
+                let target = a.wrapping_add(i as u32);
+                let off = target.wrapping_sub(va) as usize;
+                if off < buf.len() {
+                    buf[off] = byte;
+                }
+            }
+        }
+        true
+    };
+    let kernel = FixedClock { inner: env.kernel, clock: proof.clock, reading: t_clock };
+    let probe_env = Env { read: &read, trap: env.trap, alone: env.alone, kernel: &kernel };
+    let Ok(p2) = prove_wait_loop_inner(regs, &probe_env, false, false) else {
+        return false;
+    };
+    let writes_ok = if t_mem == t_clock {
+        p2.clock_writes.is_empty()
+    } else {
+        p2.clock_writes == proof.clock_writes
+    };
+    p2.until == proof.until
+        && p2.clock == proof.clock
+        && writes_ok
+        && p2.device_reads == proof.device_reads
+        && p2.device_state == proof.device_state
+}
+
+fn prove_wait_loop_inner(
+    regs: &Regs,
+    env: &Env,
+    record_path: bool,
+    verify_monotonic: bool,
+) -> Result<Proof, Miss> {
     let mut w = Walk::new(regs, env);
     let mut came_back = false;
     let mut before = regs.eip;
@@ -506,9 +611,11 @@ pub(crate) fn prove_wait_loop_for(
                 let miss = Miss { why: Why::Changing, at: regs.eip };
                 let mut read = w.take_read().ok_or(miss)?;
                 let clock_writes = w.collect_clock_writes();
-                // What was in a byte the pass writes first makes no difference.
+                // What was in a byte the pass writes first (or a verified
+                // monotonic clock cache) makes no difference to exact byte equality.
                 for e in &mut read {
-                    if w.dead(e.0) || clock_writes.iter().any(|&(a, _)| e.0.wrapping_sub(a) < 4) {
+                    if w.dead(e.0) || clock_writes.iter().any(|&(a, _, _)| e.0.wrapping_sub(a) < 4)
+                    {
                         e.1 = None;
                     }
                 }
@@ -534,6 +641,17 @@ pub(crate) fn prove_wait_loop_for(
                     code: std::mem::take(&mut w.code_lines),
                     clock_writes,
                 };
+                if verify_monotonic && proof.clock_writes.iter().any(|&(_, _, rbw)| rbw) {
+                    let (Some(t0), Some(until)) = (w.clock, proof.until) else {
+                        return Err(Miss { why: Why::Store, at: regs.eip });
+                    };
+                    if until <= t0
+                        || !probe_monotonic_writes(regs, env, &proof, until, t0)
+                        || !probe_monotonic_writes(regs, env, &proof, until, until)
+                    {
+                        return Err(Miss { why: Why::Store, at: regs.eip });
+                    }
+                }
                 // RAM is read a line at a time and once: what it read has to
                 // be there still (a device, or another thread of the host,
                 // may have written it meanwhile).
@@ -713,51 +831,60 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Whether `at` belongs to a write-only 32-bit clock-derived store outside
-    /// the stack window whose value can be materialized on wait wakeup.
-    fn is_clock_write_byte(&self, at: u32) -> bool {
-        if self.clock.is_none() || self.code_touched || !self.has_cond.get() {
-            return false;
+    /// Classifies a 4-byte clock-derived cell `(a, l)` outside the stack window:
+    /// returns `Some(read_before_write)` if allowed (`false` = write-only, `true` =
+    /// monotonic last-reading cache needing inductive verification).
+    fn clock_write_kind(&self, a: u32, l: Lin) -> Option<bool> {
+        let t0 = self.clock?;
+        if self.code_touched
+            || !self.has_cond.get()
+            || self.is_below(a)
+            || self.is_above(a)
+            || l.a == 0
+            || !l.is_known()
+        {
+            return None;
+        }
+        let mut orig = [0u8; 4];
+        for (i, slot) in orig.iter_mut().enumerate() {
+            let b = a.wrapping_add(i as u32);
+            let k = self.above.binary_search_by_key(&b, |e| e.0).ok()?;
+            *slot = self.above[k].1;
         }
         let loaded = self.loaded.borrow();
-        self.mem_lin.iter().any(|&(a, l)| {
-            at.wrapping_sub(a) < 4
-                && !self.is_below(a)
-                && !self.is_above(a)
-                && l.a != 0
-                && l.is_known()
-                && (0..4).all(|i| {
-                    let b = a.wrapping_add(i);
-                    !loaded.contains(&b) && self.above.binary_search_by_key(&b, |e| e.0).is_ok()
-                })
-        })
+        let rbw = (0..4).any(|i| loaded.contains(&a.wrapping_add(i)));
+        if rbw {
+            if l.a <= 0 || l.d != 1 || u32::from_le_bytes(orig) > l.eval(t0) {
+                return None;
+            }
+            Some(true)
+        } else {
+            Some(false)
+        }
     }
 
-    /// All write-only 32-bit clock-derived stores outside the stack window
-    /// that changed RAM during the pass, for materialization on wait wakeup.
-    fn collect_clock_writes(&self) -> Vec<(u32, Lin)> {
-        if self.clock.is_none() || self.code_touched || !self.has_cond.get() {
-            return Vec::new();
-        }
-        let loaded = self.loaded.borrow();
+    /// Whether `at` belongs to a 32-bit clock-derived store outside the stack
+    /// window whose value can be materialized on wait wakeup.
+    fn is_clock_write_byte(&self, at: u32) -> bool {
         self.mem_lin
             .iter()
-            .copied()
-            .filter(|&(a, l)| {
-                !self.is_below(a)
-                    && !self.is_above(a)
-                    && l.a != 0
-                    && l.is_known()
-                    && (0..4).all(|i| {
-                        let b = a.wrapping_add(i);
-                        !loaded.contains(&b) && self.above.binary_search_by_key(&b, |e| e.0).is_ok()
-                    })
-                    && (0..4).any(|i| {
-                        let b = a.wrapping_add(i);
-                        self.above
-                            .binary_search_by_key(&b, |e| e.0)
-                            .is_ok_and(|k| self.above[k].1 != self.above[k].2)
-                    })
+            .any(|&(a, l)| at.wrapping_sub(a) < 4 && self.clock_write_kind(a, l).is_some())
+    }
+
+    /// All 32-bit clock-derived stores outside the stack window that changed
+    /// RAM during the pass, for materialization on wait wakeup.
+    fn collect_clock_writes(&self) -> Vec<(u32, Lin, bool)> {
+        self.mem_lin
+            .iter()
+            .filter_map(|&(a, l)| {
+                let rbw = self.clock_write_kind(a, l)?;
+                let changed = (0..4).any(|i| {
+                    let b = a.wrapping_add(i);
+                    self.above
+                        .binary_search_by_key(&b, |e| e.0)
+                        .is_ok_and(|k| self.above[k].1 != self.above[k].2)
+                });
+                changed.then_some((a, l, rbw))
             })
             .collect()
     }
@@ -986,7 +1113,9 @@ impl<'a> Walk<'a> {
                 let loaded = self.loaded.borrow();
                 (0..4).all(|i| !loaded.contains(&a.wrapping_add(i)))
             };
+            let monotonic_candidate = l.a > 0 && l.d == 1;
             if !write_only
+                && !monotonic_candidate
                 && (0..4).any(|i| {
                     let at = a.wrapping_add(i);
                     self.above
@@ -3225,6 +3354,7 @@ mod tests {
         assert_eq!(proof.clock, Clock::Tsc);
         assert_eq!(proof.clock_writes.len(), 1);
         assert_eq!(proof.clock_writes[0].0, DATA + 16);
+        assert!(!proof.clock_writes[0].2);
         assert_eq!(proof.clock_writes[0].1.eval(50_500), 50_500);
         // Materializing a newer reading still satisfies Proof::holds.
         m.w32(DATA + 16, 50_500);
@@ -3236,6 +3366,46 @@ mod tests {
         let env =
             Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &Counter(50_500) };
         assert!(proof.holds(&regs_at(CODE), &env));
+    }
+
+    #[test]
+    fn a_monotonic_last_tsc_timer_proves_while_a_delta_loop_does_not() {
+        // Monotonic wrap-checking 64-bit timer:
+        // top: rdtsc; cmp eax, [DATA+16]; jae no_wrap; inc dword [DATA+20];
+        // no_wrap: mov [DATA+16], eax; sub eax, [DATA]; cmp eax, 1000; jb top; hlt
+        let mut c = vec![0x0F, 0x31, 0x3B, 0x05]; // rdtsc; cmp eax, [DATA+16]
+        c.extend((DATA + 16).to_le_bytes());
+        c.extend([0x73, 0x06, 0xFF, 0x05]); // jae +6; inc dword [DATA+20]
+        c.extend((DATA + 20).to_le_bytes());
+        c.extend([0xA3]); // mov [DATA+16], eax
+        c.extend((DATA + 16).to_le_bytes());
+        c.extend([0x2B, 0x05]); // sub eax, [DATA]
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x3D]); // cmp eax, 1000
+        c.extend(1000u32.to_le_bytes());
+        c.extend([0x72, 0xDE, 0xF4]); // jb top (-34); hlt
+        let m = Mem::new(&c);
+        m.w32(DATA, 50_000);
+        m.w32(DATA + 16, 50_050); // previous reading <= now
+        m.w32(DATA + 20, 0);
+        let proof = m.walk_at(&regs_at(CODE), 50_100).expect("monotonic last-tsc timer proves");
+        assert_eq!(proof.until, Some(50_999));
+        assert_eq!(proof.clock_writes.len(), 1);
+        assert!(proof.clock_writes[0].2, "flagged as read-before-write monotonic");
+
+        // Delta loop depending on the stored previous reading:
+        // top: rdtsc; mov ecx, eax; sub ecx, [DATA+16]; mov [DATA+16], eax;
+        // cmp ecx, 1000; jb top; hlt
+        let mut d = vec![0x0F, 0x31, 0x89, 0xC1, 0x2B, 0x0D];
+        d.extend((DATA + 16).to_le_bytes());
+        d.extend([0xA3]);
+        d.extend((DATA + 16).to_le_bytes());
+        d.extend([0x81, 0xF9]);
+        d.extend(1000u32.to_le_bytes());
+        d.extend([0x72, 0xE9, 0xF4]);
+        let md = Mem::new(&d);
+        md.w32(DATA + 16, 50_050);
+        assert!(md.walk_at(&regs_at(CODE), 50_100).is_err(), "delta loop must be rejected");
     }
 
     #[test]
