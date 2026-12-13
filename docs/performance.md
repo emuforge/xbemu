@@ -107,29 +107,49 @@ Stutter from on-demand Vulkan pipeline compilation is attacked at three layers:
 
 xbemu does not yet have an automated CI speed-benchmark gate ([Status](status.md#commandments-not-kept-yet)).
 Because the Xbox runs asynchronously across multiple threads (`guest-cpu`, `hle-pb`, `hle.render`,
-`hle.timeline`, `apu.frame`), profiling differs from deterministic frame-stepped cores:
+`hle.timeline`, `apu.frame`), profiling uses `xbemu-lab profile`, `tools/profile.py`, and forge's
+shared `../forge/tools/live_profile.py` rather than deterministic frame-stepping:
 
 1. **Build `--release`:** `cargo build --release -p xbemu -p xbemu-lab`.
 2. **Keep host power settings consistent:** leave `Performance profile` on, or set
    `host_performance = 0` in `settings.txt` to test under the host's default governor.
-3. **Profile real gameplay scenes, not intro videos:** Most Xbox discs begin with ~30 seconds of
-   Bink intro video. Use `xbemu-lab serve` and `xbemu-lab ask` to drive past menus once and save a
-   reproducible gameplay checkpoint (`save gameplay`), then reload that checkpoint across builds
-   with `perf record -F 250 -p <pid>` and inspect per-thread CPU breakdown:
+3. **Create a gameplay checkpoint once (skipping ~30 s intro videos):**
    ```sh
-   perf report -i profile.perf.data --stdio --sort comm --no-children -n
-   perf report -i profile.perf.data --stdio --comms=guest-cpu --no-children
-   perf report -i profile.perf.data --stdio --comms=hle-pb --no-children
-   perf report -i profile.perf.data --stdio --comms=hle.render --no-children
-   perf report -i profile.perf.data --stdio --comms=apu.frame --no-children
+   target/release/xbemu-lab serve --out local/prof /path/to/game.cci
+   target/release/xbemu-lab ask <session_dir> "wait 15000; press start; wait 3000; press a; save gameplay; quit"
    ```
-4. **Correlate with engine counters:** Run with `--log debug --data-dir target/bench-data` and read
-   the 5-second `core: per s:` summary lines (`flips`, `presents`, `traps`, `cpu exits`, `mmio`,
-   `page faults`, `holds`, `guest CPU thread %`).
-5. **Isolate subsystems with diagnostic switches:** Toggle `XBEMU_WAIT_LOOPS=off`,
+   `serve` prints its `session` folder and `pid` as JSON and writes `<session>/pid`.
+4. **Profile a checkpoint or standalone savestate slot:**
+   ```sh
+   # Cross-platform counters + Linux /proc per-thread CPU (no perf permissions needed):
+   tools/profile.py run /path/to/game.cci --load gameplay --out local/prof --seconds 7
+   tools/profile.py run /path/to/game.cci --state /path/to/slot0.state --seconds 7
+
+   # Full perf sampling + per-thread hot symbols (guest-cpu, hle-pb, hle.render, hle.timeline, apu.frame):
+   tools/profile.py run /path/to/game.cci --load gameplay --out local/prof --seconds 7 --perf --perf-out local/prof/run.perf.data
+   tools/profile.py report local/prof/run.perf.data --annotate <symbol>
+   ```
+   Pass `--hold rt` (or any `+`-joined buttons) for scenes that need sustained input during the
+   window.
+5. **Run alternating A/B comparisons between two builds:** Keep a private manifest of checkpoints
+   in git-ignored `local/profile-cases.json` (`[{"name": "...", "image": "...", "load": "gameplay", "hold": "rt"}]`),
+   then run:
+   ```sh
+   tools/profile.py ab --old target/old/xbemu-lab --new target/release/xbemu-lab \
+     --cases local/profile-cases.json --rounds 3 --out local/prof
+   ```
+   Rounds alternate `old`/`new` and `new`/`old` to cancel thermal or boost drift and print median
+   deltas per thread and metric.
+6. **Live interactive capture (`--control`):** Start `xbemu /path/to/game.cci --control --log debug`,
+   drive to a slow scene, and attach directly without `pgrep`:
+   ```sh
+   tools/profile.py attach --control /run/user/$(id -u)/emuforge/xbemu.sock --seconds 7
+   ```
+7. **Isolate subsystems with diagnostic switches:** Toggle `XBEMU_WAIT_LOOPS=off`,
    `XBEMU_WAIT_CLOCK=off`, `XBEMU_CENSUS=1`, `XBASED_DSP_REC=0`, `XBEMU_GPU_RAM_COPY=1`, or
    `XBEMU_CPU=kvm` on the same commit and machine.
 
 **What local measurements do not show:** Results on one CPU/GPU driver pair do not predict
 performance on integrated vs discrete GPUs, Linux vs Windows/macOS (MoltenVK + AArch64 JIT), or
-scenes not exercised by a short run.
+scenes not exercised by a short run. Keep all game paths, manifests, checkpoints, and `.perf.data`
+captures inside git-ignored `local/` folders.

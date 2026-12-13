@@ -5,3 +5,6 @@
 # Logs and frame dumps of runs.
 *.log
 /frames/
+# Python bytecode from local tool runs.
+__pycache__/
+*.pyc

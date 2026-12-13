@@ -50,7 +50,11 @@ Set by the project's owner; these outrank convenience.
 - **Pure Rust.** Every crate in the workspace, including the GPU renderer and
   the APU, is pure Rust with no vendored C/C++ libraries.
 - **Efficiency matters.** Titles should run at full speed on modest
-  hardware. Measure before and after a change that claims speed.
+  hardware. Measure before and after a change that claims speed using
+  `xbemu-lab profile` and `tools/profile.py` (which uses
+  `../forge/tools/live_profile.py`); see `docs/performance.md`. Keep all
+  profiling manifests, game paths, and `.perf.data` captures in git-ignored
+  `local/`.
 - **We talk about what xbemu does and why.** No comparison of xbemu's speed
   or quality with another project's, in code, documentation, commit messages
   or release notes, and no remarks on another project's performance. Other

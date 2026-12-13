@@ -173,6 +173,23 @@ When investigating a behavioral discrepancy, logs can be compared directly again
 | `xbased-native-usb:` / `xbased-apu:` / `xbased-hle-*:` | `usb:` / `apu:` / `gpu: hle-*:` |
 | `xbased-native-stats: per s: kcalls N ... mmio N` | `core: per s: ... traps ... mmio` |
 
+## Profiling and A/B benchmarking
+
+Two in-repo tools automate headless and live profiling (built on `../forge/tools/live_profile.py`):
+
+- **`xbemu-lab profile`:** Headless timed capture with `--load NAME` or `--state FILE`, `--warmup`,
+  `--seconds`, and `--hold BUTTONS`, printing JSON counters (`flips_per_s`, `guest_cpu_pct`,
+  `cpu_ms_per_frame`) and Linux `/proc/self/task` per-thread CPU breakdowns without needing `perf`.
+- **`tools/profile.py`:** Wraps `xbemu-lab profile`, `xbemu-lab serve`/`ask` + `perf` symbol
+  reports (`run`, `report`), alternating multi-round A/B comparisons (`ab`), and live `attach` to
+  a PID or `forge-app --control` Unix socket. Run its unit tests with:
+  ```sh
+  python3 -m unittest discover -s tools -p "test_*.py"
+  ```
+
+See [Performance](performance.md#measuring-and-profiling-locally) for the full checkpoint and A/B
+workflow. Keep all game paths, checkpoint manifests, and raw captures in git-ignored `local/`.
+
 ## The compatibility lab (`xbemu-lab`)
 
 `apps/xbemu-lab` runs titles headlessly without a window: either unattended across a collection or
