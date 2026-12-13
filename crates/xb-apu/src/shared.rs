@@ -376,6 +376,20 @@ impl ApuShared {
     /// dirty. Returns `false` if out of bounds.
     #[inline]
     pub fn ram_write_slice(&self, pa: u64, data: &[u8]) -> bool {
+        if !self.ram_write_slice_deferred(pa, data) {
+            return false;
+        }
+        if !data.is_empty() {
+            self.host.ram_written(pa as u32, data.len() as u32);
+        }
+        true
+    }
+
+    /// Copies `data` into guest RAM `[pa, pa + data.len())` without reporting
+    /// dirty pages yet; the caller must call `host.ram_written` for every
+    /// written page before the frame ends.
+    #[inline]
+    pub fn ram_write_slice_deferred(&self, pa: u64, data: &[u8]) -> bool {
         if !self.ram_in_bounds(pa, data.len() as u64) {
             return false;
         }
@@ -388,7 +402,6 @@ impl ApuShared {
                     data.len(),
                 );
             }
-            self.host.ram_written(pa as u32, data.len() as u32);
         }
         true
     }

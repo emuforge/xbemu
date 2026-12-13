@@ -2598,18 +2598,15 @@ impl VoiceProcessor {
     ) {
         let idx = usize::from(v);
         let three_d = idx < MCPX_HW_MAX_3D_VOICES;
+        let (voice_base, _) = self.voice_addr(table_base, v, 0);
+        let vword = |offset: u32| self.shared.ram_ld32(voice_base + u64::from(offset));
 
-        let paused = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_STATE,
-            NV_PAVS_VOICE_PAR_STATE_PAUSED,
-        ) != 0;
-        if paused {
+        let state_word = vword(NV_PAVS_VOICE_PAR_STATE);
+        if get_mask(state_word, NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0 {
             return;
         }
 
-        let fmt = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFF_FFFF);
+        let fmt = vword(NV_PAVS_VOICE_CFG_FMT);
         let mut stereo = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
         let mut channels: usize = if stereo { 2 } else { 1 };
         let multipass = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
@@ -2619,18 +2616,10 @@ impl VoiceProcessor {
 
         let ef_value = self.voice_step_envelope(table_base, v, &EF_SPEC, ssl_index);
 
-        let p = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_TAR_PITCH_LINK,
-            NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH,
-        ) as u16 as i16;
-        let ps = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_CFG_ENV0,
-            NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE,
-        ) as u8 as i8;
+        let p = get_mask(vword(NV_PAVS_VOICE_TAR_PITCH_LINK), NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH)
+            as u16 as i16;
+        let ps = get_mask(vword(NV_PAVS_VOICE_CFG_ENV0), NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE) as u8
+            as i8;
         let (lfo_attenuation, lfo_pitch, lfo_cutoff) = self.voice_step_lfos(table_base, v, &mut vf);
         let pitch =
             f64::from(p) + f64::from(ps) * 32.0 * f64::from(ef_value) + f64::from(lfo_pitch);
@@ -2657,12 +2646,8 @@ impl VoiceProcessor {
         if multipass {
             self.get_multipass_samples(table_base, mixbins, v, &mut samples);
         } else {
-            let active = self.voice_get_mask_nolock(
-                table_base,
-                v,
-                NV_PAVS_VOICE_PAR_STATE,
-                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE,
-            );
+            let active =
+                get_mask(vword(NV_PAVS_VOICE_PAR_STATE), NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
             if active == 0 {
                 return;
             }
@@ -2670,26 +2655,18 @@ impl VoiceProcessor {
             self.voice_resample(table_base, v, &mut vf, &mut samples, &steps, resample_ch);
         }
 
-        let active = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_STATE,
-            NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE,
-        );
+        let active = get_mask(vword(NV_PAVS_VOICE_PAR_STATE), NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
         if active == 0 {
             return;
         }
 
         // A 3D voice plays its channel 0 alone, as a mono voice.
         if three_d && stereo {
-            for pair in &mut samples {
-                pair[1] = pair[0];
-            }
             stereo = false;
             channels = 1;
         }
 
-        let vbin = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CFG_VBIN, 0xFFFF_FFFF);
+        let vbin = vword(NV_PAVS_VOICE_CFG_VBIN);
         let mut bin = [0usize; 8];
         if three_d {
             for (dst, src) in bin[..4].iter_mut().zip(self.hrtf_submix.iter()) {
@@ -2706,9 +2683,9 @@ impl VoiceProcessor {
         bin[6] = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_V6BIN) as usize;
         bin[7] = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_V7BIN) as usize;
 
-        let vola = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_VOLA, 0xFFFF_FFFF);
-        let volb = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFF_FFFF);
-        let volc = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFF_FFFF);
+        let vola = vword(NV_PAVS_VOICE_TAR_VOLA);
+        let volb = vword(NV_PAVS_VOICE_TAR_VOLB);
+        let volc = vword(NV_PAVS_VOICE_TAR_VOLC);
 
         let vol: [u16; 8] = [
             get_mask(vola, NV_PAVS_VOICE_TAR_VOLA_VOLUME0) as u16,
@@ -2725,16 +2702,12 @@ impl VoiceProcessor {
                 | get_mask(vola, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0)) as u16,
         ];
 
-        let misc = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CFG_MISC, 0xFFFF_FFFF);
+        let misc = vword(NV_PAVS_VOICE_CFG_MISC);
         let fmode = get_mask(misc, NV_PAVS_VOICE_CFG_MISC_FMODE);
 
         let hrtf_handle = if three_d {
-            self.voice_get_mask_nolock(
-                table_base,
-                v,
-                NV_PAVS_VOICE_CFG_HRTF_TARGET,
-                NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE,
-            ) as u16
+            get_mask(vword(NV_PAVS_VOICE_CFG_HRTF_TARGET), NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE)
+                as u16
         } else {
             HRTF_NULL_HANDLE
         };
@@ -2746,23 +2719,14 @@ impl VoiceProcessor {
             ((fmode & 1) != 0, fmode >= 2)
         };
 
-        let fc_scale = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_CFG_ENV1,
-            NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE,
-        ) as u8 as i8;
+        let fc_scale =
+            get_mask(vword(NV_PAVS_VOICE_CFG_ENV1), NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE) as u8 as i8;
         let fc_bend = f64::from(fc_scale) * 256.0 * f64::from(ef_value) + f64::from(lfo_cutoff);
 
         // DLS2 state-variable low-pass filter.
         if lpf {
             for ch in 0..channels {
-                let fca = self.voice_get_mask_nolock(
-                    table_base,
-                    v,
-                    NV_PAVS_VOICE_TAR_FCA + (ch as u32) * 4,
-                    0xFFFF_FFFF,
-                );
+                let fca = vword(NV_PAVS_VOICE_TAR_FCA + (ch as u32) * 4);
                 let fc = get_mask(fca, NV_PAVS_VOICE_TAR_FCA_FC0) as u16 as i16;
                 let q = get_mask(fca, NV_PAVS_VOICE_TAR_FCA_FC1) as u16;
                 let fc_f = filter_coefficient(f64::from(fc) + fc_bend);
@@ -2791,7 +2755,7 @@ impl VoiceProcessor {
                 } else {
                     NV_PAVS_VOICE_TAR_FCB
                 };
-                let word = self.voice_get_mask_nolock(table_base, v, reg, 0xFFFF_FFFF);
+                let word = vword(reg);
                 let fc_f = filter_coefficient(f64::from((word & 0xFFFF) as u16 as i16) + fc_bend);
                 let f_from = if vf.peq_set { vf.peq_f[ch] } else { fc_f };
                 vf.peq_f[ch] = fc_f;
@@ -2806,17 +2770,11 @@ impl VoiceProcessor {
         }
         vf.peq_set = peq;
 
-        if channels == 1 {
-            for pair in &mut samples {
-                pair[1] = pair[0];
-            }
-        }
-
         // I3DL2 direct and room one-pole low-pass filters.
         let mut room = [0.0_f32; NUM_SAMPLES_PER_FRAME];
         let i3dl2 = spatial && fmode != 0 && !stereo;
         if i3dl2 {
-            let fcb = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFF_FFFF);
+            let fcb = vword(NV_PAVS_VOICE_TAR_FCB);
             let a_direct = ((fcb & 0xFFFF) as f32) / 65_536.0;
             let a_room = ((fcb >> 16) as f32) / 65_536.0;
             for (pair, room_slot) in samples.iter_mut().zip(room.iter_mut()) {
@@ -2824,7 +2782,6 @@ impl VoiceProcessor {
                 vf.i3dl2[0] = svf_round(x + (vf.i3dl2[0] - x) * a_direct);
                 vf.i3dl2[1] = svf_round(x + (vf.i3dl2[1] - x) * a_room);
                 pair[0] = vf.i3dl2[0];
-                pair[1] = vf.i3dl2[0];
                 *room_slot = vf.i3dl2[1];
             }
         }
@@ -2875,7 +2832,10 @@ impl VoiceProcessor {
                     vf.ear_level_set = true;
                 }
             } else {
-                ears = samples;
+                for (ear_pair, sample_pair) in ears.iter_mut().zip(samples.iter()) {
+                    ear_pair[0] = sample_pair[0];
+                    ear_pair[1] = if channels == 2 { sample_pair[1] } else { sample_pair[0] };
+                }
             }
         }
 

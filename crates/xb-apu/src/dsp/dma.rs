@@ -387,17 +387,41 @@ impl DspDma {
 
                 // DSP memory -> guest RAM / output FIFO.
                 if dsp_interleave {
-                    for i in 0..block_count {
-                        for ch in 0..channel_count {
-                            let v = core
-                                .read_memory_direct(mem_space, mem_address + ch * block_count + i);
-                            let idx =
-                                (i as usize * channel_count as usize + ch as usize) * item_size;
-                            if item_size == 2 {
-                                let sample = (v >> 8) as u16;
-                                buf[idx..idx + 2].copy_from_slice(&sample.to_le_bytes());
-                            } else {
-                                buf[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
+                    let total_words = block_count.saturating_mul(channel_count);
+                    if let Some(words) = dma_words(core, mem_space, mem_address, total_words) {
+                        let bc = block_count as usize;
+                        let cc = channel_count as usize;
+                        if item_size == 2 {
+                            let chunks = buf.as_chunks_mut::<2>().0;
+                            for i in 0..bc {
+                                for ch in 0..cc {
+                                    let v = words[ch * bc + i];
+                                    chunks[i * cc + ch] = ((v >> 8) as u16).to_le_bytes();
+                                }
+                            }
+                        } else {
+                            let chunks = buf.as_chunks_mut::<4>().0;
+                            for i in 0..bc {
+                                for ch in 0..cc {
+                                    chunks[i * cc + ch] = words[ch * bc + i].to_le_bytes();
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..block_count {
+                            for ch in 0..channel_count {
+                                let v = core.read_memory_direct(
+                                    mem_space,
+                                    mem_address + ch * block_count + i,
+                                );
+                                let idx =
+                                    (i as usize * channel_count as usize + ch as usize) * item_size;
+                                if item_size == 2 {
+                                    let sample = (v >> 8) as u16;
+                                    buf[idx..idx + 2].copy_from_slice(&sample.to_le_bytes());
+                                } else {
+                                    buf[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
+                                }
                             }
                         }
                     }

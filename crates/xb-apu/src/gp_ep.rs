@@ -44,8 +44,62 @@ const fn dsp_word(v: u32) -> u32 {
     v & 0x00FF_FFFF
 }
 
+/// Stack-allocated coalescer for physical pages written by DSP DMA during a
+/// single audio frame, collapsing dozens of repeated writes into the same
+/// delay-line pages into one `ram_written` report per unique page.
+struct DirtyPages {
+    pages: [u32; 32],
+    len: usize,
+}
+
+impl DirtyPages {
+    const fn new() -> Self {
+        Self { pages: [0; 32], len: 0 }
+    }
+
+    #[inline]
+    fn record(&mut self, shared: &ApuShared, pa: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let first = pa & !(APU_PAGE_SIZE - 1);
+        let last = pa.saturating_add(len - 1) & !(APU_PAGE_SIZE - 1);
+        let mut page = first;
+        loop {
+            if !self.pages[..self.len].contains(&page) {
+                if self.len == self.pages.len() {
+                    self.flush(shared);
+                }
+                self.pages[self.len] = page;
+                self.len += 1;
+            }
+            if page == last {
+                break;
+            }
+            page = page.saturating_add(APU_PAGE_SIZE);
+        }
+    }
+
+    fn flush(&mut self, shared: &ApuShared) {
+        if self.len == 0 {
+            return;
+        }
+        for &page in &self.pages[..self.len] {
+            shared.host.ram_written(page, APU_PAGE_SIZE);
+        }
+        self.len = 0;
+    }
+}
+
 /// Writes `buf` through a guest scatter-gather page table (`sge_base`).
-fn scatter_gather_write(shared: &ApuShared, sge_base: u64, max_sge: u32, buf: &[u8], addr: u32) {
+fn scatter_gather_write(
+    shared: &ApuShared,
+    sge_base: u64,
+    max_sge: u32,
+    buf: &[u8],
+    addr: u32,
+    mut dirty: Option<&mut DirtyPages>,
+) {
     let mut page_entry = addr / APU_PAGE_SIZE;
     let mut offset_in_page = addr % APU_PAGE_SIZE;
     let mut bytes_to_copy = (APU_PAGE_SIZE - offset_in_page) as usize;
@@ -59,7 +113,13 @@ fn scatter_gather_write(shared: &ApuShared, sge_base: u64, max_sge: u32, buf: &[
         let prd_address = shared.ram_ld32(sge_base + u64::from(page_entry) * 8);
         let paddr = u64::from(prd_address) + u64::from(offset_in_page);
         let chunk = bytes_to_copy.min(remaining);
-        shared.ram_write_slice(paddr, &buf[pos..pos + chunk]);
+        if let Some(d) = dirty.as_deref_mut() {
+            if shared.ram_write_slice_deferred(paddr, &buf[pos..pos + chunk]) {
+                d.record(shared, paddr as u32, chunk as u32);
+            }
+        } else {
+            shared.ram_write_slice(paddr, &buf[pos..pos + chunk]);
+        }
 
         pos += chunk;
         remaining -= chunk;
@@ -77,6 +137,7 @@ fn scatter_gather_rw(
     buf: &mut [u8],
     addr: u32,
     write_to_ram: bool,
+    mut dirty: Option<&mut DirtyPages>,
 ) {
     let mut page_entry = addr / APU_PAGE_SIZE;
     let mut offset_in_page = addr % APU_PAGE_SIZE;
@@ -94,7 +155,13 @@ fn scatter_gather_rw(
         let slice = &mut buf[pos..pos + chunk];
 
         if write_to_ram {
-            shared.ram_write_slice(paddr, slice);
+            if let Some(d) = dirty.as_deref_mut() {
+                if shared.ram_write_slice_deferred(paddr, slice) {
+                    d.record(shared, paddr as u32, chunk as u32);
+                }
+            } else {
+                shared.ram_write_slice(paddr, slice);
+            }
         } else {
             shared.ram_read_slice(paddr, slice);
         }
@@ -121,6 +188,7 @@ fn circular_scatter_gather_write(
     range: FifoRange,
     buf: &[u8],
     mut cur: u32,
+    mut dirty: Option<&mut DirtyPages>,
 ) -> u32 {
     if !(range.base <= cur && cur < range.end) {
         return cur;
@@ -129,7 +197,14 @@ fn circular_scatter_gather_write(
     let mut remaining = buf.len();
     while remaining > 0 {
         let chunk = ((range.end - cur) as usize).min(remaining);
-        scatter_gather_write(shared, range.sge_base, range.max_sge, &buf[pos..pos + chunk], cur);
+        scatter_gather_write(
+            shared,
+            range.sge_base,
+            range.max_sge,
+            &buf[pos..pos + chunk],
+            cur,
+            dirty.as_deref_mut(),
+        );
         pos += chunk;
         remaining -= chunk;
         cur += chunk as u32;
@@ -147,6 +222,7 @@ fn circular_scatter_gather_rw(
     buf: &mut [u8],
     mut cur: u32,
     write_to_ram: bool,
+    mut dirty: Option<&mut DirtyPages>,
 ) -> u32 {
     if !(range.base <= cur && cur < range.end) {
         return cur;
@@ -162,6 +238,7 @@ fn circular_scatter_gather_rw(
             &mut buf[pos..pos + chunk],
             cur,
             write_to_ram,
+            dirty.as_deref_mut(),
         );
         pos += chunk;
         remaining -= chunk;
@@ -176,19 +253,28 @@ fn circular_scatter_gather_rw(
 /// Bus implementation for the Global Processor (GP).
 struct GpBus<'a> {
     shared: &'a ApuShared,
+    dirty: Option<&'a mut DirtyPages>,
 }
 
 impl DspBus for GpBus<'_> {
     fn scratch_rw(&mut self, buf: &mut [u8], addr: u32, write_to_ram: bool) {
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_GPSADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_GPSMAXSGE);
-        scatter_gather_rw(self.shared, sge_base, max_sge, buf, addr, write_to_ram);
+        scatter_gather_rw(
+            self.shared,
+            sge_base,
+            max_sge,
+            buf,
+            addr,
+            write_to_ram,
+            self.dirty.as_deref_mut(),
+        );
     }
 
     fn scratch_write(&mut self, buf: &[u8], addr: u32) {
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_GPSADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_GPSMAXSGE);
-        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr);
+        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr, self.dirty.as_deref_mut());
     }
 
     fn fifo_write(&mut self, buf: &[u8], index: u32) {
@@ -215,6 +301,7 @@ impl DspBus for GpBus<'_> {
             FifoRange { sge_base, max_sge, base, end },
             buf,
             cur,
+            self.dirty.as_deref_mut(),
         );
         self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }
@@ -258,6 +345,7 @@ impl DspBus for GpBus<'_> {
             buf,
             cur,
             write_to_ram,
+            self.dirty.as_deref_mut(),
         );
         self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }
@@ -267,6 +355,7 @@ impl DspBus for GpBus<'_> {
 struct EpBus<'a> {
     shared: &'a ApuShared,
     frame_buf: Option<&'a mut [[i16; 2]; 256]>,
+    dirty: Option<&'a mut DirtyPages>,
 }
 
 impl EpBus<'_> {
@@ -293,13 +382,21 @@ impl DspBus for EpBus<'_> {
     fn scratch_rw(&mut self, buf: &mut [u8], addr: u32, write_to_ram: bool) {
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_EPSADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_EPSMAXSGE);
-        scatter_gather_rw(self.shared, sge_base, max_sge, buf, addr, write_to_ram);
+        scatter_gather_rw(
+            self.shared,
+            sge_base,
+            max_sge,
+            buf,
+            addr,
+            write_to_ram,
+            self.dirty.as_deref_mut(),
+        );
     }
 
     fn scratch_write(&mut self, buf: &[u8], addr: u32) {
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_EPSADDR));
         let max_sge = self.shared.reg_load(NV_PAPU_EPSMAXSGE);
-        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr);
+        scatter_gather_write(self.shared, sge_base, max_sge, buf, addr, self.dirty.as_deref_mut());
     }
 
     fn fifo_write(&mut self, buf: &[u8], index: u32) {
@@ -339,6 +436,7 @@ impl DspBus for EpBus<'_> {
             FifoRange { sge_base, max_sge, base, end },
             transfer_buf,
             cur,
+            self.dirty.as_deref_mut(),
         );
         self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }
@@ -375,6 +473,7 @@ impl DspBus for EpBus<'_> {
             buf,
             cur,
             false,
+            None,
         );
         self.shared.reg_set_mask(cur_reg, NV_PAPU_GPOFCUR0_VALUE, cur);
     }
@@ -515,7 +614,7 @@ impl DspPair {
 
     /// Handles a 32-bit read from the Global Processor MMIO window (`0x30000`).
     pub fn gp_read(&mut self, addr: u32) -> u32 {
-        let mut bus = GpBus { shared: &self.shared };
+        let mut bus = GpBus { shared: &self.shared, dirty: None };
         if (NV_PAPU_GPXMEM..NV_PAPU_GPXMEM + 0x1000 * 4).contains(&addr) {
             self.gp_dsp.read_memory('X', (addr - NV_PAPU_GPXMEM) / 4, &mut bus)
         } else if (NV_PAPU_GPMIXBUF..NV_PAPU_GPMIXBUF + 0x400 * 4).contains(&addr) {
@@ -535,7 +634,7 @@ impl DspPair {
 
     /// Handles a 32-bit write to the Global Processor MMIO window (`0x30000`).
     pub fn gp_write(&mut self, addr: u32, val: u32) {
-        let mut bus = GpBus { shared: &self.shared };
+        let mut bus = GpBus { shared: &self.shared, dirty: None };
         if (NV_PAPU_GPXMEM..NV_PAPU_GPXMEM + 0x1000 * 4).contains(&addr) {
             self.gp_dsp.write_memory('X', (addr - NV_PAPU_GPXMEM) / 4, dsp_word(val), &mut bus);
         } else if (NV_PAPU_GPMIXBUF..NV_PAPU_GPMIXBUF + 0x400 * 4).contains(&addr) {
@@ -560,7 +659,7 @@ impl DspPair {
 
     /// Handles a 32-bit read from the Encode Processor MMIO window (`0x50000`).
     pub fn ep_read(&mut self, addr: u32) -> u32 {
-        let mut bus = EpBus { shared: &self.shared, frame_buf: None };
+        let mut bus = EpBus { shared: &self.shared, frame_buf: None, dirty: None };
         if (NV_PAPU_EPXMEM..NV_PAPU_EPXMEM + 0xC00 * 4).contains(&addr) {
             self.ep_dsp.read_memory('X', (addr - NV_PAPU_EPXMEM) / 4, &mut bus)
         } else if (NV_PAPU_EPYMEM..NV_PAPU_EPYMEM + 0x100 * 4).contains(&addr) {
@@ -575,7 +674,7 @@ impl DspPair {
     /// Handles a 32-bit write to the Encode Processor MMIO window (`0x50000`).
     /// Returns `true` if `EPRST` was written (caller resets `ep_frame_div`).
     pub fn ep_write(&mut self, addr: u32, val: u32) -> bool {
-        let mut bus = EpBus { shared: &self.shared, frame_buf: None };
+        let mut bus = EpBus { shared: &self.shared, frame_buf: None, dirty: None };
         if (NV_PAPU_EPXMEM..NV_PAPU_EPXMEM + 0xC00 * 4).contains(&addr) {
             self.ep_dsp.write_memory('X', (addr - NV_PAPU_EPXMEM) / 4, dsp_word(val), &mut bus);
             false
@@ -642,21 +741,25 @@ impl DspPair {
             let boost = !self.gp_realtime
                 && self.shared.gp_boost_until_us.load(Ordering::Relaxed) > self.shared.host_us();
 
-            let mut gp_bus = GpBus { shared: &self.shared };
-            if self.gp_realtime {
-                self.gp_dsp.save_cycles = 0;
-                self.gp_dsp.run(16 * GP_FRAME_CYCLES, &mut gp_bus);
-            } else {
-                loop {
-                    self.gp_dsp.run(1000, &mut gp_bus);
-                    if self.gp_dsp.core.is_idle
-                        || !boost
-                        || self.gp_dsp.core.cycle_count >= GP_FRAME_CYCLES as u32
-                    {
-                        break;
+            let mut dirty = DirtyPages::new();
+            {
+                let mut gp_bus = GpBus { shared: &self.shared, dirty: Some(&mut dirty) };
+                if self.gp_realtime {
+                    self.gp_dsp.save_cycles = 0;
+                    self.gp_dsp.run(16 * GP_FRAME_CYCLES, &mut gp_bus);
+                } else {
+                    loop {
+                        self.gp_dsp.run(1000, &mut gp_bus);
+                        if self.gp_dsp.core.is_idle
+                            || !boost
+                            || self.gp_dsp.core.cycle_count >= GP_FRAME_CYCLES as u32
+                        {
+                            break;
+                        }
                     }
                 }
             }
+            dirty.flush(&self.shared);
 
             if self.gp_realtime && !self.gp_dsp.core.is_idle && mon == MonitorPoint::Gp {
                 self.gp_unfinished += 1;
@@ -722,14 +825,22 @@ impl DspPair {
             self.ep_dsp.start_frame();
             self.ep_dsp.core.is_idle = false;
             self.ep_dsp.core.cycle_count = 0;
-            let mut ep_bus = EpBus { shared: &self.shared, frame_buf: Some(frame_buf) };
-            let step = if self.ep_realtime { 16 * GP_FRAME_CYCLES } else { 1000 };
-            loop {
-                self.ep_dsp.run(step, &mut ep_bus);
-                if self.ep_dsp.core.is_idle || !self.ep_realtime {
-                    break;
+            let mut dirty = DirtyPages::new();
+            {
+                let mut ep_bus = EpBus {
+                    shared: &self.shared,
+                    frame_buf: Some(frame_buf),
+                    dirty: Some(&mut dirty),
+                };
+                let step = if self.ep_realtime { 16 * GP_FRAME_CYCLES } else { 1000 };
+                loop {
+                    self.ep_dsp.run(step, &mut ep_bus);
+                    if self.ep_dsp.core.is_idle || !self.ep_realtime {
+                        break;
+                    }
                 }
             }
+            dirty.flush(&self.shared);
         }
     }
 

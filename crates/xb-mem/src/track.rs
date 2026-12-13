@@ -179,6 +179,10 @@ fn any_bit_set(bits: &[AtomicU64], pages: std::ops::Range<usize>) -> bool {
     if pages.is_empty() {
         return false;
     }
+    if pages.start + 1 == pages.end {
+        return (bits[pages.start >> 6].load(Ordering::Acquire) & (1u64 << (pages.start & 63)))
+            != 0;
+    }
     let w0 = pages.start >> 6;
     let w1 = (pages.end - 1) >> 6;
     let first_mask = !0u64 << (pages.start & 63);

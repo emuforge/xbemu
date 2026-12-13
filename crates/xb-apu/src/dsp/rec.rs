@@ -1267,7 +1267,9 @@ mod imp {
             let periph = Ctx::periph_from_slot((*ctx).periph_slot);
             core.write_memory(DSP_SPACE_X, addr & 0x00FF_FFFF, val, periph);
             let rec = &*(*ctx).rec;
-            u8::from(!rec.clean(core, periph) || core.is_idle)
+            // A peripheral write can only make the core leave the JIT by halting
+            // (`is_idle`), modifying P-RAM (`pram_gen`), or leaving DMA running.
+            u8::from(core.is_idle || core.pram_gen != rec.gen_id || periph.dma_running())
         }
     }
 
@@ -4122,12 +4124,7 @@ mod imp {
                 return existing;
             }
             let cap = compile_cap_ns();
-            if core.is_gp
-                && !self.step_mode
-                && !self.exact_budget
-                && cap != 0
-                && self.run_compile_ns >= cap
-            {
+            if !self.step_mode && !self.exact_budget && cap != 0 && self.run_compile_ns >= cap {
                 return ptr::null_mut();
             }
             let t0 = Instant::now();
