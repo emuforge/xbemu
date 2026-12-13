@@ -327,11 +327,14 @@ pub(crate) struct SpinState {
     /// after, where nothing else would stop it until the next interrupt.
     pub look_due: Option<u64>,
     /// A loop was held on a proof until a time lately: until this guest
-    /// time, a look that finds no proof is tried again soon
-    /// ([`LOOK_AGAIN_NS`]). Such loops are passed through for a part of each
-    /// pass where no proof can be (DirectSound's look at the APU, at
+    /// time, a look that finds no proof is tried again with exponential
+    /// backoff ([`LOOK_AGAIN_NS`]). Such loops are passed through for a part
+    /// of each pass where no proof can be (DirectSound's look at the APU, at
     /// DISPATCH_LEVEL), and nothing else stops the CPU there.
     pub clock_episode: Option<u64>,
+    /// Consecutive misses during [`Self::clock_episode`], driving exponential
+    /// backoff so real work is not walked every 100 us.
+    pub miss_streak: u8,
 }
 
 /// How long after a hold on a proof until a time looks that find none are
@@ -521,7 +524,7 @@ impl Kernel {
         // stops the CPU in them, and an interrupt stops it in its own code.
         // The kernel's own tests drive every kick themselves.
         let looks = clock_waits_on() && !cfg!(test);
-        let sampler = (census_on() || looks).then(|| Sampler::new(wake.clone()));
+        let sampler = (census_on() || looks).then(|| Sampler::new(wake.clone(), census_on()));
         let mut k = Self {
             gm: GuestMem::new(cfg.ram, cfg.tracker, cfg.relocate_hooks),
             clock,
@@ -1483,9 +1486,19 @@ impl Kernel {
         }
         if let Err(miss) = walk {
             if self.spin.clock_episode.is_some_and(|e| self.now() < e) {
-                self.spin.look_after = Some(self.now() + MISS_AGAIN_NS);
-                self.spin.look_due = Some(self.now() + LOOK_AGAIN_NS);
-                self.clock_arm();
+                self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
+                let shift = self.spin.miss_streak.saturating_sub(1).min(5);
+                let step = LOOK_AGAIN_NS << shift;
+                self.spin.look_after = Some(self.now() + (MISS_AGAIN_NS << shift));
+                if self.spin.miss_streak <= 5 {
+                    self.spin.look_due = Some(self.now() + step);
+                    self.clock_arm();
+                }
+            } else {
+                self.spin.miss_streak = 0;
+                if sampled {
+                    self.spin.look_after = Some(self.now() + 250_000);
+                }
             }
             if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
                 return false;
@@ -1493,6 +1506,7 @@ impl Kernel {
             self.spin.run_at = None;
             return false;
         }
+        self.spin.miss_streak = 0;
         self.spin.until_ns = None;
         // A loop the sampler's kick found, there to find loops that wait for
         // the clock, is held only if it does: any other is held where the
@@ -1591,7 +1605,7 @@ impl Kernel {
         if last.is_some_and(|last| last.holds(&regs, &env)) {
             return Ok(None);
         }
-        crate::spin::prove_wait_loop(&regs, &env).map(Some)
+        crate::spin::prove_wait_loop_for(&regs, &env, census_on()).map(Some)
     }
 
     /// A look proved a loop that holds until clock reading `until`: it is

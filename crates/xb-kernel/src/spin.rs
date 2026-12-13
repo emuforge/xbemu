@@ -414,7 +414,7 @@ impl Proof {
 /// Bytes of RAM the walk reads at once, and lines it keeps, by address
 /// ([`Walk::byte`]).
 const LINE: u32 = 64;
-const LINES: usize = 256;
+const LINES: usize = 32;
 
 /// Device registers are from here up (`docs/architecture.md`).
 const DEVICES: u32 = 0xFD00_0000;
@@ -456,14 +456,25 @@ fn not_ram(a: u32) -> Why {
 ///
 /// What is in the way otherwise is the error. It decides nothing: it is
 /// counted (`SpinCensus`).
+#[cfg(test)]
 pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
+    prove_wait_loop_for(regs, env, true)
+}
+
+pub(crate) fn prove_wait_loop_for(
+    regs: &Regs,
+    env: &Env,
+    record_path: bool,
+) -> Result<Proof, Miss> {
     let mut w = Walk::new(regs, env);
     let mut came_back = false;
     let mut before = regs.eip;
     for _ in 0..MAX_STEPS {
         let at = w.eip;
         w.insn = at;
-        w.path.push(at);
+        if record_path {
+            w.path.push(at);
+        }
         if let Err(why) = w.step() {
             // What stopped the walk, also with a store not undone yet: the
             // rest of the pass might undo it.
@@ -504,11 +515,13 @@ pub(crate) fn prove_wait_loop(regs: &Regs, env: &Env) -> Result<Proof, Miss> {
                     alertable: w.alertable,
                     until: w.clock.map(|_| w.until.get()),
                     clock: w.clock_kind,
-                    path: {
+                    path: if record_path {
                         let mut p = w.path;
                         p.sort_unstable();
                         p.dedup();
                         p
+                    } else {
+                        Vec::new()
                     },
                     device_reads: w.device_reads.take(),
                     device_state: w.device.iter().map(|&(k, was, _, _)| (k, was)).collect(),
@@ -585,8 +598,10 @@ struct Walk<'a> {
     code_lines: Vec<(u32, [u8; LINE as usize])>,
     code_at: usize,
     code_touched: bool,
-    /// Lines of RAM read, by address, [`LINES`] of them ([`Walk::byte`]).
-    lines: RefCell<Vec<(u32, [u8; LINE as usize])>>,
+    /// Lines of RAM read, by address, [`LINES`] of them ([`Walk::byte`]):
+    /// `(line_addr, recorded_read_mask, bytes)`.
+    lines: RefCell<[(u32, u64, [u8; LINE as usize]); LINES]>,
+    lines_valid: Cell<u32>,
     /// Device registers read ([`KernelView::device_read`]), and the device
     /// state written: key, at the start, now, and the instruction that first
     /// changed it.
@@ -628,9 +643,10 @@ struct Walk<'a> {
     /// Bytes of the stack's window from `top` up that a load read before
     /// the walk wrote them ([`Walk::dead`]).
     loaded: RefCell<Vec<u32>>,
-    /// The bytes stored below `top`, one entry an address, in address order
-    /// (so two walks' stacks compare equal when they hold the same).
-    below: Vec<(u32, u8)>,
+    /// The bytes stored below `top`, indexed by `at - (top - STACK_ROOM)`.
+    below: [u8; STACK_ROOM as usize],
+    /// Presence bitmap for [`Self::below`].
+    below_set: [u64; (STACK_ROOM / 64) as usize],
     /// The bytes changed from `top` up and anywhere else, one entry an
     /// address, in address order: what is there at the start and what the
     /// walk stored last.
@@ -655,7 +671,8 @@ impl<'a> Walk<'a> {
             path: Vec::new(),
             device_reads: RefCell::default(),
             device: Vec::new(),
-            lines: RefCell::default(),
+            lines: RefCell::new([(u32::MAX, 0, [0; LINE as usize]); LINES]),
+            lines_valid: Cell::new(0),
             code_lines: Vec::new(),
             code_at: 0,
             code_touched: false,
@@ -674,7 +691,8 @@ impl<'a> Walk<'a> {
             top: regs.gpr[reg::ESP],
             read: RefCell::default(),
             loaded: RefCell::default(),
-            below: Vec::new(),
+            below: [0; STACK_ROOM as usize],
+            below_set: [0; (STACK_ROOM / 64) as usize],
             above: Vec::new(),
         }
     }
@@ -1074,12 +1092,10 @@ impl<'a> Walk<'a> {
     /// machine's memory translates its address each time.
     fn byte(&self, a: u32, out: &mut u8) -> bool {
         let line = a & !(LINE - 1);
-        let slot = (line / LINE) as usize % LINES;
+        let slot = ((line / LINE) as usize) & (LINES - 1);
+        let bit = 1u32 << slot;
         let mut lines = self.lines.borrow_mut();
-        if lines.is_empty() {
-            lines.resize(LINES, (u32::MAX, [0; LINE as usize]));
-        }
-        if lines[slot].0 != line {
+        if (self.lines_valid.get() & bit) == 0 || lines[slot].0 != line {
             let mut bytes = [0u8; LINE as usize];
             if !(self.env.read)(line, &mut bytes) {
                 // Not RAM whole: byte by byte, without a line.
@@ -1091,18 +1107,42 @@ impl<'a> Walk<'a> {
             }
             // A line read again may have changed meanwhile: the proof is
             // checked against memory once made ([`prove_wait_loop`]).
-            lines[slot] = (line, bytes);
+            lines[slot] = (line, 0, bytes);
+            self.lines_valid.set(self.lines_valid.get() | bit);
         }
-        *out = lines[slot].1[(a - line) as usize];
+        *out = lines[slot].2[(a - line) as usize];
         true
     }
 
     /// A byte of RAM whose value the walk uses.
     fn ram(&self, a: u32) -> Result<u8, Why> {
-        let mut b = [0u8];
-        self.byte(a, &mut b[0]).then_some(()).ok_or(not_ram(a))?;
-        self.read.borrow_mut().push((a, Some(b[0])));
-        Ok(b[0])
+        let line = a & !(LINE - 1);
+        let off = (a - line) as usize;
+        let slot = ((line / LINE) as usize) & (LINES - 1);
+        let slot_bit = 1u32 << slot;
+        let byte_bit = 1u64 << off;
+        let mut lines = self.lines.borrow_mut();
+        if (self.lines_valid.get() & slot_bit) == 0 || lines[slot].0 != line {
+            let mut bytes = [0u8; LINE as usize];
+            if !(self.env.read)(line, &mut bytes) {
+                drop(lines);
+                let mut b = [0u8];
+                (self.env.read)(a, &mut b).then_some(()).ok_or(not_ram(a))?;
+                self.read.borrow_mut().push((a, Some(b[0])));
+                return Ok(b[0]);
+            }
+            lines[slot] = (line, byte_bit, bytes);
+            self.lines_valid.set(self.lines_valid.get() | slot_bit);
+            let b = bytes[off];
+            self.read.borrow_mut().push((a, Some(b)));
+            return Ok(b);
+        }
+        let b = lines[slot].2[off];
+        if (lines[slot].1 & byte_bit) == 0 {
+            lines[slot].1 |= byte_bit;
+            self.read.borrow_mut().push((a, Some(b)));
+        }
+        Ok(b)
     }
 
     /// What was read, each address once: with its value if the walk ever
@@ -1205,8 +1245,11 @@ impl<'a> Walk<'a> {
         for i in 0..bytes {
             let at = a.wrapping_add(i);
             let b = if self.is_below(at) {
-                let i = self.below.binary_search_by_key(&at, |e| e.0).map_err(|_| Why::Stale)?;
-                self.below[i].1
+                let idx = at.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) as usize;
+                if (self.below_set[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    return Err(Why::Stale);
+                }
+                self.below[idx]
             } else {
                 let stored = self.above.binary_search_by_key(&at, |e| e.0);
                 if let Ok(i) = stored {
@@ -1233,22 +1276,26 @@ impl<'a> Walk<'a> {
         for i in 0..bytes {
             let at = a.wrapping_add(i);
             let b = (v >> (8 * i)) as u8;
-            let mut now = [0u8];
-            self.byte(at, &mut now[0]).then_some(()).ok_or(not_ram(at))?; // RAM, not a device
-            // What is below the pointer now makes no difference.
-            let used = (!self.is_below(at)).then_some(now[0]);
-            self.read.borrow_mut().push((at, used));
             if self.is_below(at) {
-                match self.below.binary_search_by_key(&at, |e| e.0) {
-                    Ok(i) => self.below[i].1 = b,
-                    Err(i) => self.below.insert(i, (at, b)),
+                let idx = at.wrapping_sub(self.top.wrapping_sub(STACK_ROOM)) as usize;
+                let word = idx >> 6;
+                let bit = 1u64 << (idx & 63);
+                if (self.below_set[word] & bit) == 0 {
+                    let mut now = [0u8];
+                    self.byte(at, &mut now[0]).then_some(()).ok_or(not_ram(at))?;
+                    self.read.borrow_mut().push((at, None));
+                    self.below_set[word] |= bit;
                 }
+                self.below[idx] = b;
             } else {
                 // Kept also where it stores what is there: a byte of the
                 // stack's window the walk wrote is not read from RAM after.
                 match self.above.binary_search_by_key(&at, |e| e.0) {
                     Ok(i) => self.above[i].2 = b,
                     Err(i) => {
+                        let mut now = [0u8];
+                        self.byte(at, &mut now[0]).then_some(()).ok_or(not_ram(at))?;
+                        self.read.borrow_mut().push((at, Some(now[0])));
                         if self.code_lines.iter().any(|l| l.0 == at & !(LINE - 1)) {
                             self.code_touched = true;
                         }
@@ -2580,8 +2627,12 @@ mod tests {
             w.step().expect("known instructions");
         }
         let (eip, gpr, eflags) = (w.eip, w.r, w.fl);
-        let stored: Vec<(u32, u8)> =
-            w.below.iter().copied().chain(w.above.iter().map(|e| (e.0, e.2))).collect();
+        let base = w.top.wrapping_sub(STACK_ROOM);
+        let below_iter = (0..STACK_ROOM as usize).filter_map(|idx| {
+            ((w.below_set[idx >> 6] & (1u64 << (idx & 63))) != 0)
+                .then_some((base.wrapping_add(idx as u32), w.below[idx]))
+        });
+        let stored: Vec<(u32, u8)> = below_iter.chain(w.above.iter().map(|e| (e.0, e.2))).collect();
         for (a, b) in stored {
             m.0.borrow_mut()[a as usize] = b;
         }

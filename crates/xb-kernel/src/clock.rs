@@ -503,7 +503,7 @@ struct SamplerShared {
 }
 
 impl Sampler {
-    pub(crate) fn new(wake: WakeHandle) -> Self {
+    pub(crate) fn new(wake: WakeHandle, fast: bool) -> Self {
         let shared = Arc::new(SamplerShared {
             quit: AtomicBool::new(false),
             due: AtomicBool::new(false),
@@ -514,11 +514,13 @@ impl Sampler {
             .name("xb-census".to_owned())
             .spawn(move || {
                 let mut x = 0x9E37_79B9_u32;
+                let (base_us, span_us) =
+                    if fast { (700_u64, 600_u32) } else { (3_500_u64, 1_000_u32) };
                 while !s.quit.load(Ordering::Relaxed) {
                     x ^= x << 13;
                     x ^= x >> 17;
                     x ^= x << 5;
-                    std::thread::sleep(Duration::from_micros(700 + u64::from(x % 600)));
+                    std::thread::sleep(Duration::from_micros(base_us + u64::from(x % span_us)));
                     if wake.0.waiting.load(Ordering::Relaxed) {
                         s.waiting.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -560,7 +562,6 @@ fn tick_thread(shared: &TickShared, clock: &GuestClock, wake: &WakeHandle) {
     // The period between looks: a millisecond while the guest runs its own
     // code, backing off to MAX_BACKOFF periods while it keeps entering the
     // kernel (or idles there), where the time is refreshed without a tick.
-    let adaptive = std::env::var_os("XBEMU_T4_TICK_ADAPT").is_some();
     let mut periods: u64 = 1;
     loop {
         if s.quit {
@@ -592,7 +593,7 @@ fn tick_thread(shared: &TickShared, clock: &GuestClock, wake: &WakeHandle) {
                 kick = true;
                 shared.ticks.fetch_add(1, Ordering::Relaxed);
                 periods = 1;
-            } else if adaptive {
+            } else {
                 periods = (periods * 2).min(MAX_BACKOFF);
             }
             seen = r;
@@ -692,7 +693,7 @@ mod tests {
         wake.set_kicker(Some(Kicker::new(move || {
             k.fetch_add(1, Ordering::SeqCst);
         })));
-        let s = Sampler::new(wake.clone());
+        let s = Sampler::new(wake.clone(), true);
         std::thread::sleep(Duration::from_millis(30));
         assert!(kicks.load(Ordering::SeqCst) > 3);
         assert!(s.take());
