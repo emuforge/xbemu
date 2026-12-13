@@ -49,7 +49,7 @@ const TSC_KHZ: u32 = 733_333;
 const MSR_IA32_TSC: u32 = 0x10;
 
 /// `KVM_RUN`: `_IO(KVMIO, 0x80)`.
-const KVM_RUN: libc::c_ulong = 0xAE80;
+const KVM_RUN: libc::Ioctl = 0xAE80;
 
 /// CR0: protected mode, paging, native x87 errors, and write protection in
 /// ring 0 so read-only mappings hold for the title.

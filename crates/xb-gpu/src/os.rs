@@ -22,8 +22,8 @@ mod imp {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn sleep_until_ns(deadline_ns: u64) {
         let ts = libc::timespec {
-            tv_sec: (deadline_ns / 1_000_000_000) as libc::time_t,
-            tv_nsec: (deadline_ns % 1_000_000_000) as libc::c_long,
+            tv_sec: (deadline_ns / 1_000_000_000) as _,
+            tv_nsec: (deadline_ns % 1_000_000_000) as _,
         };
         // SAFETY: `ts` is a valid timespec; a null remainder is allowed with
         // TIMER_ABSTIME. EINTR restarts the same absolute sleep.
