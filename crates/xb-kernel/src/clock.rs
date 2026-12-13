@@ -90,12 +90,14 @@ impl GuestClock {
     }
 
     /// The host's monotonic time in this clock's terms.
+    #[inline]
     pub(crate) fn raw_ns(&self) -> u64 {
         self.0.origin.elapsed().as_nanos() as u64
     }
 
     /// The time's state read whole with the host's time: whether it stands
     /// still (or will), from when, and the time left out.
+    #[inline]
     fn read(&self) -> (bool, u64, u64, u64) {
         loop {
             let s = self.0.seq.load(Ordering::Acquire);
@@ -115,6 +117,7 @@ impl GuestClock {
 
     /// Guest time now, in nanoseconds since the clock was created, less the
     /// time it stood still.
+    #[inline]
     #[must_use]
     pub fn now_ns(&self) -> u64 {
         let (still, still_raw, off, raw) = self.read();

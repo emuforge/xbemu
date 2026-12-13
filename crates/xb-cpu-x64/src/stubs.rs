@@ -46,6 +46,12 @@ pub(crate) struct Stubs {
     pub(crate) lookup: u64,
     /// Where a return lands when it pops the bottom of the shadow stack.
     pub(crate) ret_reset: u64,
+    /// Inline helper called by translated `RDTSC`: reads `bus.tsc()` without
+    /// leaving translated code or splitting the basic block.
+    pub(crate) rdtsc: u64,
+    /// `extern "sysv64" fn(base: u64)`: writes `GS`'s base with `WRGSBASE`
+    /// (only assembled and called when `wrgsbase` is true).
+    pub(crate) set_gs: u64,
 }
 
 /// Offsets in the `FXSAVE` image: MXCSR and `XMM0`.
@@ -72,9 +78,15 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
     let mut dispatch = a.create_label();
     let mut lookup = a.create_label();
     let mut ret_reset = a.create_label();
+    let mut rdtsc = a.create_label();
+    let mut set_gs = a.create_label();
     let mut hit0 = a.create_label();
     let mut hit1 = a.create_label();
     let mut warm = a.create_label();
+    let mut fx_done = a.create_label();
+    let mut exit_mx_done = a.create_label();
+    let mut rdtsc_mx_in = a.create_label();
+    let mut rdtsc_mx_out = a.create_label();
 
     (|| -> Result<(), IcedError> {
         // enter(frame)
@@ -87,9 +99,6 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.stmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
         a.mov(rsp, qword_ptr(f(Frame::SHADOW_TOP)))?;
         a.mov(r8, qword_ptr(f(Frame::MEM_BASE)))?;
-        if wrgsbase {
-            a.wrgsbase(r8)?;
-        }
         a.mov(rax, qword_ptr(f(Frame::FX_PTR)))?;
         // The x87 and MMX registers stay the guest's across exits (host code
         // on this thread does not use them); the whole state is loaded only
@@ -98,11 +107,16 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.je(warm)?;
         a.fxrstor(ptr(rax))?;
         a.mov(dword_ptr(f(Frame::FX_LOAD)), 0)?;
+        a.jmp(fx_done)?;
         a.set_label(&mut warm)?;
         for (i, x) in XMM.into_iter().enumerate() {
             a.movdqa(x, xmmword_ptr(rax + FX_XMM + 16 * i as i64))?;
         }
+        a.mov(ecx, dword_ptr(rax + FX_MXCSR))?;
+        a.cmp(ecx, dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.je(fx_done)?;
         a.ldmxcsr(dword_ptr(rax + FX_MXCSR))?;
+        a.set_label(&mut fx_done)?;
         a.mov(r14, qword_ptr(f(Frame::FS_BASE)))?;
         for (i, r) in guest.into_iter().enumerate() {
             a.mov(r, qword_ptr(f(Frame::GREGS + 8 * i as i64)))?;
@@ -151,6 +165,60 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.mov(rcx, r10)?;
         a.jmp(qword_ptr(r9 + r11 + 24))?;
 
+        // rdtsc: called from translated code with shadow stack in rsp.
+        // Calls `frame.tsc_fn(frame.tsc_arg)` on the host stack, preserving
+        // every guest register except EAX/EDX, flags, XMM0-XMM7, MXCSR, and
+        // R8 (mem_base), without leaving translated code.
+        a.set_label(&mut rdtsc)?;
+        a.mov(r13, rsp)?;
+        a.mov(rsp, qword_ptr(f(Frame::HOST_RSP)))?;
+        a.pushfq()?;
+        a.push(rcx)?;
+        a.push(rsi)?;
+        a.push(rdi)?;
+        a.sub(rsp, 8i32)?;
+        a.mov(rax, qword_ptr(f(Frame::FX_PTR)))?;
+        for (i, x) in XMM.into_iter().enumerate() {
+            a.movdqa(xmmword_ptr(rax + FX_XMM + 16 * i as i64), x)?;
+        }
+        a.stmxcsr(dword_ptr(rax + FX_MXCSR))?;
+        a.mov(ecx, dword_ptr(rax + FX_MXCSR))?;
+        a.cmp(ecx, dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.je(rdtsc_mx_in)?;
+        a.ldmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.set_label(&mut rdtsc_mx_in)?;
+        a.cld()?;
+        a.mov(rdi, qword_ptr(f(Frame::TSC_ARG)))?;
+        a.call(qword_ptr(f(Frame::TSC_FN)))?;
+        a.mov(rdx, rax)?;
+        a.shr(rdx, 32u32)?;
+        a.mov(eax, eax)?;
+        a.mov(r11, qword_ptr(f(Frame::FX_PTR)))?;
+        for (i, x) in XMM.into_iter().enumerate() {
+            a.movdqa(x, xmmword_ptr(r11 + FX_XMM + 16 * i as i64))?;
+        }
+        a.mov(ecx, dword_ptr(r11 + FX_MXCSR))?;
+        a.cmp(ecx, dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.je(rdtsc_mx_out)?;
+        a.ldmxcsr(dword_ptr(r11 + FX_MXCSR))?;
+        a.set_label(&mut rdtsc_mx_out)?;
+        a.mov(r8, qword_ptr(f(Frame::MEM_BASE)))?;
+        a.add(rsp, 8i32)?;
+        a.pop(rdi)?;
+        a.pop(rsi)?;
+        a.pop(rcx)?;
+        a.popfq()?;
+        a.mov(rsp, r13)?;
+        a.ret()?;
+
+        // set_gs(base): writes GS's base once per `X64Cpu::run` when WRGSBASE
+        // is available, avoiding a serializing WRGSBASE on every inner re-entry.
+        a.set_label(&mut set_gs)?;
+        if wrgsbase {
+            a.wrgsbase(rdi)?;
+        }
+        a.ret()?;
+
         // exit: the guest's registers, flags and x87/SSE state into the
         // frame and the context; the host's environment back (MXCSR, an
         // empty x87 with the default control word, DF clear); return to
@@ -168,7 +236,11 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
             a.movdqa(xmmword_ptr(rax + FX_XMM + 16 * i as i64), x)?;
         }
         a.stmxcsr(dword_ptr(rax + FX_MXCSR))?;
+        a.mov(ecx, dword_ptr(rax + FX_MXCSR))?;
+        a.cmp(ecx, dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.je(exit_mx_done)?;
         a.ldmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
+        a.set_label(&mut exit_mx_done)?;
         a.cld()?;
         a.mov(rsp, qword_ptr(f(Frame::HOST_RSP)))?;
         for r in callee.into_iter().rev() {
@@ -190,6 +262,8 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         dispatch: ip(&dispatch)?,
         lookup: ip(&lookup)?,
         ret_reset: ip(&ret_reset)?,
+        rdtsc: ip(&rdtsc)?,
+        set_gs: ip(&set_gs)?,
     };
     Ok((r.inner.code_buffer, stubs))
 }

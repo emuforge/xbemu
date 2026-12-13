@@ -353,6 +353,51 @@ fn port_io_rdtsc_and_cpuid_go_through_the_bus() {
 }
 
 #[test]
+fn rdtsc_preserves_registers_flags_and_xmm_in_block() {
+    let (mut cpu, ram) = machine();
+    let s = asm32(|c| {
+        c.movups(xmm0, xmmword_ptr(ebx))?;
+        c.movups(xmm1, xmmword_ptr(ebx + 16))?;
+        c.movups(xmm7, xmmword_ptr(ebx + 32))?;
+        c.mov(ebx, 0x1111_2222u32)?;
+        c.mov(ecx, 0x3333_4444u32)?;
+        c.mov(esi, 0x5555_6666u32)?;
+        c.mov(edi, 0x7777_8888u32)?;
+        c.mov(ebp, 0x9999_AAAAu32)?;
+        // Set CF=1 and DF=1, then run RDTSC twice inside the same block.
+        c.stc()?;
+        c.std()?;
+        c.rdtsc()?;
+        c.rdtsc()?;
+        // Capture flags into EBP and clear DF before returning.
+        c.pushfd()?;
+        c.cld()?;
+        c.pop(ebp)?;
+        c.rdtsc()
+    })
+    .mem(t::DATA, &[0x11; 16])
+    .mem(t::DATA + 16, &[0x22; 16])
+    .mem(t::DATA + 32, &[0x77; 16]);
+    let mut bus = RecBus { tsc: 0xDEAD_BEEF_CAFE_BABE, ..RecBus::default() };
+    let ctx = s.run(&mut cpu, ram.bytes(), &mut bus).unwrap();
+    assert_eq!(ctx.regs.gpr[reg::EAX], 0xCAFE_BABE);
+    assert_eq!(ctx.regs.gpr[reg::EDX], 0xDEAD_BEEF);
+    assert_eq!(ctx.regs.gpr[reg::EBX], 0x1111_2222);
+    assert_eq!(ctx.regs.gpr[reg::ECX], 0x3333_4444);
+    assert_eq!(ctx.regs.gpr[reg::ESI], 0x5555_6666);
+    assert_eq!(ctx.regs.gpr[reg::EDI], 0x7777_8888);
+    // CF (bit 0) and DF (bit 10) must survive RDTSC untouched.
+    assert_ne!(ctx.regs.gpr[reg::EBP] & 0x001, 0, "CF must survive RDTSC");
+    assert_ne!(ctx.regs.gpr[reg::EBP] & 0x400, 0, "DF must survive RDTSC");
+    // XMM0, XMM1, XMM7 must survive RDTSC untouched (verified in FXSAVE area).
+    assert_eq!(&ctx.fx.0[160..176], &[0x11; 16]);
+    assert_eq!(&ctx.fx.0[176..192], &[0x22; 16]);
+    assert_eq!(&ctx.fx.0[272..288], &[0x77; 16]);
+    // All three RDTSC instructions executed inside a single translated block.
+    assert_eq!(cpu.stats().enters, 1, "RDTSC must not exit translated code");
+}
+
+#[test]
 fn cli_sti_and_popfd_track_if_and_exit_when_interruptible() {
     let (mut cpu, ram) = machine();
     let s = asm32(|c| {

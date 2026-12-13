@@ -83,6 +83,10 @@ pub(crate) struct Frame {
     /// `R13` at the fault (a borrowed register's own value, see
     /// `translate::InsnMap::borrow`).
     pub(crate) fault_r13: u64,
+    /// `extern "sysv64" fn(*mut c_void) -> u64` invoked by the `rdtsc` stub.
+    pub(crate) tsc_fn: u64,
+    /// Opaque argument passed to `tsc_fn` (`&mut dyn Bus` slot in `X64Cpu::run`).
+    pub(crate) tsc_arg: u64,
 }
 
 impl Frame {
@@ -102,6 +106,8 @@ impl Frame {
     pub(crate) const FX_PTR: i64 = offset_of!(Frame, fx_ptr) as i64;
     pub(crate) const FS_BASE: i64 = offset_of!(Frame, fs_base) as i64;
     pub(crate) const MEM_BASE: i64 = offset_of!(Frame, mem_base) as i64;
+    pub(crate) const TSC_FN: i64 = offset_of!(Frame, tsc_fn) as i64;
+    pub(crate) const TSC_ARG: i64 = offset_of!(Frame, tsc_arg) as i64;
 }
 
 /// The frame's allocation, shared between the translator and its kickers.

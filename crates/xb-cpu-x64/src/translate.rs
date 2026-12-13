@@ -35,6 +35,7 @@ use iced_x86::{
 use crate::asm::{Asm, AsmError, fr, gmem};
 use crate::frame::{Frame, reason};
 use crate::mem::Memory;
+use crate::sites::SiteSet;
 use crate::stubs::Stubs;
 
 /// The guest flags that live in the host's RFLAGS: ID, OF, DF, SF, ZF, AF,
@@ -57,7 +58,7 @@ pub(crate) struct Env<'a> {
     pub(crate) tables: xb_cpu::SystemTables,
     /// Instructions that touch device registers (`sites.rs`): a block leaves
     /// to `run` before each.
-    pub(crate) sites: &'a std::collections::HashSet<u32>,
+    pub(crate) sites: &'a SiteSet,
 }
 
 /// Where a host offset in a translation belongs in guest code.
@@ -1124,6 +1125,10 @@ impl Translator<'_> {
                 self.a.exit(reason::INVALID, at, stubs.exit)?;
                 Ok(Flow::End)
             }
+            Mnemonic::Rdtsc => {
+                self.a.call(stubs.rdtsc);
+                Ok(Flow::Continue)
+            }
             Mnemonic::In
             | Mnemonic::Out
             | Mnemonic::Insb
@@ -1139,7 +1144,6 @@ impl Translator<'_> {
             | Mnemonic::Rdmsr
             | Mnemonic::Wrmsr
             | Mnemonic::Cpuid
-            | Mnemonic::Rdtsc
             // What 64-bit mode has no encoding for.
             | Mnemonic::Aaa
             | Mnemonic::Aad

@@ -13,6 +13,13 @@
 //! strikes it stays so.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
+
+use crate::cache::U32Hasher;
+
+/// Fast hash set for guest site addresses.
+pub(crate) type SiteSet = HashSet<u32, BuildHasherDefault<U32Hasher>>;
+type SiteMap<V> = HashMap<u32, V, BuildHasherDefault<U32Hasher>>;
 
 /// Most sites kept at once.
 const SITES: usize = 4096;
@@ -23,13 +30,13 @@ const MAX_STRIKES: u8 = 3;
 /// those noted since the last [`Sites::take_pending`].
 #[derive(Default)]
 pub(crate) struct Sites {
-    active: HashSet<u32>,
-    strikes: HashMap<u32, u8>,
+    active: SiteSet,
+    strikes: SiteMap<u8>,
     pending: Vec<u32>,
 }
 
 impl Sites {
-    pub(crate) fn active(&self) -> &HashSet<u32> {
+    pub(crate) fn active(&self) -> &SiteSet {
         &self.active
     }
 

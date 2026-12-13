@@ -1016,6 +1016,13 @@ impl Mapper for X64Cpu {
     }
 }
 
+/// Trampoline invoked by `stubs.rdtsc` to read the guest TSC from `bus`.
+extern "sysv64" fn rdtsc_trampoline(bus: *mut &mut dyn Bus) -> u64 {
+    // SAFETY: `bus` points to the live `&mut dyn Bus` local in `X64Cpu::run`
+    // for the entire duration of the `enter` call.
+    unsafe { (*bus).tsc() }
+}
+
 impl Cpu for X64Cpu {
     fn name(&self) -> &'static str {
         "x64"
@@ -1029,9 +1036,13 @@ impl Cpu for X64Cpu {
             return Exit::Kicked;
         }
         host::ensure_signal_stack();
-        if !self.wrgsbase
-            && let Err(e) = host::set_guest_segment_base(self.mem.base())
-        {
+        if self.wrgsbase {
+            let set_gs = self.cache.stubs().set_gs;
+            // SAFETY: `set_gs` is the two-instruction WRGSBASE stub assembled
+            // for System V calling convention when `self.wrgsbase` is true.
+            let set_gs: extern "sysv64" fn(u64) = unsafe { std::mem::transmute(set_gs) };
+            set_gs(self.mem.base() as u64);
+        } else if let Err(e) = host::set_guest_segment_base(self.mem.base()) {
             return Exit::Fatal(format!("x64: {e}"));
         }
         // FXRSTOR faults on MXCSR bits the host does not have.
@@ -1052,6 +1063,7 @@ impl Cpu for X64Cpu {
             f.exit_if = u32::from(flags.exit_when_interruptible);
             f.fs_base = u64::from(ctx.regs.fs_base);
             f.fx_ptr = fx;
+            f.tsc_fn = rdtsc_trampoline as *const () as u64;
         }
         // The processor's x87 and MMX registers are the guest's when this
         // translator left them there and nothing gave the context others
@@ -1089,7 +1101,11 @@ impl Cpu for X64Cpu {
             // stack, and comes back through the exit stub with the frame and
             // `ctx.fx` holding the guest's state. No reference into the
             // frame or `ctx` is alive across the call.
-            enter(self.frame.get());
+            {
+                let mut bus_slot: &mut dyn Bus = &mut *bus;
+                self.f().tsc_arg = (&raw mut bus_slot) as u64;
+                enter(self.frame.get());
+            }
             let why = self.f().reason;
             if why != reason::FAULT {
                 self.spurious = (0, 0, 0);

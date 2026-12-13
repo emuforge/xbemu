@@ -527,8 +527,10 @@ impl Shared {
     }
 
     /// The TSC of the console's 733 MHz processor at guest time `ns`.
+    #[inline]
     pub(crate) fn tsc(&self) -> u64 {
-        (u128::from(self.clock.now_ns()) * 733 / 1000) as u64
+        let ns = self.clock.now_ns();
+        if ns < u64::MAX / 733 { (ns * 733) / 1000 } else { (u128::from(ns) * 733 / 1000) as u64 }
     }
 }
 
