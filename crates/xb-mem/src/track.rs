@@ -159,6 +159,9 @@ pub struct WriteTracker {
     /// 1 bit per page: set when `(state & CLEAN) != 0`
     /// (i.e. `set_dirty` cannot fast-path skip `transition`).
     clean_bits: Box<[AtomicU64]>,
+    /// 1 bit per page: set when `(state & NOACCESS) != 0`
+    /// (i.e. `set_dirty` must call `unguard_range`).
+    noaccess_bits: Box<[AtomicU64]>,
     lock: Mutex<()>,
     events: RwLock<Option<Arc<dyn TrackerEvents>>>,
     /// The last spurious fault: `pa << 32 | count`.
@@ -216,6 +219,7 @@ impl WriteTracker {
             state: (0..npages).map(|_| AtomicU8::new(0)).collect(),
             dirty_bits: (0..nwords).map(|_| AtomicU64::new(u64::MAX)).collect(),
             clean_bits: (0..nwords).map(|_| AtomicU64::new(0)).collect(),
+            noaccess_bits: (0..nwords).map(|_| AtomicU64::new(0)).collect(),
             lock: Mutex::new(()),
             events: RwLock::new(None),
             spurious: AtomicU64::new(0),
@@ -243,9 +247,15 @@ impl WriteTracker {
                 self.clean_bits[word].store(cur | bit, Ordering::Release);
             }
         }
+        if (new & NOACCESS) != 0 {
+            let cur = self.noaccess_bits[word].load(Ordering::Relaxed);
+            if (cur & bit) == 0 {
+                self.noaccess_bits[word].store(cur | bit, Ordering::Release);
+            }
+        }
     }
 
-    /// Updates both bitmaps to exactly reflect `new` (caller holds `self.lock`).
+    /// Updates all bitmaps to exactly reflect `new` (caller holds `self.lock`).
     #[inline]
     fn sync_bits(&self, page: usize, new: u8) {
         let word = page >> 6;
@@ -261,6 +271,12 @@ impl WriteTracker {
         let next_c = if want_clean { cur_c | bit } else { cur_c & !bit };
         if next_c != cur_c {
             self.clean_bits[word].store(next_c, Ordering::Release);
+        }
+        let want_na = (new & NOACCESS) != 0;
+        let cur_na = self.noaccess_bits[word].load(Ordering::Relaxed);
+        let next_na = if want_na { cur_na | bit } else { cur_na & !bit };
+        if next_na != cur_na {
+            self.noaccess_bits[word].store(next_na, Ordering::Release);
         }
     }
 
@@ -427,11 +443,17 @@ impl WriteTracker {
     /// without access afterwards stays closed but dirty.
     pub fn set_dirty(&self, pa: u32, len: u32) {
         let pages = self.pages(pa, len);
-        if let Some(ev) = self.events() {
-            ev.host_wrote(pa, len);
-            if self.state[pages.clone()].iter().any(|s| s.load(Ordering::Acquire) & NOACCESS != 0) {
-                ev.unguard_range(pa, len);
+        let unguard_ev = {
+            let guard = self.events.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ev) = guard.as_ref() {
+                ev.host_wrote(pa, len);
+                any_bit_set(&self.noaccess_bits, pages.clone()).then(|| Arc::clone(ev))
+            } else {
+                None
             }
+        };
+        if let Some(ev) = unguard_ev {
+            ev.unguard_range(pa, len);
         }
         // Nothing to open: no lock. The APU's DSP reports 55,000 writes a
         // second to delay lines that are dirty already. A `test_and_clear`

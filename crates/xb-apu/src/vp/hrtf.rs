@@ -282,6 +282,113 @@ impl Stateful for HrtfFilter {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    let v = CACHED.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+/// AVX2/FMA 32-element HRIR dot product over padded coefficient and delay slices.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 and FMA CPU features are available, and that
+/// `w_base >= 1` and `w_base + HRTF_TAPS_PADDED <= buf.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hrtf_dot_avx2(
+    c: &[f32; HRTF_TAPS_PADDED],
+    tar: Option<&[f32; HRTF_TAPS_PADDED]>,
+    iw: f32,
+    buf: &[f32; HRTF_MIRROR_BUF_LEN],
+    w_base: usize,
+    dfrac: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let interp = dfrac > 0.0;
+    let w0v = _mm256_set1_ps(1.0 - dfrac);
+    let dfv = _mm256_set1_ps(dfrac);
+    let iwv = _mm256_set1_ps(iw);
+    let mut acc = _mm256_setzero_ps();
+
+    let cp = c.as_ptr();
+    // SAFETY: caller verified `w_base >= 1` and `w_base + 32 <= buf.len()`.
+    let wp = unsafe { buf.as_ptr().add(w_base) };
+    // SAFETY: `w_base >= 1` ensures `w_base - 1 + 32 <= buf.len()`.
+    let wpp = unsafe { buf.as_ptr().add(w_base - 1) };
+
+    match (tar, interp) {
+        (None, false) => {
+            for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                // SAFETY: `i + 8 <= 32 == HRTF_TAPS_PADDED`.
+                unsafe {
+                    let cv = _mm256_loadu_ps(cp.add(i));
+                    let wv = _mm256_loadu_ps(wp.add(i));
+                    acc = _mm256_fmadd_ps(cv, wv, acc);
+                }
+            }
+        }
+        (None, true) => {
+            for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                // SAFETY: `i + 8 <= 32 == HRTF_TAPS_PADDED`.
+                unsafe {
+                    let cv = _mm256_loadu_ps(cp.add(i));
+                    let wv = _mm256_loadu_ps(wp.add(i));
+                    let pv = _mm256_loadu_ps(wpp.add(i));
+                    let s = _mm256_fmadd_ps(pv, dfv, _mm256_mul_ps(wv, w0v));
+                    acc = _mm256_fmadd_ps(cv, s, acc);
+                }
+            }
+        }
+        (Some(tar), false) => {
+            let tp = tar.as_ptr();
+            for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                // SAFETY: `i + 8 <= 32 == HRTF_TAPS_PADDED`.
+                unsafe {
+                    let cv = _mm256_loadu_ps(cp.add(i));
+                    let tv = _mm256_loadu_ps(tp.add(i));
+                    let coeff = _mm256_fmadd_ps(_mm256_sub_ps(tv, cv), iwv, cv);
+                    let wv = _mm256_loadu_ps(wp.add(i));
+                    acc = _mm256_fmadd_ps(coeff, wv, acc);
+                }
+            }
+        }
+        (Some(tar), true) => {
+            let tp = tar.as_ptr();
+            for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                // SAFETY: `i + 8 <= 32 == HRTF_TAPS_PADDED`.
+                unsafe {
+                    let cv = _mm256_loadu_ps(cp.add(i));
+                    let tv = _mm256_loadu_ps(tp.add(i));
+                    let coeff = _mm256_fmadd_ps(_mm256_sub_ps(tv, cv), iwv, cv);
+                    let wv = _mm256_loadu_ps(wp.add(i));
+                    let pv = _mm256_loadu_ps(wpp.add(i));
+                    let s = _mm256_fmadd_ps(pv, dfv, _mm256_mul_ps(wv, w0v));
+                    acc = _mm256_fmadd_ps(coeff, s, acc);
+                }
+            }
+        }
+    }
+
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
+}
+
 /// Evaluates the 32-element dot product of padded HRIR coefficients against a
 /// contiguous delay window, optionally interpolating taps across the frame (`tar`)
 /// and delay samples fractionally (`dfrac`).
@@ -294,6 +401,12 @@ fn hrtf_dot(
     w_base: usize,
     dfrac: f32,
 ) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && w_base >= 1 && w_base + HRTF_TAPS_PADDED <= buf.len() {
+        // SAFETY: `has_avx2_fma()` verified AVX2/FMA and bounds were checked above.
+        return unsafe { hrtf_dot_avx2(c, tar, iw, buf, w_base, dfrac) };
+    }
+
     let interp = dfrac > 0.0;
     let w0 = 1.0 - dfrac;
     let w = &buf[w_base..w_base + HRTF_TAPS_PADDED];

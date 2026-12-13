@@ -75,6 +75,98 @@ pub fn lagrange_weights(frac: u16) -> [f32; LAGRANGE_TAPS] {
     w
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    let v = CACHED.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+/// Evaluates the 8-point Lagrange resampler at fractional position `frac` (0.16)
+/// over an 8-sample stereo window (`window[3]` is at the cursor, `window[4]` one
+/// sample ahead) using AVX2/FMA.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 and FMA CPU features are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn resample_point_avx2(
+    window: &[[f32; 2]; LAGRANGE_TAPS],
+    frac: u16,
+    channels: usize,
+) -> [f32; 2] {
+    use std::arch::x86_64::*;
+
+    let row = usize::from(frac >> 8);
+    let sub = frac & 0x00FF;
+    // SAFETY: `row <= 255` and `LAGRANGE_ROWS` has 257 rows of 8 `f32` values.
+    let w = unsafe {
+        let lo = _mm256_loadu_ps(LAGRANGE_ROWS[row].as_ptr());
+        if sub == 0 {
+            lo
+        } else {
+            let hi = _mm256_loadu_ps(LAGRANGE_ROWS[row + 1].as_ptr());
+            let alpha = _mm256_set1_ps(f32::from(sub) * (1.0 / 256.0));
+            _mm256_fmadd_ps(_mm256_sub_ps(hi, lo), alpha, lo)
+        }
+    };
+
+    // Load 8 interleaved stereo samples as two 256-bit registers:
+    // v0 = [L0, R0, L1, R1, L2, R2, L3, R3]
+    // v1 = [L4, R4, L5, R5, L6, R6, L7, R7]
+    // SAFETY: `window` holds 8 `[f32; 2]` pairs = 16 contiguous `f32` values.
+    let (v0, v1) = unsafe {
+        let ptr = window.as_ptr().cast::<f32>();
+        (_mm256_loadu_ps(ptr), _mm256_loadu_ps(ptr.add(8)))
+    };
+
+    // Deinterleave L and R lanes into linear order [0, 1, 2, 3, 4, 5, 6, 7].
+    let l_lo = _mm256_shuffle_ps(v0, v1, 0x88); // [L0, L1, L4, L5, L2, L3, L6, L7]
+    let l_vec = _mm256_permute4x64_pd(_mm256_castps_pd(l_lo), 0xD8); // [L0, L1, L2, L3, L4, L5, L6, L7]
+    let prod0 = _mm256_mul_ps(w, _mm256_castpd_ps(l_vec));
+    // SAFETY: `resample_point_avx2` requires AVX2.
+    let acc0 = unsafe { hsum256_ps(prod0) };
+
+    let acc1 = if channels == 2 {
+        let r_lo = _mm256_shuffle_ps(v0, v1, 0xDD); // [R0, R1, R4, R5, R2, R3, R6, R7]
+        let r_vec = _mm256_permute4x64_pd(_mm256_castps_pd(r_lo), 0xD8);
+        let prod1 = _mm256_mul_ps(w, _mm256_castpd_ps(r_vec));
+        // SAFETY: `resample_point_avx2` requires AVX2.
+        unsafe { hsum256_ps(prod1) }
+    } else {
+        acc0
+    };
+    [acc0, acc1]
+}
+
+/// Horizontal sum of 8 `f32` lanes in an AVX2 register.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 CPU features are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
+}
+
 /// Evaluates the 8-point Lagrange resampler at fractional position `frac` (0.16)
 /// over an 8-sample stereo window (`window[3]` is at the cursor, `window[4]` one
 /// sample ahead).
@@ -88,6 +180,12 @@ pub fn resample_point(window: &[[f32; 2]; LAGRANGE_TAPS], frac: u16, channels: u
         let s0 = window[3][0];
         let s1 = if channels == 2 { window[3][1] } else { s0 };
         return [s0, s1];
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support.
+        return unsafe { resample_point_avx2(window, frac, channels) };
     }
 
     let w = lagrange_weights(frac);
@@ -147,6 +245,58 @@ pub fn mix_one_bin_scalar(
     }
 }
 
+/// Accumulates `g * src[i]` into `dst[i]` across one voice frame using AVX2/FMA.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 and FMA CPU features are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mix_one_bin_avx2(
+    dst: &mut [f32; NUM_SAMPLES_PER_FRAME],
+    src: &[f32; NUM_SAMPLES_PER_FRAME],
+    g: f32,
+) {
+    use std::arch::x86_64::*;
+    let gv = _mm256_set1_ps(g);
+    let mut i = 0usize;
+    while i < NUM_SAMPLES_PER_FRAME {
+        // SAFETY: `NUM_SAMPLES_PER_FRAME` is 32 (multiple of 8) and `i + 8 <= 32`.
+        unsafe {
+            let d = _mm256_loadu_ps(dst.as_ptr().add(i));
+            let s = _mm256_loadu_ps(src.as_ptr().add(i));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(gv, s, d));
+        }
+        i += 8;
+    }
+}
+
+/// Accumulates `g[i] * src[i]` into `dst[i]` across one voice frame using AVX2/FMA.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 and FMA CPU features are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mix_one_bin_ramp_avx2(
+    dst: &mut [f32; NUM_SAMPLES_PER_FRAME],
+    src: &[f32; NUM_SAMPLES_PER_FRAME],
+    g: &[f32; NUM_SAMPLES_PER_FRAME],
+) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i < NUM_SAMPLES_PER_FRAME {
+        // SAFETY: `NUM_SAMPLES_PER_FRAME` is 32 (multiple of 8) and `i + 8 <= 32`.
+        unsafe {
+            let d = _mm256_loadu_ps(dst.as_ptr().add(i));
+            let s = _mm256_loadu_ps(src.as_ptr().add(i));
+            let gv = _mm256_loadu_ps(g.as_ptr().add(i));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(gv, s, d));
+        }
+        i += 8;
+    }
+}
+
 /// Accumulates `g * src[i]` into `dst[i]` across one voice frame.
 #[inline]
 pub fn mix_one_bin(
@@ -154,6 +304,14 @@ pub fn mix_one_bin(
     src: &[f32; NUM_SAMPLES_PER_FRAME],
     g: f32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support.
+        unsafe {
+            mix_one_bin_avx2(dst, src, g);
+        }
+        return;
+    }
     mix_one_bin_scalar(dst, src, g);
 }
 
@@ -164,6 +322,14 @@ pub fn mix_one_bin_ramp(
     src: &[f32; NUM_SAMPLES_PER_FRAME],
     g: &[f32; NUM_SAMPLES_PER_FRAME],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support.
+        unsafe {
+            mix_one_bin_ramp_avx2(dst, src, g);
+        }
+        return;
+    }
     for ((d, &s), &gain) in dst.iter_mut().zip(src.iter()).zip(g.iter()) {
         *d += gain * s;
     }

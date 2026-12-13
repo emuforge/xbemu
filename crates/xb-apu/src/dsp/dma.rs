@@ -249,13 +249,28 @@ impl DspDma {
                 break;
             };
 
-            let next_block = core.read_memory_direct(block_space, block_addr);
-            let control = core.read_memory_direct(block_space, block_addr + 1);
-            let count = core.read_memory_direct(block_space, block_addr + 2);
-            let dsp_offset = core.read_memory_direct(block_space, block_addr + 3);
-            let mut scratch_offset = core.read_memory_direct(block_space, block_addr + 4);
-            let scratch_base = core.read_memory_direct(block_space, block_addr + 5);
-            let scratch_size = core.read_memory_direct(block_space, block_addr + 6).wrapping_add(1);
+            let (
+                next_block,
+                control,
+                count,
+                dsp_offset,
+                mut scratch_offset,
+                scratch_base,
+                scratch_size_raw,
+            ) = if let Some(d) = dma_words(core, block_space, block_addr, 7) {
+                (d[0], d[1], d[2], d[3], d[4], d[5], d[6])
+            } else {
+                (
+                    core.read_memory_direct(block_space, block_addr),
+                    core.read_memory_direct(block_space, block_addr + 1),
+                    core.read_memory_direct(block_space, block_addr + 2),
+                    core.read_memory_direct(block_space, block_addr + 3),
+                    core.read_memory_direct(block_space, block_addr + 4),
+                    core.read_memory_direct(block_space, block_addr + 5),
+                    core.read_memory_direct(block_space, block_addr + 6),
+                )
+            };
+            let scratch_size = scratch_size_raw.wrapping_add(1);
 
             self.next_block = next_block;
             if (self.next_block & NODE_POINTER_EOL) != 0 {
@@ -316,13 +331,12 @@ impl DspDma {
                     }
                 } else if let Some(words) = dma_words(core, mem_space, mem_address, count) {
                     if item_size == 4 {
-                        for (i, &w) in words.iter().enumerate() {
-                            buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        for (&w, chunk) in words.iter().zip(buf.as_chunks_mut::<4>().0) {
+                            *chunk = w.to_le_bytes();
                         }
                     } else {
-                        for (i, &w) in words.iter().enumerate() {
-                            let sample = (w >> 8) as u16;
-                            buf[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+                        for (&w, chunk) in words.iter().zip(buf.as_chunks_mut::<2>().0) {
+                            *chunk = ((w >> 8) as u16).to_le_bytes();
                         }
                     }
                 } else {
@@ -374,19 +388,12 @@ impl DspDma {
 
                 if let Some(words) = dma_words_mut(core, mem_space, mem_address, count) {
                     if item_size == 4 {
-                        for (i, dst) in words.iter_mut().enumerate() {
-                            let raw = u32::from_le_bytes([
-                                buf[i * 4],
-                                buf[i * 4 + 1],
-                                buf[i * 4 + 2],
-                                buf[i * 4 + 3],
-                            ]);
-                            *dst = raw & item_mask;
+                        for (dst, chunk) in words.iter_mut().zip(buf.as_chunks::<4>().0) {
+                            *dst = u32::from_le_bytes(*chunk) & item_mask;
                         }
                     } else {
-                        for (i, dst) in words.iter_mut().enumerate() {
-                            let sample = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
-                            *dst = u32::from(sample) << 8;
+                        for (dst, chunk) in words.iter_mut().zip(buf.as_chunks::<2>().0) {
+                            *dst = u32::from(u16::from_le_bytes(*chunk)) << 8;
                         }
                     }
                 } else {

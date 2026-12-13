@@ -68,12 +68,10 @@ fn scatter_gather_rw(
         let chunk = bytes_to_copy.min(remaining);
         let slice = &mut buf[pos..pos + chunk];
 
-        if shared.ram_in_bounds(paddr, chunk as u64) {
-            if write_to_ram {
-                shared.ram_write_slice(paddr, slice);
-            } else {
-                shared.ram_read_slice(paddr, slice);
-            }
+        if write_to_ram {
+            shared.ram_write_slice(paddr, slice);
+        } else {
+            shared.ram_read_slice(paddr, slice);
         }
 
         pos += chunk;
