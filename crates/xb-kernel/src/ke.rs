@@ -921,10 +921,12 @@ fn nt_wait_for_multiple_objects_ex(
 
 /// Adaptive host sleep for a thread continuously spinning in `KeDelayExecutionThread`
 /// or zero-timeout `NtWaitFor*` with no other thread ready: stays at 20 us for
-/// short waits (1-2 ms) and steps up to 250 us for sustained idle loops (such as
+/// short waits (1-2 ms) and steps up to 500 us for sustained idle loops (such as
 /// Bink video pacing or frame limiters). Any interrupt or I/O wakes immediately.
 const fn spin_sleep_step(spun_ns: u64) -> Duration {
-    if spun_ns > 4_000_000 {
+    if spun_ns > 8_000_000 {
+        Duration::from_micros(500)
+    } else if spun_ns > 4_000_000 {
         Duration::from_micros(250)
     } else if spun_ns > 2_000_000 {
         Duration::from_micros(100)
@@ -933,8 +935,9 @@ const fn spin_sleep_step(spun_ns: u64) -> Duration {
     }
 }
 
-/// Delays further apart than this are not a spin ([`ke_delay_execution_thread`]).
-const SPIN_GAP_NS: u64 = 200_000;
+/// Delays further apart than this (excluding preempted/prover time) are not a
+/// spin ([`ke_delay_execution_thread`]).
+const SPIN_GAP_NS: u64 = 500_000;
 
 /// KeDelayExecutionThread(WaitMode, Alertable, Interval)
 fn ke_delay_execution_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {

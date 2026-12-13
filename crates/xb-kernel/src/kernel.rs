@@ -487,6 +487,10 @@ pub struct Kernel {
     pub(crate) seh_logged: u32,
     pub(crate) mm: mm::State,
     pub(crate) ex: ex::State,
+    /// Timestamp when `sched.delay_last` was preempted by an ISR/DPC or another
+    /// thread while still runnable, so time spent away does not reset its
+    /// `KeDelayExecutionThread` spin tracking (not saved in savestates).
+    pub(crate) delay_away_ns: Option<u64>,
     pub(crate) io: io::State,
 }
 
@@ -581,6 +585,7 @@ impl Kernel {
             seh_logged: 0,
             mm: mm::State::default(),
             ex: ex::State::default(),
+            delay_away_ns: None,
             io: io::State::default(),
         };
         k.init_memory(cfg.fast_paths)?;
@@ -1525,12 +1530,22 @@ impl Kernel {
         self.spin.tsc = tsc().map(|(t, hz)| (t, hz, now_ns));
         let began = census_on().then(std::time::Instant::now);
         let walk = self.look_here(p);
+        let after_look = self.now();
+        let look_dt = after_look.saturating_sub(now_ns);
+        if look_dt > 0 {
+            if self.sched.delay_last == self.current && self.sched.delay_last_ns != 0 {
+                self.sched.delay_last_ns = self.sched.delay_last_ns.saturating_add(look_dt);
+            }
+            if self.sched.poll_last == self.current && self.sched.poll_last_ns != 0 {
+                self.sched.poll_last_ns = self.sched.poll_last_ns.saturating_add(look_dt);
+            }
+        }
         if let Some(began) = began {
             self.spin.census.looks += 1;
             self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
         }
         if let Err(miss) = walk {
-            let now_ns = self.now();
+            let now_ns = after_look;
             if self.spin.clock_episode.is_some_and(|e| now_ns < e) {
                 self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
                 let shift = self.spin.miss_streak.saturating_sub(1).min(5);

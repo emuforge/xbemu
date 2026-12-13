@@ -598,6 +598,9 @@ impl Kernel {
             let is_slice = Some(c) == self.sched.slice_thread;
             let t = &mut self.threads[c];
             if t.state == ThreadState::Running {
+                if self.sched.delay_last == Some(c) && self.sched.delay_last_ns != 0 {
+                    self.delay_away_ns = Some(now);
+                }
                 if t.slice_expired {
                     self.sched.ready_clock += 1;
                     t.ready_seq = self.sched.ready_clock;
@@ -616,6 +619,9 @@ impl Kernel {
                 t.slice_expired = false;
                 t.state = ThreadState::Ready;
             } else {
+                if self.sched.delay_last == Some(c) {
+                    self.delay_away_ns = None;
+                }
                 t.slice_used_ns = 0; // it waits or ends: a new quantum when it runs again
                 t.slice_expired = false;
                 t.ready_seq = 0;
@@ -776,6 +782,13 @@ impl Kernel {
             // the rest of its quantum (an ISR or a DPC neither ends nor restarts it)
             let q = self.quantum_ns();
             let t0 = self.now();
+            if self.sched.delay_last == Some(next)
+                && let Some(away) = self.delay_away_ns.take()
+                && self.sched.delay_last_ns != 0
+            {
+                let dt = t0.saturating_sub(away);
+                self.sched.delay_last_ns = self.sched.delay_last_ns.saturating_add(dt);
+            }
             self.sched.slice_thread = Some(next);
             let t = &mut self.threads[next];
             t.slice_start_ns = t0;
