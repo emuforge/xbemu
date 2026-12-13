@@ -86,6 +86,11 @@ const STACK_ROOM: u32 = 1024;
 /// How far over the stack pointer the walk may store what it undoes.
 const STACK_ABOVE: u32 = 4096;
 
+/// Maximum distinct bytes outside the stack window a wait-loop walk may store
+/// before bailing out early: a real wait loop only touches a few lock or clock
+/// bytes, while video decoders and real work write dozens to hundreds.
+const MAX_OUTSIDE_BYTES: usize = 32;
+
 /// `NtYieldExecution`'s ordinal.
 const NT_YIELD_EXECUTION: u32 = 238;
 
@@ -588,7 +593,11 @@ fn prove_wait_loop_inner(
         if let Err(why) = w.step() {
             // What stopped the walk, also with a store not undone yet: the
             // rest of the pass might undo it.
-            let at = if matches!(why, Why::Kernel(_)) { before } else { at };
+            let at = match why {
+                Why::Kernel(_) => before,
+                Why::Store => w.changed_outside().unwrap_or(at),
+                _ => at,
+            };
             return Err(Miss { why, at });
         }
         before = at;
@@ -1324,6 +1333,39 @@ impl<'a> Walk<'a> {
     }
 
     /// A byte of RAM whose value the walk uses.
+    fn ram_load(&self, a: u32) -> Result<u8, Why> {
+        let line = a & !(LINE - 1);
+        let off = (a - line) as usize;
+        let slot = ((line / LINE) as usize) & (LINES - 1);
+        let slot_bit = 1u64 << slot;
+        let byte_bit = 1u64 << off;
+        let mut lines = self.lines.borrow_mut();
+        if (self.lines_valid.get() & slot_bit) == 0 || lines[slot].0 != line {
+            let mut bytes = [0u8; LINE as usize];
+            if !(self.env.read)(line, &mut bytes) {
+                drop(lines);
+                let mut b = [0u8];
+                (self.env.read)(a, &mut b).then_some(()).ok_or(not_ram(a))?;
+                self.read.borrow_mut().push((a, Some(b[0])));
+                self.loaded.borrow_mut().push(a);
+                return Ok(b[0]);
+            }
+            lines[slot] = (line, byte_bit, bytes);
+            self.lines_valid.set(self.lines_valid.get() | slot_bit);
+            let b = bytes[off];
+            self.read.borrow_mut().push((a, Some(b)));
+            self.loaded.borrow_mut().push(a);
+            return Ok(b);
+        }
+        let b = lines[slot].2[off];
+        if (lines[slot].1 & byte_bit) == 0 {
+            lines[slot].1 |= byte_bit;
+            self.read.borrow_mut().push((a, Some(b)));
+            self.loaded.borrow_mut().push(a);
+        }
+        Ok(b)
+    }
+
     fn ram(&self, a: u32) -> Result<u8, Why> {
         let line = a & !(LINE - 1);
         let off = (a - line) as usize;
@@ -1565,12 +1607,7 @@ impl<'a> Walk<'a> {
                 } else {
                     self.above.binary_search_by_key(&at, |e| e.0)
                 };
-                if let Ok(i) = stored {
-                    self.above[i].2
-                } else {
-                    self.loaded.borrow_mut().push(at);
-                    self.ram(at)?
-                }
+                if let Ok(i) = stored { self.above[i].2 } else { self.ram_load(at)? }
             };
             v |= u32::from(b) << (8 * i);
         }
@@ -1625,6 +1662,9 @@ impl<'a> Walk<'a> {
                         self.above.insert(i, (at, now[0], b));
                         if !self.is_above(at) {
                             self.outside.push((at, self.insn));
+                            if self.outside.len() > MAX_OUTSIDE_BYTES {
+                                return Err(Why::Store);
+                            }
                         }
                     }
                 }
