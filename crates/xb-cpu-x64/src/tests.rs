@@ -797,3 +797,51 @@ fn set_tsc_runs_hardware_rdtsc_inline() {
     assert!(after >= got, "after {after:#x} < got {got:#x}");
     assert_eq!(ctx.regs.gpr[reg::ECX], 0xCAFE_BABFu32, "carry flag preserved across RDTSC");
 }
+
+#[test]
+fn zero_base_runs_memory_strings_calls_and_null_faults() {
+    let ram = Ram::new(t::RAM_SIZE);
+    let mut cpu = X64Cpu::new_zero_base(ram.fd.as_fd(), t::RAM_SIZE).expect("zero-base backend");
+    assert_eq!(cpu.mem.base(), 0, "expected low 4 GiB zero-base mapping on x86-64 Linux");
+    cpu.map(t::CODE, t::CODE, t::CODE_LEN, Access::ReadWrite);
+    cpu.map(t::DATA, t::DATA, 0x1_0000, Access::ReadWrite);
+    cpu.map(t::STACK, t::STACK, 0x1_0000, Access::ReadWrite);
+    cpu.map(t::FS_BASE, t::FS_BASE, 0x1000, Access::ReadWrite);
+    cpu.set_trap_range(t::TRAP, 0x1_0000);
+
+    // Copy 4 dwords via REP MOVSD, call a helper, read FS:[4], return.
+    let s = asm32(|c| {
+        let mut helper = c.create_label();
+        let mut done = c.create_label();
+        c.mov(esi, t::DATA)?;
+        c.mov(edi, t::DATA + 0x40)?;
+        c.mov(ecx, 4)?;
+        c.cld()?;
+        c.rep().movsd()?;
+        c.call(helper)?;
+        c.jmp(done)?;
+        c.set_label(&mut helper)?;
+        c.mov(eax, dword_ptr(t::DATA + 0x4C))?;
+        c.add(eax, dword_ptr(4).fs())?;
+        c.ret()?;
+        c.set_label(&mut done)?;
+        c.nop()
+    })
+    .mem32(t::DATA, &[10, 20, 30, 40])
+    .mem32(t::FS_BASE + 4, &[7]);
+    s.load(&mut cpu, ram.bytes());
+    let mut ctx = s.context();
+    assert_eq!(cpu.run(&mut ctx, &mut NoBus, RunFlags::default()), Exit::Trap);
+    assert_eq!(ctx.regs.gpr[reg::EAX], 47);
+    assert_eq!(ram.read_u32(t::DATA + 0x40), 10);
+    assert_eq!(ram.read_u32(t::DATA + 0x4C), 40);
+
+    // Null-pointer access (< 0x10000) raises guest page fault vector 14.
+    let s_null = asm32(|c| c.mov(eax, dword_ptr(0x10u32)));
+    s_null.load(&mut cpu, ram.bytes());
+    let mut ctx_null = s_null.context();
+    assert_eq!(
+        cpu.run(&mut ctx_null, &mut NoBus, RunFlags::default()),
+        Exit::Exception { vector: 14, error_code: 0, address: 0x10 }
+    );
+}

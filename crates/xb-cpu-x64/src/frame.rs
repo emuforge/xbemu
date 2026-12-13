@@ -7,7 +7,7 @@
 
 use std::cell::UnsafeCell;
 use std::mem::offset_of;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicUsize;
 
 /// Why translated code returned to `run` ([`Frame::reason`]).
 pub(crate) mod reason {
@@ -51,8 +51,10 @@ pub(crate) struct Frame {
     /// Nonzero: leave with [`reason::KICK`] as soon as `vif` is 1
     /// (`RunFlags::exit_when_interruptible`).
     pub(crate) exit_if: u32,
-    /// Set by a `Kicker` from any thread; polled at block starts.
-    pub(crate) kick: AtomicU32,
+    /// Pointer loaded by translated code at backward-edge block entries
+    /// (`mov r11, [r15+POLL_PTR]; mov r11b, [r11]`): points to a readable page
+    /// normally, or a `PROT_NONE` page when a `Kicker` requests a stop.
+    pub(crate) poll_ptr: AtomicUsize,
     /// The host's MXCSR, restored on the way out.
     pub(crate) host_mxcsr: u32,
     /// Nonzero: the enter stub loads the whole x87, MMX and SSE state from
@@ -107,7 +109,7 @@ impl Frame {
     pub(crate) const VIF: i64 = offset_of!(Frame, vif) as i64;
     pub(crate) const VAC: i64 = offset_of!(Frame, vac) as i64;
     pub(crate) const EXIT_IF: i64 = offset_of!(Frame, exit_if) as i64;
-    pub(crate) const KICK: i64 = offset_of!(Frame, kick) as i64;
+    pub(crate) const POLL_PTR: i64 = offset_of!(Frame, poll_ptr) as i64;
     pub(crate) const HOST_MXCSR: i64 = offset_of!(Frame, host_mxcsr) as i64;
     pub(crate) const FX_LOAD: i64 = offset_of!(Frame, fx_load) as i64;
     pub(crate) const HOST_RSP: i64 = offset_of!(Frame, host_rsp) as i64;
@@ -148,11 +150,11 @@ impl FrameCell {
         self.0.get()
     }
 
-    /// The kick flag, for any thread.
-    pub(crate) fn kick(&self) -> &AtomicU32 {
+    /// The interrupt poll pointer, for any thread.
+    pub(crate) fn poll_ptr(&self) -> &AtomicUsize {
         // SAFETY: the field is an atomic inside a live allocation; a shared
         // reference to it alone does not alias the fields the CPU thread
         // writes.
-        unsafe { &(*self.0.get()).kick }
+        unsafe { &(*self.0.get()).poll_ptr }
     }
 }

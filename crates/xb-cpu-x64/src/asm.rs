@@ -211,8 +211,9 @@ pub(crate) fn fr(off: i64) -> MemoryOperand {
     MemoryOperand::with_base_displ(Register::R15, off)
 }
 
-/// `gs:[base + disp]` with a 32-bit base register: guest memory.
-pub(crate) fn gmem(base: Register, disp: i32) -> MemoryOperand {
+/// `seg:[base + disp]` with a 32-bit base register: guest memory (`seg` is
+/// `Register::None` in zero-base mode, `Register::GS` otherwise).
+pub(crate) fn gmem_seg(base: Register, disp: i32, seg: Register) -> MemoryOperand {
     MemoryOperand::new(
         base,
         Register::None,
@@ -220,7 +221,7 @@ pub(crate) fn gmem(base: Register, disp: i32) -> MemoryOperand {
         i64::from(disp),
         if disp == 0 { 0 } else { 1 },
         false,
-        Register::GS,
+        seg,
     )
 }
 

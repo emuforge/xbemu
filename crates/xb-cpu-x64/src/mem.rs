@@ -151,8 +151,12 @@ pub(crate) struct Memory {
 
 impl Memory {
     /// Reserves the address space for a guest with the given RAM.
-    pub(crate) fn new(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
-        let space = GuestSpace::new(ram_fd, ram_size)?;
+    pub(crate) fn new(
+        ram_fd: BorrowedFd<'_>,
+        ram_size: u32,
+        try_zero_base: bool,
+    ) -> Result<Self, String> {
+        let space = GuestSpace::new(ram_fd, ram_size, try_zero_base)?;
         let mut pte = Vec::with_capacity(PAGES);
         pte.resize_with(PAGES, || AtomicU32::new(0));
         let state = State {

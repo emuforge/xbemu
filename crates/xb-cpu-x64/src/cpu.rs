@@ -44,7 +44,7 @@ use xb_cpu::{
 use crate::cache::Cache;
 use crate::emulate::{Adjust, adjust};
 use crate::frame::{Frame, FrameCell, reason};
-use crate::host::{self, CpuRegistration, ShadowStack};
+use crate::host::{self, CpuRegistration, PollPages, ShadowStack};
 use crate::mem::Memory;
 use crate::sites::{self, Sites};
 use crate::translate::{
@@ -107,6 +107,7 @@ pub struct X64Cpu {
     frame: Arc<FrameCell>,
     pub(crate) cache: Cache,
     _stack: ShadowStack,
+    poll: PollPages,
     slot: usize,
     trap: (u32, u32),
     tables: SystemTables,
@@ -187,19 +188,39 @@ impl X64Cpu {
     /// Reserves the guest's 4 GiB of address space, allocates the
     /// translation cache and installs the process-wide fault handler.
     pub fn new(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
-        Self::with_segment_base(ram_fd, ram_size, host::has_fast_segment_base())
+        Self::with_options(ram_fd, ram_size, host::has_fast_segment_base(), false)
+    }
+
+    /// Creates the backend preferring a zero-base guest mapping (`[0x10000,
+    /// 4 GiB)` at host address 0) so translated code omits `GS:` prefixes and
+    /// string-instruction base fixups; falls back to `GS:` automatically if
+    /// the low 4 GiB are unavailable. Use when guest addresses below `0x10000`
+    /// are never mapped (e.g. Xbox titles).
+    pub fn new_zero_base(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
+        Self::with_options(ram_fd, ram_size, host::has_fast_segment_base(), true)
     }
 
     /// As [`X64Cpu::new`], choosing whether translated code sets the guest
     /// segment's base itself (`WRGSBASE`) or `run` asks the kernel to.
+    #[cfg(test)]
     pub(crate) fn with_segment_base(
         ram_fd: BorrowedFd<'_>,
         ram_size: u32,
         wrgsbase: bool,
     ) -> Result<Self, String> {
-        let mem = Arc::new(Memory::new(ram_fd, ram_size)?);
+        Self::with_options(ram_fd, ram_size, wrgsbase, false)
+    }
+
+    fn with_options(
+        ram_fd: BorrowedFd<'_>,
+        ram_size: u32,
+        wrgsbase: bool,
+        try_zero_base: bool,
+    ) -> Result<Self, String> {
+        let mem = Arc::new(Memory::new(ram_fd, ram_size, try_zero_base)?);
         let cache = Cache::new(wrgsbase)?;
         let stack = ShadowStack::new()?;
+        let poll = PollPages::new()?;
         let frame = Arc::new(FrameCell::new());
         // The bottom of the shadow stack: a pair no guest return matches but
         // one to address 0, and that one goes to `ret_reset`.
@@ -213,6 +234,7 @@ impl X64Cpu {
             f.shadow_top = top as u64;
             f.shadow_rsp = top as u64;
             f.mem_base = mem.base() as u64;
+            *f.poll_ptr.get_mut() = poll.ok_addr();
         }
         let slot = host::register_cpu(&CpuRegistration {
             code: cache.code_range(),
@@ -223,13 +245,23 @@ impl X64Cpu {
             frame: frame.get(),
         })?;
         log::debug!(target: "cpu",
-            "x64 translator: guest memory at host {:#x}, {} MiB of RAM, segment base by {}",
-            mem.base(), ram_size >> 20, if wrgsbase { "WRGSBASE" } else { "arch_prctl" });
+            "x64 translator: guest memory at host {:#x}{}, {} MiB of RAM, segment base by {}",
+            mem.base(),
+            if mem.base() == 0 { " (zero-base)" } else { "" },
+            ram_size >> 20,
+            if mem.base() == 0 {
+                "none"
+            } else if wrgsbase {
+                "WRGSBASE"
+            } else {
+                "arch_prctl"
+            });
         Ok(Self {
             mem,
             frame,
             cache,
             _stack: stack,
+            poll,
             slot,
             trap: (0, 0),
             tables: SystemTables::default(),
@@ -318,6 +350,7 @@ impl X64Cpu {
             trap: self.trap,
             tables: self.tables,
             sites: self.sites.active(),
+            zero_base: self.mem.base() == 0,
         };
         let t = translate(&env, eip, host, Mode::Block).map_err(Exit::Fatal)?;
         if !t.probe {
@@ -340,6 +373,7 @@ impl X64Cpu {
             trap: self.trap,
             tables: self.tables,
             sites: self.sites.active(),
+            zero_base: self.mem.base() == 0,
         };
         match translate(&env, eip, self.cache.scratch_addr(), Mode::Step(device)) {
             Ok(t) => match self.cache.set_scratch(&t) {
@@ -447,12 +481,20 @@ impl X64Cpu {
     // ---- faults ----
 
     fn fault(&mut self, bus: &mut dyn Bus) -> Next {
-        self.faults += 1;
-        self.pending_write = None;
         let (rip, addr, trapno, err, r13) = {
             let f = self.f();
             (f.fault_rip, f.fault_addr, f.fault_trapno, f.fault_err, f.fault_r13)
         };
+        if trapno == 14 && addr == self.poll.trap_addr() as u64 {
+            self.frame.poll_ptr().store(self.poll.ok_addr(), Ordering::SeqCst);
+            if let Some(eip) = self.cache.block_eip(rip) {
+                self.pending_write = None;
+                self.f().eip = eip;
+                return Next::Leave(Exit::Kicked);
+            }
+        }
+        self.faults += 1;
+        self.pending_write = None;
         let Some(site) = self.cache.site(rip) else {
             return self.fatal(&format!(
                 "host fault (vector {trapno}) outside any translation, host rip {rip:#x}"
@@ -1103,7 +1145,8 @@ impl Cpu for X64Cpu {
     }
 
     fn run(&mut self, ctx: &mut Context, bus: &mut dyn Bus, flags: RunFlags) -> Exit {
-        if self.frame.kick().swap(0, Ordering::SeqCst) != 0 {
+        let poll_ok = self.poll.ok_addr();
+        if self.frame.poll_ptr().swap(poll_ok, Ordering::SeqCst) != poll_ok {
             return Exit::Kicked;
         }
         if flags.exit_when_interruptible && ctx.regs.eflags & FLAG_IF != 0 {
@@ -1111,7 +1154,7 @@ impl Cpu for X64Cpu {
         }
         host::ensure_signal_stack();
         let mem_base = self.mem.base();
-        if GS_BASE.get() != mem_base {
+        if mem_base != 0 && GS_BASE.get() != mem_base {
             if self.wrgsbase {
                 let set_gs = self.cache.stubs().set_gs;
                 // SAFETY: `set_gs` is the two-instruction WRGSBASE stub assembled
@@ -1242,7 +1285,7 @@ impl Cpu for X64Cpu {
                     Next::Lookup
                 }
                 reason::KICK => {
-                    self.frame.kick().store(0, Ordering::SeqCst);
+                    self.frame.poll_ptr().store(poll_ok, Ordering::SeqCst);
                     Next::Leave(Exit::Kicked)
                 }
                 reason::HLT => Next::Leave(Exit::Halt),
@@ -1289,7 +1332,8 @@ impl Cpu for X64Cpu {
 
     fn kicker(&self) -> Kicker {
         let frame = Arc::clone(&self.frame);
-        Kicker::new(move || frame.kick().store(1, Ordering::SeqCst))
+        let trap = self.poll.trap_addr();
+        Kicker::new(move || frame.poll_ptr().store(trap, Ordering::SeqCst))
     }
 
     fn protector(&self) -> Arc<dyn PageProtector> {

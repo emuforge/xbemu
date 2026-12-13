@@ -557,6 +557,15 @@ impl Cache {
 
     // ---- faults ----
 
+    /// Guest EIP of the block containing host address `rip` (including its
+    /// entry poll prologue before `map[0]`).
+    pub(crate) fn block_eip(&self, rip: u64) -> Option<u32> {
+        let off = rip.checked_sub(self.region.ptr() as u64)? as usize;
+        let (&code, &id) = self.by_host.range(..=u32::try_from(off).ok()?).next_back()?;
+        let b = self.blocks[id as usize].as_ref()?;
+        (off < (code + b.len) as usize).then_some(b.eip)
+    }
+
     /// The guest instruction a host address in translated code is part of.
     pub(crate) fn site(&self, rip: u64) -> Option<HostSite> {
         let off = rip.checked_sub(self.region.ptr() as u64)? as usize;

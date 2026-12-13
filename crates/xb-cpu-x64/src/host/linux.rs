@@ -23,6 +23,9 @@ use crate::frame::Frame;
 /// host memory.
 const GUARD: usize = 1 << 20;
 const FOUR_GIB: usize = 1 << 32;
+/// Minimum address for a zero-base reservation on Linux (`vm.mmap_min_addr`).
+const LOW_GUARD: usize = 0x10000;
+const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
 
 fn os_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
@@ -41,9 +44,12 @@ pub(crate) struct GuestSpace {
     /// Start of the whole reservation (guards included).
     reservation: *mut u8,
     reservation_len: usize,
-    /// Host address of guest address 0; a multiple of 4 GiB, so the low 32
-    /// bits of a host address inside the space are the guest address.
+    /// Host address of guest address 0; 0 for a zero-base mapping, else a
+    /// multiple of 4 GiB so the low 32 bits of a host address inside the space
+    /// are the guest address.
     base: *mut u8,
+    /// Whether `[4 GiB, 4 GiB + GUARD)` was reserved above a zero-base space.
+    above_guard: bool,
     /// All of RAM, readable and writable whatever the guest's protections.
     phys: *mut u8,
     ram: OwnedFd,
@@ -59,12 +65,102 @@ unsafe impl Sync for GuestSpace {}
 
 impl GuestSpace {
     /// Reserves the address space and maps the host's view of RAM.
-    pub(crate) fn new(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
+    ///
+    /// When `try_zero_base` is true, tries to reserve `[0x10000, 4 GiB)` at
+    /// host address 0 (`MAP_FIXED_NOREPLACE`) so translated code needs no `GS:`
+    /// segment prefix; falls back to an ordinary `GS:`-based reservation if the
+    /// low 4 GiB are unavailable.
+    pub(crate) fn new(
+        ram_fd: BorrowedFd<'_>,
+        ram_size: u32,
+        try_zero_base: bool,
+    ) -> Result<Self, String> {
         if ram_size == 0 || ram_size & 0xFFF != 0 {
             return Err(format!("RAM size {ram_size:#x} is not a positive multiple of 4 KiB"));
         }
         let ram =
             ram_fd.try_clone_to_owned().map_err(|e| format!("duplicating the RAM fd: {e}"))?;
+        let (reservation, reservation_len, base, above_guard) = if try_zero_base {
+            // SAFETY: MAP_FIXED_NOREPLACE never overwrites an existing mapping.
+            let z = unsafe {
+                libc::mmap(
+                    LOW_GUARD as *mut c_void,
+                    FOUR_GIB - LOW_GUARD,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE
+                        | libc::MAP_ANONYMOUS
+                        | libc::MAP_NORESERVE
+                        | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if z as usize == LOW_GUARD {
+                // SAFETY: optional guard right above 4 GiB for wrapping
+                // multi-byte accesses at 0xFFFF_FFFF.
+                let g = unsafe {
+                    libc::mmap(
+                        FOUR_GIB as *mut c_void,
+                        GUARD,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE
+                            | libc::MAP_ANONYMOUS
+                            | libc::MAP_NORESERVE
+                            | MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                let above = g as usize == FOUR_GIB;
+                if !above && g != libc::MAP_FAILED {
+                    // SAFETY: kernel ignored hint without MAP_FIXED_NOREPLACE support.
+                    unsafe { libc::munmap(g, GUARD) };
+                }
+                (LOW_GUARD as *mut u8, FOUR_GIB - LOW_GUARD, ptr::null_mut(), above)
+            } else {
+                if z != libc::MAP_FAILED {
+                    // SAFETY: kernel ignored hint; unmap before falling back.
+                    unsafe { libc::munmap(z, FOUR_GIB - LOW_GUARD) };
+                }
+                Self::reserve_gs()?
+            }
+        } else {
+            Self::reserve_gs()?
+        };
+        // SAFETY: a fresh shared mapping of the caller's memory object.
+        let phys = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ram_size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                ram.as_raw_fd(),
+                0,
+            )
+        };
+        if phys == libc::MAP_FAILED {
+            let e = os_error("mapping guest RAM");
+            // SAFETY: the reservation made above, not yet shared.
+            unsafe {
+                libc::munmap(reservation.cast(), reservation_len);
+                if above_guard {
+                    libc::munmap(FOUR_GIB as *mut c_void, GUARD);
+                }
+            }
+            return Err(e);
+        }
+        Ok(Self {
+            reservation,
+            reservation_len,
+            base,
+            above_guard,
+            phys: phys.cast(),
+            ram,
+            ram_size,
+        })
+    }
+
+    fn reserve_gs() -> Result<(*mut u8, usize, *mut u8, bool), String> {
         // Three times 4 GiB always contains a 4 GiB-aligned 4 GiB with room
         // for a guard below it.
         let want = 3 * FOUR_GIB;
@@ -96,31 +192,7 @@ impl GuestSpace {
                 libc::munmap(hi as *mut c_void, r + want - hi);
             }
         }
-        // SAFETY: a fresh shared mapping of the caller's memory object.
-        let phys = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                ram_size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                ram.as_raw_fd(),
-                0,
-            )
-        };
-        if phys == libc::MAP_FAILED {
-            let e = os_error("mapping guest RAM");
-            // SAFETY: the reservation made above, not yet shared.
-            unsafe { libc::munmap(lo as *mut c_void, hi - lo) };
-            return Err(e);
-        }
-        Ok(Self {
-            reservation: lo as *mut u8,
-            reservation_len: hi - lo,
-            base: base as *mut u8,
-            phys: phys.cast(),
-            ram,
-            ram_size,
-        })
+        Ok((lo as *mut u8, hi - lo, base as *mut u8, false))
     }
 
     /// Host address of guest address 0.
@@ -141,6 +213,10 @@ impl GuestSpace {
     /// The guest address a faulting host address stands for, if it lies in
     /// the reservation. Addresses in the guards wrap, as the guest's would.
     pub(crate) fn guest_of(&self, host: usize) -> Option<u32> {
+        if self.base.is_null() {
+            let limit = FOUR_GIB + if self.above_guard { GUARD } else { 0 };
+            return (host < limit).then_some(host as u32);
+        }
         let lo = self.reservation as usize;
         (host >= lo && host < lo + self.reservation_len)
             .then(|| host.wrapping_sub(self.base as usize) as u32)
@@ -148,6 +224,9 @@ impl GuestSpace {
 
     /// Maps RAM `[pa, pa + len)` at guest `[va, va + len)`.
     pub(crate) fn map(&self, va: u32, pa: u32, len: u32, access: Access) -> Result<(), String> {
+        if self.base.is_null() && (va as usize) < LOW_GUARD {
+            return Err(format!("cannot map below {LOW_GUARD:#x} in zero-base mode ({va:#010x})"));
+        }
         // SAFETY: the target range lies inside the reservation (`va + len`
         // cannot pass 4 GiB: the caller checked), so MAP_FIXED replaces only
         // this space's own pages.
@@ -169,6 +248,9 @@ impl GuestSpace {
 
     /// Returns guest `[va, va + len)` to the inaccessible reservation.
     pub(crate) fn unmap(&self, va: u32, len: u32) -> Result<(), String> {
+        if self.base.is_null() && (va as usize) < LOW_GUARD {
+            return Ok(());
+        }
         // SAFETY: as in `map`: the range is this space's own.
         let m = unsafe {
             libc::mmap(
@@ -188,6 +270,9 @@ impl GuestSpace {
 
     /// Changes the protection of mapped guest pages.
     pub(crate) fn protect(&self, va: u32, len: usize, access: Access) {
+        if self.base.is_null() && (va as usize) < LOW_GUARD {
+            return;
+        }
         // SAFETY: the range is inside the reservation; changing protection of
         // this space's own pages affects only guest accesses.
         let r = unsafe { libc::mprotect(self.base.add(va as usize).cast(), len, prot_of(access)) };
@@ -200,12 +285,71 @@ impl GuestSpace {
 
 impl Drop for GuestSpace {
     fn drop(&mut self) {
-        // SAFETY: both mappings were made by `new` and nothing refers to them
+        // SAFETY: mappings were made by `new` and nothing refers to them
         // once the owner is gone.
         unsafe {
             libc::munmap(self.phys.cast(), self.ram_size as usize);
             libc::munmap(self.reservation.cast(), self.reservation_len);
+            if self.above_guard {
+                libc::munmap(FOUR_GIB as *mut c_void, GUARD);
+            }
         }
+    }
+}
+
+/// Two adjacent pages for the branchless interrupt poll: page 0 is readable
+/// (`ok_addr`), page 1 is `PROT_NONE` (`trap_addr`). Setting `Frame::poll_ptr`
+/// to `trap_addr` makes the next backward-edge poll fault cleanly.
+pub(crate) struct PollPages {
+    ptr: *mut u8,
+}
+
+// SAFETY: an address range this value owns; only its constant addresses are
+// read after construction.
+unsafe impl Send for PollPages {}
+
+impl PollPages {
+    const PAGE: usize = 4096;
+
+    pub(crate) fn new() -> Result<Self, String> {
+        // SAFETY: two anonymous pages, the second protected PROT_NONE.
+        let p = unsafe {
+            let p = libc::mmap(
+                ptr::null_mut(),
+                2 * Self::PAGE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(os_error("allocating interrupt poll pages"));
+            }
+            if libc::mprotect(p.cast::<u8>().add(Self::PAGE).cast(), Self::PAGE, libc::PROT_NONE)
+                != 0
+            {
+                let e = os_error("protecting interrupt poll trap page");
+                libc::munmap(p, 2 * Self::PAGE);
+                return Err(e);
+            }
+            p
+        };
+        Ok(Self { ptr: p.cast() })
+    }
+
+    pub(crate) fn ok_addr(&self) -> usize {
+        self.ptr as usize
+    }
+
+    pub(crate) fn trap_addr(&self) -> usize {
+        self.ptr as usize + Self::PAGE
+    }
+}
+
+impl Drop for PollPages {
+    fn drop(&mut self) {
+        // SAFETY: mapping made by `new`.
+        unsafe { libc::munmap(self.ptr.cast(), 2 * Self::PAGE) };
     }
 }
 

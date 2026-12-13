@@ -78,7 +78,7 @@ fn make_cpu(choice: CpuBackend, ram: &Ram) -> Result<Box<dyn Cpu>, String> {
             }
             CpuBackend::Auto | CpuBackend::Translator => {
                 log::debug!(target: "core", "cpu: the x86-64 translator");
-                X64Cpu::new(ram.fd(), ram.size())
+                X64Cpu::new_zero_base(ram.fd(), ram.size())
                     .map(|c| Box::new(c) as Box<dyn Cpu>)
                     .map_err(|e| format!("the translator cannot start: {e}"))
             }

@@ -32,7 +32,7 @@ use iced_x86::{
     InstructionInfoFactory, MemoryOperand, Mnemonic, OpKind, Register,
 };
 
-use crate::asm::{Asm, AsmError, fr, gmem};
+use crate::asm::{Asm, AsmError, fr, gmem_seg};
 use crate::frame::{Frame, reason};
 use crate::mem::Memory;
 use crate::sites::SiteSet;
@@ -59,6 +59,9 @@ pub(crate) struct Env<'a> {
     /// Instructions that touch device registers (`sites.rs`): a block leaves
     /// to `run` before each.
     pub(crate) sites: &'a SiteSet,
+    /// Guest address space is mapped at host address 0: emit plain 32-bit
+    /// addressing without `GS:` prefixes or `R8` string-instruction fixups.
+    pub(crate) zero_base: bool,
 }
 
 /// Where a host offset in a translation belongs in guest code.
@@ -316,6 +319,14 @@ struct Translator<'a> {
 }
 
 impl Translator<'_> {
+    fn guest_seg(&self) -> Register {
+        if self.env.zero_base { Register::None } else { Register::GS }
+    }
+
+    fn gmem(&self, base: Register, disp: i32) -> MemoryOperand {
+        gmem_seg(base, disp, self.guest_seg())
+    }
+
     fn exit_to(&mut self, from: u32, target: u32) {
         let patch = self.a.jmp(0);
         self.exits.push(PendingExit { patch, target, backward: target <= from });
@@ -339,12 +350,12 @@ impl Translator<'_> {
     /// Pushes a 32-bit host register: the store first (a fault leaves ESP
     /// as it was), then ESP.
     fn push_r(&mut self, r: Register) -> R<()> {
-        self.a.op2(Code::Mov_rm32_r32, gmem(Register::R12D, -4), r)?;
+        self.a.op2(Code::Mov_rm32_r32, self.gmem(Register::R12D, -4), r)?;
         self.esp_add(-4)
     }
 
     fn push_imm(&mut self, v: u32) -> R<()> {
-        self.a.op2(Code::Mov_rm32_imm32, gmem(Register::R12D, -4), v)?;
+        self.a.op2(Code::Mov_rm32_imm32, self.gmem(Register::R12D, -4), v)?;
         self.esp_add(-4)
     }
 
@@ -389,7 +400,7 @@ impl Translator<'_> {
             index: widen16(index),
             scale,
             disp,
-            seg: Register::GS,
+            seg: self.guest_seg(),
             host: None,
         };
         let both = base != Register::None && index != Register::None;
@@ -551,6 +562,10 @@ impl Translator<'_> {
             return Err(Fail);
         }
         let mut o = *i;
+        if self.env.zero_base {
+            o.set_segment_prefix(Register::None);
+            return Ok(self.a.ins(&o)?);
+        }
         let (mut si, mut di) = (false, false);
         for k in 0..i.op_count() {
             match i.op_kind(k) {
@@ -808,7 +823,7 @@ impl Translator<'_> {
                     Code::Retnd_imm16 => i32::from(i.immediate16()),
                     _ => return Err(Fail),
                 };
-                self.a.op2(Code::Mov_r32_rm32, Register::R13D, gmem(Register::R12D, 0))?;
+                self.a.op2(Code::Mov_r32_rm32, Register::R13D, self.gmem(Register::R12D, 0))?;
                 self.esp_add(4 + extra)?;
                 // The shadow stack's top predicts it: [rsp] the host return,
                 // [rsp+8] the guest one negated; equal (lea ecx, [rcx + r13]
@@ -947,7 +962,7 @@ impl Translator<'_> {
                         if wide {
                             self.push_imm(sel)?;
                         } else {
-                            self.a.op2(Code::Mov_rm16_imm16, gmem(Register::R12D, -2), sel)?;
+                            self.a.op2(Code::Mov_rm16_imm16, self.gmem(Register::R12D, -2), sel)?;
                             self.esp_add(-2)?;
                         }
                     }
@@ -957,7 +972,7 @@ impl Translator<'_> {
                         // Castlevania: Curse of Darkness pushes DX as its
                         // title screen ends.
                         let r = host_reg(i.op_register(0));
-                        self.a.op2(Code::Mov_rm16_r16, gmem(Register::R12D, -2), r)?;
+                        self.a.op2(Code::Mov_rm16_r16, self.gmem(Register::R12D, -2), r)?;
                         self.esp_add(-2)?;
                     }
                     OpKind::Memory => {
@@ -966,14 +981,14 @@ impl Translator<'_> {
                         if wide {
                             self.push_r(Register::R13D)?;
                         } else {
-                            self.a.op2(Code::Mov_rm16_r16, gmem(Register::R12D, -2), Register::R13W)?;
+                            self.a.op2(Code::Mov_rm16_r16, self.gmem(Register::R12D, -2), Register::R13W)?;
                             self.esp_add(-2)?;
                         }
                     }
                     _ if wide => self.push_imm(i.immediate(0) as u32)?,
                     _ => {
                         let v = u32::from(i.immediate(0) as u16);
-                        self.a.op2(Code::Mov_rm16_imm16, gmem(Register::R12D, -2), v)?;
+                        self.a.op2(Code::Mov_rm16_imm16, self.gmem(Register::R12D, -2), v)?;
                         self.esp_add(-2)?;
                     }
                 }
@@ -992,9 +1007,9 @@ impl Translator<'_> {
                         // (ESP itself: the value popped is its new value.)
                         let r = host_reg(i.op_register(0));
                         if wide {
-                            self.a.op2(Code::Mov_r32_rm32, r, gmem(Register::R12D, 0))?;
+                            self.a.op2(Code::Mov_r32_rm32, r, self.gmem(Register::R12D, 0))?;
                         } else {
-                            self.a.op2(Code::Mov_r16_rm16, r, gmem(Register::R12D, 0))?;
+                            self.a.op2(Code::Mov_r16_rm16, r, self.gmem(Register::R12D, 0))?;
                         }
                         if r != Register::R12D && r != Register::R12W {
                             self.esp_add(n)?;
@@ -1009,11 +1024,11 @@ impl Translator<'_> {
                         // may take R13.
                         let after = if i.memory_base() == Register::ESP { n as u32 } else { 0 };
                         if wide {
-                            self.a.op2(Code::Mov_r32_rm32, Register::R9D, gmem(Register::R12D, 0))?;
+                            self.a.op2(Code::Mov_r32_rm32, Register::R9D, self.gmem(Register::R12D, 0))?;
                             let m = self.mem_operand(i, after)?;
                             self.a.op2(Code::Mov_rm32_r32, m, Register::R9D)?;
                         } else {
-                            self.a.op2(Code::Mov_r16_rm16, Register::R9W, gmem(Register::R12D, 0))?;
+                            self.a.op2(Code::Mov_r16_rm16, Register::R9W, self.gmem(Register::R12D, 0))?;
                             let m = self.mem_operand(i, after)?;
                             self.a.op2(Code::Mov_rm16_r16, m, Register::R9W)?;
                         }
@@ -1025,14 +1040,14 @@ impl Translator<'_> {
             }
             Mnemonic::Pushad => {
                 for (k, r) in GPR32.into_iter().enumerate() {
-                    self.a.op2(Code::Mov_rm32_r32, gmem(Register::R12D, -4 * (k as i32 + 1)), r)?;
+                    self.a.op2(Code::Mov_rm32_r32, self.gmem(Register::R12D, -4 * (k as i32 + 1)), r)?;
                 }
                 self.esp_add(-32)?;
                 Ok(Flow::Continue)
             }
             Mnemonic::Popad => {
                 for k in (0..8).rev().filter(|&k| k != 4) {
-                    self.a.op2(Code::Mov_r32_rm32, GPR32[k], gmem(Register::R12D, 4 * (7 - k as i32)))?;
+                    self.a.op2(Code::Mov_r32_rm32, GPR32[k], self.gmem(Register::R12D, 4 * (7 - k as i32)))?;
                 }
                 self.esp_add(32)?;
                 Ok(Flow::Continue)
@@ -1041,7 +1056,7 @@ impl Translator<'_> {
                 // 66 60: the 16-bit registers, 2 bytes each, SP as it was
                 // (Rockstar's timer reads wrap RDTSC in PUSHAW / POPAW).
                 for (k, r) in GPR16.into_iter().enumerate() {
-                    self.a.op2(Code::Mov_rm16_r16, gmem(Register::R12D, -2 * (k as i32 + 1)), r)?;
+                    self.a.op2(Code::Mov_rm16_r16, self.gmem(Register::R12D, -2 * (k as i32 + 1)), r)?;
                 }
                 self.esp_add(-16)?;
                 Ok(Flow::Continue)
@@ -1049,7 +1064,7 @@ impl Translator<'_> {
             Mnemonic::Popa => {
                 // 66 61: the low halves only, SP's word skipped.
                 for k in (0..8).rev().filter(|&k| k != 4) {
-                    self.a.op2(Code::Mov_r16_rm16, GPR16[k], gmem(Register::R12D, 2 * (7 - k as i32)))?;
+                    self.a.op2(Code::Mov_r16_rm16, GPR16[k], self.gmem(Register::R12D, 2 * (7 - k as i32)))?;
                 }
                 self.esp_add(16)?;
                 Ok(Flow::Continue)
@@ -1063,19 +1078,19 @@ impl Translator<'_> {
                 // 66 9C: the low word. America's Army: Rise of a Soldier
                 // runs one after its intro.
                 self.flags_to_r13()?;
-                self.a.op2(Code::Mov_rm16_r16, gmem(Register::R12D, -2), Register::R13W)?;
+                self.a.op2(Code::Mov_rm16_r16, self.gmem(Register::R12D, -2), Register::R13W)?;
                 self.esp_add(-2)?;
                 Ok(Flow::Continue)
             }
             Mnemonic::Popfd => {
-                self.a.op2(Code::Mov_r32_rm32, Register::R13D, gmem(Register::R12D, 0))?;
+                self.a.op2(Code::Mov_r32_rm32, Register::R13D, self.gmem(Register::R12D, 0))?;
                 self.esp_add(4)?;
                 self.r13_to_flags(false)?;
                 self.if_check(next)?;
                 Ok(Flow::Continue)
             }
             Mnemonic::Popf => {
-                self.a.op2(Code::Movzx_r32_rm16, Register::R13D, gmem(Register::R12D, 0))?;
+                self.a.op2(Code::Movzx_r32_rm16, Register::R13D, self.gmem(Register::R12D, 0))?;
                 self.esp_add(2)?;
                 self.r13_to_flags(true)?;
                 self.if_check(next)?;
@@ -1085,7 +1100,7 @@ impl Translator<'_> {
                 if i.code() != Code::Leaved {
                     return self.sysop(at);
                 }
-                self.a.op2(Code::Mov_r32_rm32, Register::R13D, gmem(Register::EBP, 0))?;
+                self.a.op2(Code::Mov_r32_rm32, Register::R13D, self.gmem(Register::EBP, 0))?;
                 self.a.op2(
                     Code::Lea_r32_m,
                     Register::R12D,
@@ -1264,16 +1279,12 @@ pub(crate) fn translate(
     let stubs = *env.stubs;
     let block = mode == Mode::Block;
 
-    // The kick poll (flags and every register live): `kick` nonzero leaves
-    // through the stub at the block's end.
-    let mut kick_patch = None;
+    // Branchless interrupt poll (flags and every register live): a load
+    // through `Frame::poll_ptr`, which points at a readable page normally and
+    // is switched to a `PROT_NONE` page when a `Kicker` requests a stop.
     if block {
-        t.a.op2(Code::Mov_r64_rm64, Register::R10, Register::RCX)?;
-        t.a.op2(Code::Mov_r32_rm32, Register::ECX, fr(Frame::KICK))?;
-        let clear = t.a.jrcxz();
-        kick_patch = Some(t.a.jmp(0));
-        t.a.bind8(clear);
-        t.a.op2(Code::Mov_r64_rm64, Register::RCX, Register::R10)?;
+        t.a.op2(Code::Mov_r64_rm64, Register::R11, fr(Frame::POLL_PTR))?;
+        t.a.op2(Code::Mov_r8_rm8, Register::R11L, MemoryOperand::with_base(Register::R11))?;
     }
     let entry_nopoll = t.a.len() as u32;
 
@@ -1318,7 +1329,7 @@ pub(crate) fn translate(
                         i64::from(missing as i32),
                         4,
                         false,
-                        Register::GS,
+                        t.guest_seg(),
                     ),
                 )?;
                 t.a.exit(reason::LOOKUP, at, stubs.exit)?;
@@ -1392,12 +1403,6 @@ pub(crate) fn translate(
         t.a.bind8(off);
         // `back` restores RCX itself.
         t.a.jmp(host + c.back as u64);
-    }
-    if let Some(p) = kick_patch {
-        let here = t.a.ip();
-        t.a.patch(p, here);
-        t.a.op2(Code::Mov_r64_rm64, Register::RCX, Register::R10)?;
-        t.a.exit(reason::KICK, eip, stubs.exit)?;
     }
 
     Ok(Translation { code: t.a.bytes().to_vec(), entry_nopoll, map: t.map, exits, dep_end, probe })
