@@ -357,6 +357,10 @@ pub(crate) struct Proof {
     device_state: Vec<(u64, u64)>,
     /// The lines of code it ran, whole.
     code: Vec<(u32, [u8; LINE as usize])>,
+    /// Write-only clock-derived 32-bit stores outside the stack window
+    /// (`(va, lin)`), materialized into guest RAM on wait wakeup so ISRs,
+    /// DPCs and other threads observe the current clock value.
+    pub clock_writes: Vec<(u32, Lin)>,
 }
 
 impl Proof {
@@ -501,9 +505,10 @@ pub(crate) fn prove_wait_loop_for(
                 }
                 let miss = Miss { why: Why::Changing, at: regs.eip };
                 let mut read = w.take_read().ok_or(miss)?;
+                let clock_writes = w.collect_clock_writes();
                 // What was in a byte the pass writes first makes no difference.
                 for e in &mut read {
-                    if w.dead(e.0) {
+                    if w.dead(e.0) || clock_writes.iter().any(|&(a, _)| e.0.wrapping_sub(a) < 4) {
                         e.1 = None;
                     }
                 }
@@ -527,6 +532,7 @@ pub(crate) fn prove_wait_loop_for(
                     device_reads: w.device_reads.take(),
                     device_state: w.device.iter().map(|&(k, was, _, _)| (k, was)).collect(),
                     code: std::mem::take(&mut w.code_lines),
+                    clock_writes,
                 };
                 // RAM is read a line at a time and once: what it read has to
                 // be there still (a device, or another thread of the host,
@@ -651,6 +657,8 @@ struct Walk<'a> {
     below: [u8; STACK_ROOM as usize],
     /// Presence bitmap for [`Self::below`].
     below_set: [u64; (STACK_ROOM / 64) as usize],
+    /// Whether the pass evaluated at least one conditional test (`jcc`/`cmov`/`setcc`).
+    has_cond: Cell<bool>,
     /// The bytes changed from `top` up and anywhere else, one entry an
     /// address, in address order: what is there at the start and what the
     /// walk stored last.
@@ -700,8 +708,58 @@ impl<'a> Walk<'a> {
             loaded: RefCell::default(),
             below: [0; STACK_ROOM as usize],
             below_set: [0; (STACK_ROOM / 64) as usize],
+            has_cond: Cell::new(false),
             above: Vec::new(),
         }
+    }
+
+    /// Whether `at` belongs to a write-only 32-bit clock-derived store outside
+    /// the stack window whose value can be materialized on wait wakeup.
+    fn is_clock_write_byte(&self, at: u32) -> bool {
+        if self.clock.is_none() || self.code_touched || !self.has_cond.get() {
+            return false;
+        }
+        let loaded = self.loaded.borrow();
+        self.mem_lin.iter().any(|&(a, l)| {
+            at.wrapping_sub(a) < 4
+                && !self.is_below(a)
+                && !self.is_above(a)
+                && l.a != 0
+                && l.is_known()
+                && (0..4).all(|i| {
+                    let b = a.wrapping_add(i);
+                    !loaded.contains(&b) && self.above.binary_search_by_key(&b, |e| e.0).is_ok()
+                })
+        })
+    }
+
+    /// All write-only 32-bit clock-derived stores outside the stack window
+    /// that changed RAM during the pass, for materialization on wait wakeup.
+    fn collect_clock_writes(&self) -> Vec<(u32, Lin)> {
+        if self.clock.is_none() || self.code_touched || !self.has_cond.get() {
+            return Vec::new();
+        }
+        let loaded = self.loaded.borrow();
+        self.mem_lin
+            .iter()
+            .copied()
+            .filter(|&(a, l)| {
+                !self.is_below(a)
+                    && !self.is_above(a)
+                    && l.a != 0
+                    && l.is_known()
+                    && (0..4).all(|i| {
+                        let b = a.wrapping_add(i);
+                        !loaded.contains(&b) && self.above.binary_search_by_key(&b, |e| e.0).is_ok()
+                    })
+                    && (0..4).any(|i| {
+                        let b = a.wrapping_add(i);
+                        self.above
+                            .binary_search_by_key(&b, |e| e.0)
+                            .is_ok_and(|k| self.above[k].1 != self.above[k].2)
+                    })
+            })
+            .collect()
     }
 
     /// No value the clock gave is left where the walk compares it with the
@@ -727,7 +785,10 @@ impl<'a> Walk<'a> {
             }
         }
         for &(a, l) in &self.mem_lin {
-            if self.is_below(a) || (0..4).all(|i| self.dead(a.wrapping_add(i))) {
+            if self.is_below(a)
+                || (0..4).all(|i| self.dead(a.wrapping_add(i)))
+                || (0..4).all(|i| self.is_clock_write_byte(a.wrapping_add(i)))
+            {
                 continue;
             }
             if !l.is_known() {
@@ -746,7 +807,8 @@ impl<'a> Walk<'a> {
         device.or_else(|| {
             self.outside.iter().find_map(|&(at, insn)| {
                 let i = self.above.binary_search_by_key(&at, |e| e.0).ok()?;
-                (self.above[i].1 != self.above[i].2).then_some(insn)
+                (self.above[i].1 != self.above[i].2 && !self.is_clock_write_byte(at))
+                    .then_some(insn)
             })
         })
     }
@@ -785,7 +847,10 @@ impl<'a> Walk<'a> {
     /// was then.
     fn is_as_at_the_start(&self, regs: &Regs) -> bool {
         self.registers_and_stack_as_at_the_start(regs)
-            && self.above.iter().all(|&(at, was, is)| was == is || self.dead(at))
+            && self
+                .above
+                .iter()
+                .all(|&(at, was, is)| was == is || self.dead(at) || self.is_clock_write_byte(at))
             && self.device.iter().all(|d| d.1 == d.2)
     }
 
@@ -906,23 +971,31 @@ impl<'a> Walk<'a> {
     /// The instruction moved `l` (the clock's value, or none) to `to`, a
     /// 32-bit operand: it follows time.
     ///
-    /// A reading stored where others may see it (outside the stack's window)
-    /// that changes what is there is no proof: the next reading changes it
-    /// again (a timer's "last value"). The walk ends there rather than at the
-    /// end of the pass: that is only sooner.
+    /// A reading stored outside the stack's window is allowed when the cell is
+    /// write-only (never loaded before being written on this pass) and the
+    /// value is a known affine function of the clock, so wait wakeup can
+    /// materialize the exact value into RAM. Any other changing store outside
+    /// the stack ends the walk immediately.
     fn follow_time_checked(&mut self, to: Rm, l: Option<Lin>) -> Result<(), Why> {
         if let (Rm::Mem(a), Some(l)) = (to, l)
             && l.a != 0
             && !self.is_below(a)
             && !self.is_above(a)
-            && (0..4).any(|i| {
-                let at = a.wrapping_add(i);
-                self.above
-                    .binary_search_by_key(&at, |e| e.0)
-                    .is_ok_and(|k| self.above[k].1 != self.above[k].2)
-            })
         {
-            return Err(Why::Store);
+            let write_only = l.is_known() && {
+                let loaded = self.loaded.borrow();
+                (0..4).all(|i| !loaded.contains(&a.wrapping_add(i)))
+            };
+            if !write_only
+                && (0..4).any(|i| {
+                    let at = a.wrapping_add(i);
+                    self.above
+                        .binary_search_by_key(&at, |e| e.0)
+                        .is_ok_and(|k| self.above[k].1 != self.above[k].2)
+                })
+            {
+                return Err(Why::Store);
+            }
         }
         self.follow_time(to, l);
         Ok(())
@@ -1366,9 +1439,7 @@ impl<'a> Walk<'a> {
                 if let Ok(i) = stored {
                     self.above[i].2
                 } else {
-                    if self.is_above(at) {
-                        self.loaded.borrow_mut().push(at);
-                    }
+                    self.loaded.borrow_mut().push(at);
                     self.ram(at)?
                 }
             };
@@ -1752,6 +1823,7 @@ impl<'a> Walk<'a> {
 
     /// A condition code (the low four bits of Jcc and SETcc).
     fn cond(&self, cc: u8) -> bool {
+        self.has_cond.set(true);
         self.read_flags(match cc >> 1 {
             0 => OF,
             1 => CF,
@@ -2226,12 +2298,20 @@ impl<'a> Walk<'a> {
             0xF3 => (self.fetch8()? == 0x90).then_some(()).ok_or(unknown(0))?, // PAUSE
             0xA0 | 0xA1 => {
                 let a = self.fetch32()?.wrapping_add(self.seg);
+                let l = if bits == 32 { self.mem_lin_at(a, 4)? } else { None };
                 let v = self.load(a, bits / 8)?;
                 self.set_reg(reg::EAX, bits, v);
+                if bits == 32 && l.is_some() {
+                    self.follow_time(Rm::Reg(reg::EAX), l);
+                }
             }
             0xA2 | 0xA3 => {
                 let a = self.fetch32()?.wrapping_add(self.seg);
+                let l = if bits == 32 { self.lin[reg::EAX] } else { None };
                 self.store(a, bits / 8, self.get_reg(reg::EAX, bits))?;
+                if bits == 32 && l.is_some() {
+                    self.follow_time_checked(Rm::Mem(a), l)?;
+                }
             }
             0xA8 | 0xA9 => {
                 let b = self.imm(bits)?;
@@ -2478,6 +2558,10 @@ impl Lin {
 
     fn is_known(self) -> bool {
         self.d >= 1
+    }
+
+    pub(crate) fn eval(self, t: u64) -> u32 {
+        self.at(t) as u32
     }
 
     fn at(self, t: u64) -> i128 {
@@ -3121,6 +3205,37 @@ mod tests {
         // What a pass reads before it writes it has to be as it was.
         let m = wait_keeping_the_reading(true);
         assert!(m.walk_at(&regs_at(CODE), 50_100).is_err());
+    }
+
+    #[test]
+    fn a_wait_storing_clock_outside_stack_records_clock_writes() {
+        // top: rdtsc; mov [DATA+16], eax; sub eax, [DATA]; cmp eax, 1000; jb top; hlt
+        let mut c = vec![0x0F, 0x31, 0xA3];
+        c.extend((DATA + 16).to_le_bytes());
+        c.extend([0x2B, 0x05]);
+        c.extend(DATA.to_le_bytes());
+        c.extend([0x3D]);
+        c.extend(1000u32.to_le_bytes());
+        c.extend([0x72, 0xEC, 0xF4]);
+        let m = Mem::new(&c);
+        m.w32(DATA, 50_000);
+        m.w32(DATA + 16, 12_345);
+        let proof = m.walk_at(&regs_at(CODE), 50_100).expect("write-only clock store proves");
+        assert_eq!(proof.until, Some(50_999));
+        assert_eq!(proof.clock, Clock::Tsc);
+        assert_eq!(proof.clock_writes.len(), 1);
+        assert_eq!(proof.clock_writes[0].0, DATA + 16);
+        assert_eq!(proof.clock_writes[0].1.eval(50_500), 50_500);
+        // Materializing a newer reading still satisfies Proof::holds.
+        m.w32(DATA + 16, 50_500);
+        let read = |a: u32, buf: &mut [u8]| {
+            let mm = m.0.borrow();
+            buf.copy_from_slice(&mm[a as usize..a as usize + buf.len()]);
+            true
+        };
+        let env =
+            Env { read: &read, trap: (0x3_0000, 0x3_1000), alone: true, kernel: &Counter(50_500) };
+        assert!(proof.holds(&regs_at(CODE), &env));
     }
 
     #[test]
