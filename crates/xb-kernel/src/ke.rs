@@ -361,12 +361,15 @@ impl Kernel {
             if self.ready_peer(cur) {
                 self.ps_yield(); // behind the ready thread
             }
-            if !self.resched && now - self.sched.poll_since > 1_000_000 {
-                self.wake.wait(Duration::from_micros(20));
-                self.update_time();
+            let spun = now.saturating_sub(self.sched.poll_since);
+            if !self.resched && spun > 1_000_000 {
+                let sleep = spin_sleep_step(spun);
+                self.spin_sleep(sleep);
+                self.sched.poll_last_ns = self.now();
+                return;
             }
         }
-        self.sched.poll_last_ns = self.now();
+        self.sched.poll_last_ns = now;
     }
 
     /// Waits on objects with an NT timeout (PLARGE_INTEGER in 100 ns: NULL
@@ -916,6 +919,20 @@ fn nt_wait_for_multiple_objects_ex(
     ok(k.wait(&objs, a[2] == WAIT_ALL, a[5], 0, a[4] & 0xFF != 0)?)
 }
 
+/// Adaptive host sleep for a thread continuously spinning in `KeDelayExecutionThread`
+/// or zero-timeout `NtWaitFor*` with no other thread ready: stays at 20 us for
+/// short waits (1-2 ms) and steps up to 250 us for sustained idle loops (such as
+/// Bink video pacing or frame limiters). Any interrupt or I/O wakes immediately.
+const fn spin_sleep_step(spun_ns: u64) -> Duration {
+    if spun_ns > 4_000_000 {
+        Duration::from_micros(250)
+    } else if spun_ns > 2_000_000 {
+        Duration::from_micros(100)
+    } else {
+        Duration::from_micros(20)
+    }
+}
+
 /// Delays further apart than this are not a spin ([`ke_delay_execution_thread`]).
 const SPIN_GAP_NS: u64 = 200_000;
 
@@ -935,30 +952,26 @@ fn ke_delay_execution_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
         // A thread spinning on them with nothing else to run: polling (D3D
         // waits on the GPU with Sleep(0)) gets them back at once for its
         // first millisecond; a spin that goes on (Fable's frame limiter
-        // spends what is left of the frame, two million calls a second)
-        // waits for the next interrupt on the host, 20 us at a time.
-        //
-        // A spin is calls less than 200 us apart. xbased takes 20 us, which
-        // its passes fit; here each kernel call and device access of a pass
-        // costs more, and Fuzion Frenzy's intro movie, which polls the APU
-        // and takes six mutex calls between its delays, came back every 30 us
-        // or so and was never waited out: on the desktop its process took
-        // 19.4 s of CPU in 30 s with 20 us, 13.8 s with 200 us. A loop that
-        // works 20 to 200 us between calls with no other thread ready now
-        // waits too, up to 20 us a call, which slows it but changes nothing
-        // it does.
+        // spends what is left of the frame, two million calls a second;
+        // Fuzion Frenzy's intro movie polls the APU and mutexes between
+        // Sleep(0) calls) waits for the next interrupt or deadline on the
+        // host, stepping up from 20 us to 250 us as the spin continues.
         let now = k.now();
         let spinning = !k.resched
             && k.sched.delay_last == Some(cur)
-            && now - k.sched.delay_last_ns < SPIN_GAP_NS;
+            && now.saturating_sub(k.sched.delay_last_ns) < SPIN_GAP_NS;
+        let mut slept = false;
         if !spinning {
             k.sched.delay_since = now;
-        } else if now - k.sched.delay_since > 1_000_000 {
-            k.wake.wait(Duration::from_micros(20));
-            k.update_time();
+        } else {
+            let spun = now.saturating_sub(k.sched.delay_since);
+            if spun > 1_000_000 {
+                k.spin_sleep(spin_sleep_step(spun));
+                slept = true;
+            }
         }
         k.sched.delay_last = Some(cur);
-        k.sched.delay_last_ns = k.now();
+        k.sched.delay_last_ns = if slept { k.now() } else { now };
     }
     ok(st)
 }

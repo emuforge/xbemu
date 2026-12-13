@@ -39,11 +39,24 @@ pub fn all() -> &'static [Export] {
     table::EXPORTS
 }
 
+/// Direct ordinal-to-index lookup table built at compile time (`u16::MAX` = absent).
+const BY_ORDINAL: [u16; ORDINAL_MAX] = {
+    let mut lut = [u16::MAX; ORDINAL_MAX];
+    let t = table::EXPORTS;
+    let mut i = 0;
+    while i < t.len() {
+        lut[t[i].ordinal as usize] = i as u16;
+        i += 1;
+    }
+    lut
+};
+
 /// The export with this ordinal.
+#[inline]
 #[must_use]
 pub fn by_ordinal(ordinal: u32) -> Option<&'static Export> {
-    let t = table::EXPORTS;
-    t.binary_search_by_key(&ordinal, |e| u32::from(e.ordinal)).ok().map(|i| &t[i])
+    let idx = *BY_ORDINAL.get(ordinal as usize)?;
+    if idx == u16::MAX { None } else { Some(&table::EXPORTS[idx as usize]) }
 }
 
 /// The export with this name.

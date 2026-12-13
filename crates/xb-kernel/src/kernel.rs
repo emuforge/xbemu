@@ -1195,16 +1195,19 @@ impl Kernel {
         let caller_id = caller.map_or(0, |t| self.threads[t].id);
         let slot = self.recent_add(ordinal, ret, &args);
         self.in_call = true;
-        let t0 = self.clock.raw_ns();
+        let t0 =
+            log::log_enabled!(target: "kernel", log::Level::Debug).then(|| self.clock.raw_ns());
         let r = f(self, p, &args);
-        let took = self.clock.raw_ns().saturating_sub(t0);
         self.in_call = false;
         self.recent[slot].running = false;
-        if took >= 8_000_000 {
-            // A kernel call that held the guest's CPU for over 8 ms: nothing
-            // else ran meanwhile, interrupts included.
-            log::debug!(target: "kernel", "slow: {} from {ret:08x} held the CPU {:.1} ms [{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}]",
-                e.name, took as f64 / 1e6, args[0], args[1], args[2], args[3], args[4], args[5]);
+        if let Some(t0) = t0 {
+            let took = self.clock.raw_ns().saturating_sub(t0);
+            if took >= 8_000_000 {
+                // A kernel call that held the guest's CPU for over 8 ms: nothing
+                // else ran meanwhile, interrupts included.
+                log::debug!(target: "kernel", "slow: {} from {ret:08x} held the CPU {:.1} ms [{:08x} {:08x} {:08x} {:08x} {:08x} {:08x}]",
+                    e.name, took as f64 / 1e6, args[0], args[1], args[2], args[3], args[4], args[5]);
+            }
         }
         let r = match r {
             Ok(r) => r,
@@ -1901,6 +1904,15 @@ impl Kernel {
             }
             let delay = due.map_or(SPIN_WAIT_MAX, |d| self.clock.host_delay(d).min(SPIN_WAIT_MAX));
             self.wake.wait(delay);
+            let slept = self.now().saturating_sub(now);
+            if slept > 0 {
+                if self.sched.delay_last == self.current && self.sched.delay_last_ns != 0 {
+                    self.sched.delay_last_ns = self.sched.delay_last_ns.saturating_add(slept);
+                }
+                if self.sched.poll_last == self.current && self.sched.poll_last_ns != 0 {
+                    self.sched.poll_last_ns = self.sched.poll_last_ns.saturating_add(slept);
+                }
+            }
         }
         if let Some(until) = self.spin.until_ns
             && self.now() >= until
@@ -1922,6 +1934,22 @@ impl Kernel {
         self.frame_release();
         self.frame_take();
         self.exit_tail_with(p, cpu);
+    }
+
+    /// Host sleep for a guest spin-polling in a kernel call (`KeDelayExecutionThread`
+    /// or zero-timeout `NtWaitFor*`), clamped to the earliest pending kernel,
+    /// wait, device or I/O deadline so no timed event is overslept, while still
+    /// waking immediately on any interrupt or I/O completion.
+    pub(crate) fn spin_sleep(&mut self, max: std::time::Duration) {
+        let mut due = self.timer.due;
+        for d in [self.ke.wait_due, self.dev_due, self.io_next_due()].into_iter().flatten() {
+            due = Some(due.map_or(d, |x| x.min(d)));
+        }
+        let delay = due.map_or(max, |d| self.clock.host_delay(d).min(max));
+        if !delay.is_zero() {
+            self.wake.wait(delay);
+            self.update_time();
+        }
     }
 
     /// The per-second statistics line, at DEBUG.
