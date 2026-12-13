@@ -16,6 +16,7 @@
 //! changes mappings.
 
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use xb_cpu::{Access, PageProtector};
@@ -100,7 +101,6 @@ struct Phys {
 }
 
 struct State {
-    pte: Vec<u32>,
     phys: Vec<Phys>,
 }
 
@@ -114,15 +114,15 @@ impl State {
         unrank(r)
     }
 
-    fn drop_view(&mut self, vpn: u32) {
-        let old = Pte(self.pte[vpn as usize]);
+    fn drop_view(&mut self, pte_tbl: &[AtomicU32], vpn: u32) {
+        let old = Pte(pte_tbl[vpn as usize].load(Ordering::Relaxed));
         if old.is_ram() {
             let views = &mut self.phys[(old.pa() / PAGE) as usize].views;
             if let Some(i) = views.iter().position(|&v| v == vpn) {
                 views.swap_remove(i);
             }
         }
-        self.pte[vpn as usize] = 0;
+        pte_tbl[vpn as usize].store(0, Ordering::Release);
     }
 }
 
@@ -141,6 +141,7 @@ pub(crate) struct PageInfo {
 /// The guest address space: reservation, RAM views and their protection.
 pub(crate) struct Memory {
     space: GuestSpace,
+    pte: Box<[AtomicU32]>,
     state: Mutex<State>,
 }
 
@@ -148,14 +149,15 @@ impl Memory {
     /// Reserves the address space for a guest with the given RAM.
     pub(crate) fn new(ram_fd: BorrowedFd<'_>, ram_size: u32) -> Result<Self, String> {
         let space = GuestSpace::new(ram_fd, ram_size)?;
+        let mut pte = Vec::with_capacity(PAGES);
+        pte.resize_with(PAGES, || AtomicU32::new(0));
         let state = State {
-            pte: vec![0; PAGES],
             phys: vec![
                 Phys { views: Vec::new(), tracker: 2, code: false };
                 (ram_size / PAGE) as usize
             ],
         };
-        Ok(Self { space, state: Mutex::new(state) })
+        Ok(Self { space, pte: pte.into_boxed_slice(), state: Mutex::new(state) })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -193,16 +195,16 @@ impl Memory {
         }
         for i in 0..len / PAGE {
             let vpn = va / PAGE + i;
-            s.drop_view(vpn);
+            s.drop_view(&self.pte, vpn);
             let pte = Pte::ram(pa + i * PAGE, access);
-            s.pte[vpn as usize] = pte.0;
+            self.pte[vpn as usize].store(pte.0, Ordering::Release);
             s.phys[(pte.pa() / PAGE) as usize].views.push(vpn);
         }
         // Pages that write tracking or translated code restrict further.
         let mut run: Option<(u32, u32, Access)> = None;
         for i in 0..len / PAGE {
             let vpn = va / PAGE + i;
-            let eff = s.effective(Pte(s.pte[vpn as usize]));
+            let eff = s.effective(Pte(self.pte[vpn as usize].load(Ordering::Relaxed)));
             let differs = rank(eff) < rank(access);
             match run {
                 Some((start, n, a)) if differs && a == eff && start + n == vpn => {
@@ -235,8 +237,11 @@ impl Memory {
         }
         for i in 0..len / PAGE {
             let vpn = va / PAGE + i;
-            s.drop_view(vpn);
-            s.pte[vpn as usize] = (pa.wrapping_add(i * PAGE) & !0xFFF) | Pte::VALID | Pte::MMIO;
+            s.drop_view(&self.pte, vpn);
+            self.pte[vpn as usize].store(
+                (pa.wrapping_add(i * PAGE) & !0xFFF) | Pte::VALID | Pte::MMIO,
+                Ordering::Release,
+            );
         }
     }
 
@@ -251,7 +256,7 @@ impl Memory {
             return;
         }
         for i in 0..len / PAGE {
-            s.drop_view(va / PAGE + i);
+            s.drop_view(&self.pte, va / PAGE + i);
         }
     }
 
@@ -264,14 +269,15 @@ impl Memory {
     }
 
     /// The mapping of the page holding `va`.
+    #[inline]
     pub(crate) fn pte(&self, va: u32) -> Pte {
-        Pte(self.lock().pte[(va / PAGE) as usize])
+        Pte(self.pte[(va / PAGE) as usize].load(Ordering::Acquire))
     }
 
     /// Everything about the page holding `va`.
     pub(crate) fn info(&self, va: u32) -> PageInfo {
         let s = self.lock();
-        let pte = Pte(s.pte[(va / PAGE) as usize]);
+        let pte = Pte(self.pte[(va / PAGE) as usize].load(Ordering::Relaxed));
         if !pte.is_ram() {
             return PageInfo { pte, allowed: Access::None, code: false };
         }
@@ -293,10 +299,22 @@ impl Memory {
     /// Applies the effective protection to every view of physical pages
     /// `[first, first + n)`, in as few calls as their layout allows.
     fn reprotect(&self, s: &State, first: u32, n: u32) {
+        if n == 1 {
+            let views = &s.phys[first as usize].views;
+            if views.is_empty() {
+                return;
+            }
+            if views.len() == 1 {
+                let vpn = views[0];
+                let eff = s.effective(Pte(self.pte[vpn as usize].load(Ordering::Relaxed)));
+                self.space.protect(vpn * PAGE, PAGE as usize, eff);
+                return;
+            }
+        }
         let mut todo: Vec<(u32, Access)> = Vec::new();
         for ppn in first..first + n {
             for &vpn in &s.phys[ppn as usize].views {
-                todo.push((vpn, s.effective(Pte(s.pte[vpn as usize]))));
+                todo.push((vpn, s.effective(Pte(self.pte[vpn as usize].load(Ordering::Relaxed)))));
             }
         }
         todo.sort_unstable_by_key(|&(vpn, _)| vpn);

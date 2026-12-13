@@ -183,7 +183,11 @@ impl GuestMem {
     fn note_load(&self, pa: u32, len: u32) {
         if let Some(t) = &self.tracker {
             let last = pa.wrapping_add(len.saturating_sub(1));
-            if t.has_noaccess(pa) || t.has_noaccess(last) || len > 2 * PAGE_SIZE {
+            if (pa >> 12) == (last >> 12) && len <= PAGE_SIZE {
+                if t.has_noaccess(pa) {
+                    t.host_load(pa, len);
+                }
+            } else if t.has_noaccess(pa) || t.has_noaccess(last) || len > 2 * PAGE_SIZE {
                 t.host_load(pa, len);
             }
         }
@@ -226,7 +230,20 @@ impl GuestMem {
     // ------------------------------------------------------- byte access
 
     /// Copies guest memory at `va` into `buf`.
+    #[inline]
     pub(crate) fn read(&self, va: u32, buf: &mut [u8]) -> KResult<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let off = (va & (PAGE_SIZE - 1)) as usize;
+        if off + buf.len() <= PAGE_SIZE as usize {
+            let Some(pa) = self.space.translate(va) else {
+                return Err(Fault { va, write: false });
+            };
+            self.note_load(pa, buf.len() as u32);
+            self.ram.read(pa, buf);
+            return Ok(());
+        }
         let mut done = 0usize;
         for (pa, n) in self.space.phys_runs(va, buf.len() as u32) {
             self.note_load(pa, n);

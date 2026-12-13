@@ -166,6 +166,8 @@ pub struct WriteTracker {
     events: RwLock<Option<Arc<dyn TrackerEvents>>>,
     /// The last spurious fault: `pa << 32 | count`.
     spurious: AtomicU64,
+    /// Sequential write-fault coalescing state: `(next_expected_page << 32) | streak`.
+    seq_write: AtomicU64,
     first_writes: AtomicU64,
     stale_accesses: AtomicU64,
     spurious_faults: AtomicU64,
@@ -223,6 +225,7 @@ impl WriteTracker {
             lock: Mutex::new(()),
             events: RwLock::new(None),
             spurious: AtomicU64::new(0),
+            seq_write: AtomicU64::new(u64::MAX),
             first_writes: AtomicU64::new(0),
             stale_accesses: AtomicU64::new(0),
             spurious_faults: AtomicU64::new(0),
@@ -506,6 +509,7 @@ impl WriteTracker {
     pub fn reset(&self) {
         self.transition(0..self.state.len(), false, |_| Some(0));
         self.spurious.store(0, Ordering::Relaxed);
+        self.seq_write.store(u64::MAX, Ordering::Relaxed);
     }
 
     /// A page's clean bit dropped and its access restored, after a first
@@ -555,8 +559,36 @@ impl WriteTracker {
         }
         if write && state & CLEAN != 0 {
             self.spurious.store(0, Ordering::Relaxed);
-            let len = 4.min(self.ram_size() - pa);
-            self.first_write(self.events().as_ref(), pa, len);
+            let page = (pa >> PAGE_SHIFT) as usize;
+            let prev = self.seq_write.load(Ordering::Relaxed);
+            let expected = (prev >> 32) as usize;
+            let prev_streak = (prev & 0xFFFF_FFFF) as u32;
+            let streak = if page == expected { prev_streak.saturating_add(1) } else { 0 };
+            let want = if streak >= 2 { 1usize << (streak - 1).min(5) } else { 1 };
+            let mut count = 1usize;
+            while count < want && page + count < self.state.len() {
+                let s = self.state[page + count].load(Ordering::Acquire);
+                if (s & (CLEAN | NOACCESS)) != CLEAN {
+                    break;
+                }
+                count += 1;
+            }
+            self.seq_write
+                .store((((page + count) as u64) << 32) | u64::from(streak), Ordering::Relaxed);
+            if count == 1 {
+                let len = 4.min(self.ram_size() - pa);
+                self.first_write(self.events().as_ref(), pa, len);
+            } else {
+                let base = (page as u32) << PAGE_SHIFT;
+                let span_len = (count as u32) << PAGE_SHIFT;
+                self.first_writes.fetch_add(1, Ordering::Relaxed);
+                if let Some(ev) = self.events().as_ref() {
+                    ev.first_write(base, span_len);
+                }
+                self.transition(page..page + count, false, |s| {
+                    (s & (CLEAN | NOACCESS) == CLEAN).then_some(s & !CLEAN)
+                });
+            }
             return FaultOutcome::FirstWrite;
         }
         self.spurious_faults.fetch_add(1, Ordering::Relaxed);
@@ -1218,6 +1250,42 @@ mod tests {
         for pa in (0..4 * P).step_by(P as usize) {
             assert!(t.open(pa) && t.dirty(pa) && !t.has_noaccess(pa));
         }
+        assert_protection_matches(&t, &prot);
+    }
+
+    #[test]
+    fn sequential_write_faults_coalesce_clean_runs_and_stop_at_noaccess() {
+        let prot = Arc::new(MockProtector::new(12 * P));
+        let t = Arc::new(WriteTracker::new(12 * P, prot.clone()));
+        let r = with_events(&t, false);
+        t.test_and_clear(0, 12 * P);
+        // Guard page 6 so coalescing must stop before it.
+        t.noaccess(6 * P, P, true);
+        r.take();
+
+        // First two consecutive faults open one page each.
+        assert_eq!(t.on_fault(0, true), FaultOutcome::FirstWrite);
+        assert_eq!(r.take(), ["first_write 0 4"]);
+        assert!(t.open(0) && !t.open(P));
+
+        assert_eq!(t.on_fault(P, true), FaultOutcome::FirstWrite);
+        assert_eq!(r.take(), ["first_write 1000 4"]);
+        assert!(t.open(P) && !t.open(2 * P));
+
+        // Third consecutive fault coalesces 2 pages (2, 3).
+        assert_eq!(t.on_fault(2 * P, true), FaultOutcome::FirstWrite);
+        assert_eq!(r.take(), ["first_write 2000 8192"]);
+        assert!(t.open(2 * P) && t.open(3 * P) && !t.open(4 * P));
+
+        // Fourth consecutive fault wants 4 pages (4..8) but stops at guarded page 6 -> opens (4, 5).
+        assert_eq!(t.on_fault(4 * P, true), FaultOutcome::FirstWrite);
+        assert_eq!(r.take(), ["first_write 4000 8192"]);
+        assert!(t.open(4 * P) && t.open(5 * P) && t.has_noaccess(6 * P) && !t.open(7 * P));
+
+        // Non-consecutive fault resets streak back to 1 page.
+        assert_eq!(t.on_fault(8 * P, true), FaultOutcome::FirstWrite);
+        assert_eq!(r.take(), ["first_write 8000 4"]);
+        assert!(t.open(8 * P) && !t.open(9 * P));
         assert_protection_matches(&t, &prot);
     }
 }

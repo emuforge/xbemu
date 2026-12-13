@@ -1566,17 +1566,32 @@ impl Barrier {
         let len = size.max(1);
         self.wseq_bump(pa, len);
 
-        let page = (pa >> PAGE_SHIFT) as usize;
-        let span = self.cspan[page].swap(0, Ordering::AcqRel);
-        if span != 0 {
-            let off = pa & (PAGE_SIZE - 1);
-            if off >= (span & 0xFFFF) && off < (span >> 16) && host.has_catch_up() {
-                host.catch_up();
+        let first = (pa >> PAGE_SHIFT) as usize;
+        let last = ((u64::from(pa) + u64::from(len) - 1) >> PAGE_SHIFT) as usize;
+        let mut any_span = false;
+        let mut need_catch_up = false;
+        for p in first..=last {
+            if self.cspan[p].load(Ordering::Relaxed) != 0 {
+                let span = self.cspan[p].swap(0, Ordering::AcqRel);
+                if span != 0 {
+                    any_span = true;
+                    if last > first {
+                        need_catch_up = true;
+                    } else {
+                        let off = pa & (PAGE_SIZE - 1);
+                        if off >= (span & 0xFFFF) && off < (span >> 16) {
+                            need_catch_up = true;
+                        }
+                    }
+                }
             }
+        }
+        if need_catch_up && host.has_catch_up() {
+            host.catch_up();
         }
 
         if self.pu.max() == 0 && !self.watch.load(Ordering::Acquire) {
-            if span != 0 {
+            if any_span {
                 return;
             }
             self.unarmed.fetch_add(1, Ordering::Relaxed);
@@ -1602,7 +1617,9 @@ impl Barrier {
             host.gpu_wait(v);
             host.guest_hold(false);
             self.wait_ns.fetch_add(host.now_ns().saturating_sub(t0), Ordering::Relaxed);
-            self.contended[page >> 5].fetch_or(1u32 << (page & 31), Ordering::Relaxed);
+            for p in first..=last {
+                self.contended[p >> 5].fetch_or(1u32 << (p & 31), Ordering::Relaxed);
+            }
             self.wseq_bump(pa, len);
         }
     }

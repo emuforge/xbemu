@@ -306,7 +306,7 @@ pub(crate) struct SpinState {
     pub proof: Option<crate::spin::Proof>,
     /// Recently proven wait loops kept across transient misses so returning
     /// to the same loop hits `Proof::holds` instead of re-walking.
-    pub proof_cache: [Option<Box<crate::spin::Proof>>; 4],
+    pub proof_cache: [Option<Box<crate::spin::Proof>>; 8],
     /// What the samples said, while the census runs. It decides nothing.
     pub census: crate::spin::SpinCensus,
     /// A proof that holds until a reading of the clock, being checked

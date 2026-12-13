@@ -392,7 +392,8 @@ impl Proof {
 
     /// Whether the walk from `regs` would be the same now.
     pub fn holds(&self, regs: &Regs, env: &Env) -> bool {
-        self.regs == *regs
+        self.regs.eip == regs.eip
+            && self.regs == *regs
             && (env.alone || !self.yields)
             && self.handles.iter().all(|&(h, o)| env.kernel.object(h) == o)
             && (self.releases.is_empty() || !env.kernel.outranked())
@@ -597,6 +598,9 @@ struct Walk<'a> {
     /// whether it stored in one of them.
     code_lines: Vec<(u32, [u8; LINE as usize])>,
     code_at: usize,
+    cur_code_line: u32,
+    cur_code: [u8; LINE as usize],
+    cur_code_fast: bool,
     code_touched: bool,
     /// Lines of RAM read, by address, [`LINES`] of them ([`Walk::byte`]):
     /// `(line_addr, recorded_read_mask, bytes)`.
@@ -675,6 +679,9 @@ impl<'a> Walk<'a> {
             lines_valid: Cell::new(0),
             code_lines: Vec::new(),
             code_at: 0,
+            cur_code_line: u32::MAX,
+            cur_code: [0; LINE as usize],
+            cur_code_fast: false,
             code_touched: false,
             outside: Vec::new(),
             clock: None,
@@ -1169,7 +1176,18 @@ impl<'a> Walk<'a> {
         a.wrapping_sub(self.top) < STACK_ABOVE
     }
 
+    #[inline(always)]
     fn fetch8(&mut self) -> Result<u8, Why> {
+        let eip = self.eip;
+        if !self.code_touched && self.cur_code_fast && (eip & !(LINE - 1)) == self.cur_code_line {
+            self.eip = eip.wrapping_add(1);
+            return Ok(self.cur_code[(eip & (LINE - 1)) as usize]);
+        }
+        self.fetch8_slow()
+    }
+
+    #[cold]
+    fn fetch8_slow(&mut self) -> Result<u8, Why> {
         if self.eip.wrapping_sub(self.env.trap.0) < self.env.trap.1.wrapping_sub(self.env.trap.0) {
             return Err(Why::Kernel(self.eip.wrapping_sub(self.env.trap.0)));
         }
@@ -1189,12 +1207,26 @@ impl<'a> Walk<'a> {
     fn code_byte(&mut self, a: u32) -> Result<u8, Why> {
         let line = a & !(LINE - 1);
         let at = (a - line) as usize;
+        let trap0 = self.env.trap.0;
+        let trap_len = self.env.trap.1.wrapping_sub(trap0);
+        let below_lo = self.top.wrapping_sub(STACK_ROOM);
+        let can_fast = !(line.wrapping_sub(trap0) < trap_len
+            || trap0.wrapping_sub(line) < LINE
+            || line.wrapping_sub(below_lo) < STACK_ROOM
+            || below_lo.wrapping_sub(line) < LINE);
         if let Some(l) = self.code_lines.get(self.code_at).filter(|l| l.0 == line) {
+            self.cur_code_line = line;
+            self.cur_code = l.1;
+            self.cur_code_fast = can_fast;
             return Ok(l.1[at]);
         }
         if let Some(i) = self.code_lines.iter().position(|l| l.0 == line) {
             self.code_at = i;
-            return Ok(self.code_lines[i].1[at]);
+            let bytes = self.code_lines[i].1;
+            self.cur_code_line = line;
+            self.cur_code = bytes;
+            self.cur_code_fast = can_fast;
+            return Ok(bytes[at]);
         }
         let mut bytes = [0u8; LINE as usize];
         if !(self.env.read)(line, &mut bytes) {
@@ -1208,10 +1240,25 @@ impl<'a> Walk<'a> {
         }
         self.code_at = self.code_lines.len();
         self.code_lines.push((line, bytes));
+        self.cur_code_line = line;
+        self.cur_code = bytes;
+        self.cur_code_fast = can_fast;
         Ok(bytes[at])
     }
 
+    #[inline(always)]
     fn fetch32(&mut self) -> Result<u32, Why> {
+        let eip = self.eip;
+        let off = (eip & (LINE - 1)) as usize;
+        if !self.code_touched
+            && self.cur_code_fast
+            && (eip & !(LINE - 1)) == self.cur_code_line
+            && off <= (LINE as usize) - 4
+        {
+            self.eip = eip.wrapping_add(4);
+            let c = &self.cur_code;
+            return Ok(u32::from_le_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]));
+        }
         let mut v = 0u32;
         for i in 0..4 {
             v |= u32::from(self.fetch8()?) << (8 * i);
@@ -1219,7 +1266,19 @@ impl<'a> Walk<'a> {
         Ok(v)
     }
 
+    #[inline(always)]
     fn fetch16(&mut self) -> Result<u32, Why> {
+        let eip = self.eip;
+        let off = (eip & (LINE - 1)) as usize;
+        if !self.code_touched
+            && self.cur_code_fast
+            && (eip & !(LINE - 1)) == self.cur_code_line
+            && off <= (LINE as usize) - 2
+        {
+            self.eip = eip.wrapping_add(2);
+            let c = &self.cur_code;
+            return Ok(u32::from(u16::from_le_bytes([c[off], c[off + 1]])));
+        }
         Ok(u32::from(self.fetch8()?) | u32::from(self.fetch8()?) << 8)
     }
 
@@ -1241,6 +1300,54 @@ impl<'a> Walk<'a> {
         if !self.mem_lin.is_empty() && self.mem_lin_at(a, bytes)?.is_some() {
             self.timed.set(true);
         }
+        if bytes == 4 {
+            let below_lo = self.top.wrapping_sub(STACK_ROOM);
+            let idx = a.wrapping_sub(below_lo);
+            if idx <= STACK_ROOM - 4 {
+                let idx = idx as usize;
+                let bit = idx & 63;
+                if bit <= 60 {
+                    if ((self.below_set[idx >> 6] >> bit) & 0xF) != 0xF {
+                        return Err(Why::Stale);
+                    }
+                    return Ok(u32::from_le_bytes([
+                        self.below[idx],
+                        self.below[idx + 1],
+                        self.below[idx + 2],
+                        self.below[idx + 3],
+                    ]));
+                }
+            } else if self.above.is_empty()
+                && !self.is_below(a)
+                && !self.is_below(a.wrapping_add(3))
+                && !self.is_above(a)
+                && !self.is_above(a.wrapping_add(3))
+                && (a & (LINE - 1)) <= LINE - 4
+            {
+                let line = a & !(LINE - 1);
+                let off = (a - line) as usize;
+                let slot = ((line / LINE) as usize) & (LINES - 1);
+                let slot_bit = 1u64 << slot;
+                let mask4 = 0xFu64 << off;
+                let mut lines = self.lines.borrow_mut();
+                if (self.lines_valid.get() & slot_bit) != 0 && lines[slot].0 == line {
+                    let b = &lines[slot].2;
+                    let b4 = [b[off], b[off + 1], b[off + 2], b[off + 3]];
+                    let v = u32::from_le_bytes(b4);
+                    let unseen = mask4 & !lines[slot].1;
+                    if unseen != 0 {
+                        lines[slot].1 |= mask4;
+                        let mut rd = self.read.borrow_mut();
+                        for (i, &byte) in b4.iter().enumerate() {
+                            if (unseen & (1u64 << (off + i))) != 0 {
+                                rd.push((a.wrapping_add(i as u32), Some(byte)));
+                            }
+                        }
+                    }
+                    return Ok(v);
+                }
+            }
+        }
         let mut v = 0u32;
         for i in 0..bytes {
             let at = a.wrapping_add(i);
@@ -1251,7 +1358,11 @@ impl<'a> Walk<'a> {
                 }
                 self.below[idx]
             } else {
-                let stored = self.above.binary_search_by_key(&at, |e| e.0);
+                let stored = if self.above.is_empty() {
+                    Err(0)
+                } else {
+                    self.above.binary_search_by_key(&at, |e| e.0)
+                };
                 if let Ok(i) = stored {
                     self.above[i].2
                 } else {
@@ -1272,6 +1383,18 @@ impl<'a> Walk<'a> {
         }
         if !self.mem_lin.is_empty() {
             self.set_mem_lin(a, bytes, None);
+        }
+        if bytes == 4 {
+            let below_lo = self.top.wrapping_sub(STACK_ROOM);
+            let idx = a.wrapping_sub(below_lo);
+            if idx <= STACK_ROOM - 4 {
+                let idx = idx as usize;
+                let bit = idx & 63;
+                if bit <= 60 && ((self.below_set[idx >> 6] >> bit) & 0xF) == 0xF {
+                    self.below[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
+                    return Ok(());
+                }
+            }
         }
         for i in 0..bytes {
             let at = a.wrapping_add(i);
