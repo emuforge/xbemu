@@ -1546,28 +1546,56 @@ impl Kernel {
         }
         if let Err(miss) = walk {
             let now_ns = after_look;
+            let walked = !matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread);
             if self.spin.clock_episode.is_some_and(|e| now_ns < e) {
                 self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
-                let shift = self.spin.miss_streak.saturating_sub(1).min(5);
-                let step = LOOK_AGAIN_NS << shift;
-                self.spin.look_after = Some(now_ns + (MISS_AGAIN_NS << shift));
-                if self.spin.miss_streak <= 5 {
-                    self.spin.look_due = Some(now_ns + step);
+                let shift = self.spin.miss_streak.saturating_sub(1).min(6);
+                let step = LOOK_AGAIN_NS << shift.min(3);
+                // Keep the first miss after a wait-loop wakeup responsive so
+                // loops with a brief non-provable pass re-prove immediately;
+                // once misses repeat, scale cooldown by walk cost (up to 8 ms)
+                // so long non-waiting work cannot burn CPU in failed walks.
+                let cost_scale = match self.spin.miss_streak {
+                    0 | 1 => 2,
+                    _ => 16,
+                };
+                let cost_cooldown =
+                    if walked { look_dt.saturating_mul(cost_scale).min(8_000_000) } else { 0 };
+                let cooldown = (MISS_AGAIN_NS << shift).max(cost_cooldown);
+                self.spin.look_after = Some(now_ns + cooldown);
+                if self.spin.miss_streak <= 1 && cooldown < 1_000_000 {
+                    self.spin.look_due = Some(now_ns + step.max(cooldown));
                     self.clock_arm();
+                }
+            } else if sampled {
+                if walked {
+                    self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
+                    let shift = self.spin.miss_streak.saturating_sub(1).min(3);
+                    let cost_cooldown = if self.spin.miss_streak >= 2 {
+                        look_dt.saturating_mul(16).min(8_000_000)
+                    } else {
+                        0
+                    };
+                    let cooldown = (500_000 << shift).max(cost_cooldown);
+                    self.spin.look_after = Some(now_ns + cooldown);
+                } else {
+                    self.spin.look_after = Some(now_ns + 250_000);
                 }
             } else {
                 self.spin.miss_streak = 0;
-                if sampled {
-                    self.spin.look_after = Some(now_ns + 250_000);
+                if walked && look_dt > 0 {
+                    let cost_cooldown = look_dt.saturating_mul(16).min(8_000_000);
+                    self.spin.look_after = Some(now_ns + cost_cooldown);
                 }
             }
-            if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
+            if !walked {
                 return false;
             }
             self.spin.run_at = None;
             return false;
         }
         self.spin.miss_streak = 0;
+        self.spin.look_after = None;
         self.spin.until_ns = None;
         // A loop the sampler's kick found, there to find loops that wait for
         // the clock, is held only if it does: any other is held where the

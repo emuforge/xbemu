@@ -86,10 +86,11 @@ const STACK_ROOM: u32 = 1024;
 /// How far over the stack pointer the walk may store what it undoes.
 const STACK_ABOVE: u32 = 4096;
 
-/// Maximum distinct bytes outside the stack window a wait-loop walk may store
-/// before bailing out early: a real wait loop only touches a few lock or clock
-/// bytes, while video decoders and real work write dozens to hundreds.
-const MAX_OUTSIDE_BYTES: usize = 32;
+/// Maximum simultaneously changed bytes outside the stack window a wait-loop
+/// walk may hold before bailing out early: a real wait loop only modifies a
+/// handful of lock or clock bytes at once (or rewrites unchanged bytes), while
+/// video decoders and frame work mutate dozens to hundreds of bytes.
+const MAX_OUTSIDE_CHANGED_BYTES: usize = 32;
 
 /// `NtYieldExecution`'s ordinal.
 const NT_YIELD_EXECUTION: u32 = 238;
@@ -745,6 +746,7 @@ struct Walk<'a> {
     device_reads: RefCell<Vec<(u32, u8, u32)>>,
     device: Vec<(u64, u64, u64, u32)>,
     outside: Vec<(u32, u32)>,
+    outside_changed: usize,
     /// The clock the walk read, once for the whole walk: the pass is taken
     /// to happen at one time. Which clock that is: one only.
     clock: Option<u64>,
@@ -819,6 +821,7 @@ impl<'a> Walk<'a> {
             cur_code_fast: false,
             code_touched: false,
             outside: Vec::new(),
+            outside_changed: 0,
             clock: None,
             clock_kind: Clock::Perf,
             lin: [None; 8],
@@ -1582,9 +1585,12 @@ impl<'a> Walk<'a> {
                     if unseen != 0 {
                         lines[slot].1 |= mask4;
                         let mut rd = self.read.borrow_mut();
+                        let mut ld = self.loaded.borrow_mut();
                         for (i, &byte) in b4.iter().enumerate() {
                             if (unseen & (1u64 << (off + i))) != 0 {
-                                rd.push((a.wrapping_add(i as u32), Some(byte)));
+                                let at = a.wrapping_add(i as u32);
+                                rd.push((at, Some(byte)));
+                                ld.push(at);
                             }
                         }
                     }
@@ -1651,7 +1657,21 @@ impl<'a> Walk<'a> {
                 // Kept also where it stores what is there: a byte of the
                 // stack's window the walk wrote is not read from RAM after.
                 match self.above.binary_search_by_key(&at, |e| e.0) {
-                    Ok(i) => self.above[i].2 = b,
+                    Ok(i) => {
+                        let was = self.above[i].1;
+                        let prev = self.above[i].2;
+                        self.above[i].2 = b;
+                        if !self.is_above(at) {
+                            if prev == was && b != was {
+                                self.outside_changed += 1;
+                                if self.outside_changed > MAX_OUTSIDE_CHANGED_BYTES {
+                                    return Err(Why::Store);
+                                }
+                            } else if prev != was && b == was {
+                                self.outside_changed -= 1;
+                            }
+                        }
+                    }
                     Err(i) => {
                         let mut now = [0u8];
                         self.byte(at, &mut now[0]).then_some(()).ok_or(not_ram(at))?;
@@ -1662,8 +1682,11 @@ impl<'a> Walk<'a> {
                         self.above.insert(i, (at, now[0], b));
                         if !self.is_above(at) {
                             self.outside.push((at, self.insn));
-                            if self.outside.len() > MAX_OUTSIDE_BYTES {
-                                return Err(Why::Store);
+                            if b != now[0] {
+                                self.outside_changed += 1;
+                                if self.outside_changed > MAX_OUTSIDE_CHANGED_BYTES {
+                                    return Err(Why::Store);
+                                }
                             }
                         }
                     }
@@ -3446,6 +3469,44 @@ mod tests {
         let md = Mem::new(&d);
         md.w32(DATA + 16, 50_050);
         assert!(md.walk_at(&regs_at(CODE), 50_100).is_err(), "delta loop must be rejected");
+    }
+
+    #[test]
+    fn unchanged_outside_stores_do_not_trigger_early_bailout() {
+        // top: xor eax, eax; mov ecx, 40; mov edi, DATA+64;
+        // fill: mov [edi], eax; add edi, 4; dec ecx; jnz fill;
+        // cmp dword [DATA], 0; jz top; hlt
+        // Writes 160 bytes outside the stack window (> MAX_OUTSIDE_CHANGED_BYTES).
+        // When those bytes are already zero, unchanged stores do not trip the
+        // early bailout and the wait proves. When they differ, the walk bails
+        // early with Why::Store.
+        let mut c = vec![0x31, 0xC0, 0xB9]; // xor eax, eax; mov ecx, 40
+        c.extend(40u32.to_le_bytes());
+        c.push(0xBF); // mov edi, DATA+64
+        c.extend((DATA + 64).to_le_bytes());
+        let fill = c.len();
+        c.extend([0x89, 0x07, 0x83, 0xC7, 0x04, 0x49]); // mov [edi], eax; add edi, 4; dec ecx
+        let rel_fill = (fill as isize - (c.len() as isize + 2)) as i8 as u8;
+        c.extend([0x75, rel_fill]); // jnz fill
+        c.extend([0x83, 0x3D]); // cmp dword [DATA], 0
+        c.extend(DATA.to_le_bytes());
+        c.push(0x00);
+        let rel_top = (-(c.len() as isize + 2)) as i8 as u8;
+        c.extend([0x74, rel_top, 0xF4]); // jz top; hlt
+
+        let m = Mem::new(&c);
+        let mut r = regs_at(CODE);
+        r.gpr[reg::EAX] = 0;
+        r.gpr[reg::ECX] = 0;
+        r.gpr[reg::EDI] = DATA + 64 + 160;
+        assert!(m.walk(&r).is_ok(), "unchanged outside stores must still prove");
+
+        // Now dirty the target buffer so > MAX_OUTSIDE_CHANGED_BYTES actually change.
+        for i in 0..40u32 {
+            m.w32(DATA + 64 + i * 4, 0xDEAD_BEEF);
+        }
+        let miss = m.walk(&r).unwrap_err();
+        assert_eq!(miss.why, Why::Store);
     }
 
     #[test]
