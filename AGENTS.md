@@ -101,7 +101,7 @@ A crate MUST NOT depend on a crate in a higher layer.
 | L1 | `xb-cpu` (interface), `xb-mem`, `xb-fs` |
 | L2 | `xb-cpu-kvm`, `xb-cpu-x64`, `xb-cpu-interp`, `xb-kernel`, `xb-devices`, `xb-gpu`, `xb-apu` |
 | L3 | `xb-core` |
-| apps | `apps/xbemu`, `apps/xbemu-lab` |
+| apps | `apps/xbemu`, `apps/xbemu-core`, `apps/xbemu-lab` |
 
 Crates in the same layer SHOULD NOT depend on each other. A crate that needs
 something from the machine defines a small trait for it and `xb-core`
@@ -236,6 +236,6 @@ cargo build --release -p xbemu
 ./xbemu path/to/game.cci
 ```
 
-The release build is made in the container in `docker/`, by CI and by
-`tools/docker-build.sh` alike; see `docs/development.md` and
-`docs/releasing.md`.
+Release builds are made by `forge`'s `release/` scripts (in containers for
+Linux glibc and musl, and natively for macOS, Windows, and Android); see
+`docs/development.md` and `docs/releasing.md`.

@@ -6,18 +6,19 @@ Apple silicon also builds and runs locally.
 ## Building
 
 Needed on the host: the Rust toolchain named in `rust-toolchain.toml`,
-a C linker (`cc`/`clang` + `lld` on Linux), the development packages the
-window, audio and gamepad crates link against (`docker/Dockerfile` has the
-list), and at run time a Vulkan loader with a Vulkan 1.1+ driver.
+a C linker, the development packages `forge-app` links against on Linux
+(`libasound2-dev` and `libudev-dev` on Debian/Ubuntu; `alsa-lib-devel` and
+`systemd-devel` on Fedora/RHEL; `alsa-lib-dev` and `eudev-dev` on Alpine), and
+at run time a Vulkan loader with a Vulkan 1.1+ driver.
 
 ```
 cargo build --release -p xbemu
 ./xbemu path/to/game.cci            # builds if needed, then runs
 ```
 
-`tools/docker-build.sh` makes the release build inside the image in
-`docker/`: the one CI publishes, linked against an old glibc so it runs on
-any current distribution, and packaged as a tarball and an AppImage
+`../forge/release/build-linux.sh .` (and `LIBC=musl ../forge/release/build-linux.sh .`)
+makes the exact Linux release builds CI publishes inside forge's container
+images, packaged as a tarball, AppImage, lab tarball, and `forge-c` core zip
 (`docs/releasing.md`). It needs Docker or Podman and nothing else.
 
 The Rust build profiles are in the root `Cargo.toml`. Use `--release`

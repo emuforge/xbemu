@@ -45,12 +45,12 @@ Where xbemu is going. `docs/status.md` says where it is.
 
 | Platform | CPU back end | State |
 |---|---|---|
-| Linux x86-64 (glibc) | translator (KVM a developer option) | supported; AppImage and tarball from CI |
-| Linux x86-64 (musl) | translator | planned: its own build, for musl distributions |
-| Windows x86-64 | translator (a hypervisor back end later) | planned |
-| Linux arm64 | a recompiler, not written | later |
-| Android arm64 | interpreter with AArch64 JIT | pre-release APK from CI |
-| macOS arm64 | interpreter with AArch64 JIT + MoltenVK | pre-release `.app` `.zip` from CI; heavier scenes not at full speed yet |
+| Linux x86-64 (glibc) | translator (KVM a developer option) | supported; AppImage, tarball, lab, and `forge-c` core from CI |
+| Linux x86-64 (musl) | translator (KVM a developer option) | supported; AppImage, tarball, lab, and `forge-c` core from CI |
+| Linux arm64 (glibc and musl) | interpreter with AArch64 JIT | pre-release AppImage, tarball, lab, and `forge-c` core from CI |
+| Windows x86-64 | interpreter (translator later) | pre-release zip and `forge-c` core from CI |
+| Android arm64 | interpreter with AArch64 JIT | pre-release APK and `forge-c` core from CI |
+| macOS arm64 | interpreter with AArch64 JIT + MoltenVK | pre-release `.app` `.zip` and `forge-c` core from CI; heavier scenes not at full speed yet |
 | macOS x86-64 | translator or x86-64 JIT, not ported yet | later |
 
 Host-specific code sits behind `cfg` in named modules so each of these is an

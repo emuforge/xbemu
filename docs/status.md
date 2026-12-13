@@ -95,9 +95,8 @@ Known problems with titles:
 
 ## Not supported yet
 
-- Platforms other than Linux x86-64, macOS (Apple silicon), and Android arm64 (`ROADMAP.md`). Intel macOS is deferred until it has a fast CPU backend.
-- A library with the C API, libretro (below), and WebAssembly (live core with
-  Vulkan renderer, threads and native x86-64/KVM CPU backends).
+- Platforms other than Linux (x86-64 and arm64, glibc and musl), Windows x86-64, macOS (Apple silicon), and Android arm64 (`ROADMAP.md`). Intel macOS is deferred until it has a fast CPU backend.
+- libretro (below), and WebAssembly (live core with Vulkan renderer, threads and native CPU backends). A dynamic `forge-c` core library (`apps/xbemu-core`) is built and published for all supported platforms (`*-core.zip`) for `emuforge/frontend`.
   `--core` keeps the picture and the sound in the program's own window and sound
   device: a front end cannot take them yet.
 - Memory by name for tools (`read_memory` and `write_memory` on the control
@@ -146,10 +145,10 @@ that are known: the rest of the list has not been checked point by point.
 | | Missing |
 |---|---|
 | 1. The interface | `xb-core` has an interface of its own, in Rust only. emuforge's is a draft |
-| 2. One binary | the published binary is standalone and `--core`, and cannot be loaded as a library. Its entry point and packaging are its own, as forge has no standard wrapping yet. It is built with `panic = "abort"`, and a library has to unwind |
-| 3. Steps aside | `--core` has the menu off and the front end in charge of the settings, but keeps its own window and sound. There is no library mode (the C API) and no libretro |
+| 2. One binary | the standalone binary and the `forge-c` dynamic library (`apps/xbemu-core`) are packaged separately by `forge`'s release scripts |
+| 3. Steps aside | `--core` has the menu off and the front end in charge of the settings, but keeps its own window and sound; `apps/xbemu-core` exports the `forge-c` C API (`emuforge.h`) for dynamic front ends, while libretro is not offered yet |
 | 5. The base and settings | the base is xbemu's own features. Its settings are a list of data in the app (`apps/xbemu/src/main.rs`), not in the core, so another front end cannot read them. Widescreen applies when the console is turned on again |
 | 6. Loading again | a disc that needs another amount of RAM than the first one booted in the process, or another GPU device, needs a new process |
 | 7. Never the game | fast loading keeps the console's timing for a few known titles |
-| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature, `cargo release-build` and a plain release build differ in link-time optimization, and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them |
+| 8. A standard build and speed | there is no automatic standard for speed. `dsp-recompiler` is a Cargo feature and environment variables (such as `XBEMU_WAIT_LOOPS` and `XBEMU_FRAME_HOLD`) change how it runs. `development.md` lists them |
 | 9. Tested in every mode | CI does not run the program: `--core` and `--control` were tested by hand on a hidden screen, as no workflow has a disc |
