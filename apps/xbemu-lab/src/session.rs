@@ -180,6 +180,26 @@ impl Session {
         self.core.set_running(!paused);
     }
 
+    /// Current live counters from `xb-core`.
+    pub fn counters(&self) -> xb_core::Counters {
+        self.core.counters()
+    }
+
+    /// Loads a savestate file directly, using `store` for deduplicated cache
+    /// files when provided.
+    ///
+    /// # Errors
+    /// Reading the file or loading the state into the core failed.
+    pub fn load_state_file(&mut self, path: &Path, store: Option<&Path>) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.core.load_state(&bytes, store)
+    }
+
+    /// Runs for `time` with `pad` on port 1 (public helper for profiling).
+    pub fn run_window(&mut self, time: Duration, pad: PadState) -> bool {
+        self.run(time, pad)
+    }
+
     /// Runs for `time` with `pad` on port 1. False once the title has ended.
     fn run(&mut self, time: Duration, pad: PadState) -> bool {
         let mut pads = [PadState::default(); PORTS];
@@ -486,7 +506,7 @@ impl Session {
 
 /// The pad with these buttons held; `None` if one is unknown. The names are
 /// `XBEMU_SCRIPT`'s, and `ls` or `rs` with a direction for the sticks.
-fn pad_of<S: AsRef<str>>(buttons: &[S]) -> Option<PadState> {
+pub(crate) fn pad_of<S: AsRef<str>>(buttons: &[S]) -> Option<PadState> {
     let mut pad = PadState::default();
     for name in buttons {
         match name.as_ref() {

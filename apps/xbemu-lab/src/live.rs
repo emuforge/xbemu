@@ -16,6 +16,8 @@ use crate::session::Session;
 
 /// The socket's name in the session's folder.
 const SOCKET: &str = "socket";
+/// The process-ID file beside the socket, for profiling tools.
+const PID_FILE: &str = "pid";
 /// A session nobody talks to for this long ends.
 const IDLE: Duration = Duration::from_secs(15 * 60);
 /// A session ends after this long whatever happens.
@@ -41,8 +43,11 @@ pub fn serve(session: &mut Session, folder: &Path) -> Result<(), String> {
     let listener = UnixListener::bind(&path).map_err(fail)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
     listener.set_nonblocking(true).map_err(fail)?;
+    let pid_path = folder.join(PID_FILE);
+    let pid = std::process::id();
+    let _ = std::fs::write(&pid_path, format!("{pid}\n"));
     session.pause(true);
-    println!("{}", json!({"session": folder, "commit": session.record.commit}));
+    println!("{}", json!({"session": folder, "pid": pid, "commit": session.record.commit}));
     let (start, mut asked) = (Instant::now(), Instant::now());
     while session.running() && asked.elapsed() < IDLE && start.elapsed() < LONGEST {
         let Ok((stream, _)) = listener.accept() else {
@@ -55,6 +60,7 @@ pub fn serve(session: &mut Session, folder: &Path) -> Result<(), String> {
             break;
         }
     }
+    let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
@@ -86,6 +92,7 @@ fn answer(session: &mut Session, folder: &Path, stream: &UnixStream) -> std::io:
     let view = session.view();
     session.pause(true);
     let route = session.route();
+    let counters = session.counters();
     let record = session.record();
     let saved = record.write(folder).and_then(|()| save_route(route.as_ref(), folder));
     let state = json!({
@@ -96,6 +103,11 @@ fn answer(session: &mut Session, folder: &Path, stream: &UnixStream) -> std::io:
         "stage": record.stage(),
         "route": route.map(|r| r.screens().map(str::to_owned).collect::<Vec<_>>()),
         "seconds": record.seconds,
+        "counters": {
+            "flips": counters.flips,
+            "guest_cpu_ns": counters.guest_cpu_ns,
+            "restarts": counters.restarts,
+        },
         "error": saved.err(),
     });
     reply(stream, &state).map(|()| quit)

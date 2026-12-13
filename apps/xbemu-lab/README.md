@@ -50,6 +50,11 @@ xbemu-lab ask SESSION 'wait 9000; press start; wait 2000'
 to see what a change does on each; `auto`, the default, is the translator on
 Linux x86-64 and the interpreter elsewhere, matching the standalone app.
 
+`serve` prints JSON containing `session`, `pid`, and `commit`, and writes
+`<session>/pid` beside `<session>/socket` so profiling scripts can attach
+cleanly without `pgrep`. Each `ask` reply also includes current `counters`
+(`flips`, `guest_cpu_ns`, `restarts`).
+
 Each answer names a picture (`view`) of what the title now shows. **The
 title is paused between requests**, so time taken to look and think does
 not pass for it. A session ends by itself after 15 minutes without a
@@ -106,6 +111,22 @@ whether it keeps going. A route gets to a point; it does not play. Mark
 every screen before pressing on, since a press that is only timed is the
 first thing to go wrong. A screen that moves too much, or keeps only its
 black bars still, is refused.
+
+## Profiling (`profile`)
+
+```
+xbemu-lab profile game.cci --load gameplay --warmup 1000 --seconds 7 --out local/prof
+xbemu-lab profile game.cci --state /path/to/slot0.state --hold rt --seconds 7
+```
+
+Boots the title headlessly, optionally loads a named checkpoint (`--load`, from
+`<session>/<name>.state`) or an explicit `.state` file (`--state`, automatically
+using a sibling `files/` directory if present), runs `--warmup` ms, then
+measures `--seconds` without taking screenshots. Prints a single JSON object
+with `flips`, `flips_per_s`, `guest_cpu_ms`, `guest_cpu_pct`,
+`cpu_ms_per_frame`, and (on Linux) per-thread CPU usage sampled from
+`/proc/self/task`. Use `tools/profile.py` for `perf` symbol breakdowns and
+alternating A/B comparisons (`docs/performance.md`).
 
 ## Publishing results
 

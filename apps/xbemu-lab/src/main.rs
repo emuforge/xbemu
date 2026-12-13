@@ -6,6 +6,7 @@
 #[cfg(unix)]
 mod live;
 mod picture;
+mod profile;
 mod record;
 mod session;
 
@@ -32,10 +33,13 @@ const USAGE: &str = "usage:
   xbemu-lab summary [--out DIR]
       what the sweeps and sessions found, failures grouped by cause
   xbemu-lab serve IMAGE [--cpu CPU] [--out DIR]
-      start a live session, paused between requests; it prints its folder
+      start a live session, paused between requests; prints folder and pid
   xbemu-lab ask SESSION 'COMMAND; COMMAND...'
       press BUTTONS [HOLD_MS [RUN_MS]] | wait [MS] | settle [MAX_MS [STILL_MS]] |
       save [NAME] | load [NAME] | mark [NAME] | prove [MS] | quit
+  xbemu-lab profile IMAGE [--load NAME | --state FILE] [--warmup MS]
+      [--seconds N] [--hold BUTTONS] [--cpu CPU] [--out DIR]
+      run a headless profiling window and print JSON counters and per-thread CPU
   xbemu-lab replay IMAGE ROUTE [--times N] [--idle SECONDS] [--out DIR]
       follow a session's route.json from a new console, N times one after the
       other, and leave the title alone at its end
@@ -46,7 +50,7 @@ const USAGE: &str = "usage:
       for results/ and its pictures, for a release; look at them first
 
 OUTCOME: running relaunched exited fatal boot-error crashed hung
-CPU: auto (the default: KVM where the host has it) kvm translator
+CPU: auto (the default: translator on Linux x86-64, interpreter elsewhere) kvm translator
 DIR is local/lab unless given. It has pictures, savestates and file names of
 yours, and stays on this machine; only what pack writes is to be shared.";
 
@@ -83,6 +87,12 @@ impl Args {
         let Some(text) = self.options.get(name) else { return Ok(default) };
         let number = text.parse().ok().filter(|n| (1..=most).contains(n));
         number.ok_or_else(|| format!("--{name} is a number from 1 to {most}"))
+    }
+
+    fn number_from_zero(&self, name: &str, default: u64, most: u64) -> Result<u64, String> {
+        let Some(text) = self.options.get(name) else { return Ok(default) };
+        let number = text.parse().ok().filter(|n| *n <= most);
+        number.ok_or_else(|| format!("--{name} is a number from 0 to {most}"))
     }
 
     /// The CPU backend `--cpu` names, `auto` unless given.
@@ -122,6 +132,8 @@ fn main() -> ExitCode {
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
         "serve" => read(&["cpu", "out"]).and_then(|a| serve(&a)),
         "ask" => read(&[]).and_then(|a| ask(&a)),
+        "profile" => read(&["load", "state", "warmup", "seconds", "hold", "cpu", "out"])
+            .and_then(|a| run_profile_cmd(&a)),
         "vouch" => read(&["by"]).and_then(|a| vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| pack(&a)),
         "help" | "--help" | "-h" => {
@@ -459,6 +471,42 @@ fn serve(_: &Args) -> Result<(), String> {
 #[cfg(not(unix))]
 fn ask(_: &Args) -> Result<(), String> {
     Err("live sessions need a Unix host for now".into())
+}
+
+fn run_profile_cmd(args: &Args) -> Result<(), String> {
+    let disc = args.one()?;
+    let info = disc_info(disc)?;
+    let record = Record::new(disc, &info, Who::Agent);
+    let folder = record.folder(&args.out());
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+
+    let state = profile::resolve_state(
+        &folder,
+        args.options.get("load").map(String::as_str),
+        args.options.get("state").map(String::as_str),
+    )?;
+    let warmup = Duration::from_millis(args.number_from_zero("warmup", 1000, 120_000)?);
+    let seconds = Duration::from_secs(args.number("seconds", 7, LONGEST)?);
+    let hold_buttons: Vec<&str> = args
+        .options
+        .get("hold")
+        .map(|s| s.split('+').filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let hold = session::pad_of(&hold_buttons)
+        .ok_or_else(|| format!("unknown button in --hold {hold_buttons:?}"))?;
+
+    let cfg = profile::ProfileConfig { state, warmup, seconds, hold };
+    match Session::boot(record, &folder, "data", args.cpu()?) {
+        Ok(mut session) => {
+            let report = profile::run_profile(&mut session, &cfg);
+            session.shutdown();
+            let report = report?;
+            let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+            println!("{json}");
+            Ok(())
+        }
+        Err(record) => Err(format!("the title did not boot: {}", record.why)),
+    }
 }
 
 fn vouch(args: &Args) -> Result<(), String> {
