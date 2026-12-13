@@ -210,10 +210,10 @@ impl DspState {
         self.core.execute_instruction(&mut periph);
     }
 
-    /// Runs the DSP for up to `cycles` cycles (using the x86-64 JIT recompiler when
+    /// Runs the DSP for up to `cycles` cycles (using the x86-64 JIT recompiler on GP when
     /// available and enabled, otherwise falling back to the interpreter), stopping early if idle.
     pub fn run(&mut self, cycles: i32, bus: &mut dyn DspBus) {
-        if rec::rec_enabled() {
+        if self.is_gp && rec::rec_enabled() {
             if !self.rec_init_attempted {
                 self.rec_init_attempted = true;
                 self.rec = rec::DspRec::new(self.core.pram_gen, &self.core.pram).map(Box::new);
