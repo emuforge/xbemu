@@ -421,31 +421,221 @@ const fn clip8(v: i32) -> u8 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    let v = CACHED.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok = std::arch::is_x86_feature_detected!("avx2");
+    CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+/// Converts 8 packed `YUY2` (`uyvy = false`) or `UYVY` (`uyvy = true`) pixel
+/// pairs (16 pixels, 32 source bytes) into 64 `B8G8R8A8` bytes using AVX2.
+///
+/// # Safety
+///
+/// Caller must ensure AVX2 is available, `src` is valid for 32 readable bytes,
+/// and `dst` is valid for 64 writable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn yuv_convert_16px_avx2(src: *const u8, dst: *mut u8, uyvy: bool) {
+    use std::arch::x86_64::*;
+
+    // Load 32 bytes = 8 pairs = 16 pixels: [p0..p3 | p4..p7].
+    // SAFETY: caller verified 32 readable bytes at `src`.
+    let raw = unsafe { _mm256_loadu_si256(src.cast::<__m256i>()) };
+
+    let (y_shuf, uv_shuf) = if uyvy {
+        // UYVY: [U0, Y0, V0, Y1, U2, Y2, V2, Y3, ...]
+        (
+            _mm256_setr_epi8(
+                1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1, 1, 3, 5, 7, 9, 11, 13,
+                15, -1, -1, -1, -1, -1, -1, -1, -1,
+            ),
+            _mm256_setr_epi8(
+                0, 0, 4, 4, 8, 8, 12, 12, 2, 2, 6, 6, 10, 10, 14, 14, 0, 0, 4, 4, 8, 8, 12, 12, 2,
+                2, 6, 6, 10, 10, 14, 14,
+            ),
+        )
+    } else {
+        // YUY2: [Y0, U0, Y1, V0, Y2, U2, Y3, V2, ...]
+        (
+            _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10, 12,
+                14, -1, -1, -1, -1, -1, -1, -1, -1,
+            ),
+            _mm256_setr_epi8(
+                1, 1, 5, 5, 9, 9, 13, 13, 3, 3, 7, 7, 11, 11, 15, 15, 1, 1, 5, 5, 9, 9, 13, 13, 3,
+                3, 7, 7, 11, 11, 15, 15,
+            ),
+        )
+    };
+
+    // Pack the 16 Y bytes into the low 128 bits, and 16 U / 16 V bytes into 128-bit lanes.
+    let y_packed = _mm256_shuffle_epi8(raw, y_shuf);
+    let y_lo8 = _mm256_castsi256_si128(y_packed);
+    let y_hi8 = _mm256_extracti128_si256(y_packed, 1);
+    let y_16 = _mm_unpacklo_epi64(y_lo8, y_hi8);
+
+    let uv_packed = _mm256_shuffle_epi8(raw, uv_shuf);
+    let uv_lo = _mm256_castsi256_si128(uv_packed);
+    let uv_hi = _mm256_extracti128_si256(uv_packed, 1);
+    let u_16 = _mm_unpacklo_epi64(uv_lo, uv_hi);
+    let v_16 = _mm_unpackhi_epi64(uv_lo, uv_hi);
+
+    // Zero-extend to 16-bit signed integers (exact same range as scalar i32).
+    let y16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(y_16), _mm256_set1_epi16(16));
+    let u16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(u_16), _mm256_set1_epi16(128));
+    let v16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(v_16), _mm256_set1_epi16(128));
+
+    // BT.601 integer math in 32-bit lanes for exact parity with scalar `yuv_convert`.
+    let k298 = _mm256_set1_epi32(298);
+    let k516 = _mm256_set1_epi32(516);
+    let km100 = _mm256_set1_epi32(-100);
+    let km208 = _mm256_set1_epi32(-208);
+    let k409 = _mm256_set1_epi32(409);
+    let k128 = _mm256_set1_epi32(128);
+
+    let y_lo32 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(y16));
+    let y_hi32 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(y16, 1));
+    let u_lo32 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(u16));
+    let u_hi32 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(u16, 1));
+    let v_lo32 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v16));
+    let v_hi32 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(v16, 1));
+
+    let c_lo = _mm256_add_epi32(_mm256_mullo_epi32(y_lo32, k298), k128);
+    let c_hi = _mm256_add_epi32(_mm256_mullo_epi32(y_hi32, k298), k128);
+
+    let b_lo = _mm256_srai_epi32(_mm256_add_epi32(c_lo, _mm256_mullo_epi32(u_lo32, k516)), 8);
+    let b_hi = _mm256_srai_epi32(_mm256_add_epi32(c_hi, _mm256_mullo_epi32(u_hi32, k516)), 8);
+
+    let g_lo = _mm256_srai_epi32(
+        _mm256_add_epi32(
+            _mm256_add_epi32(c_lo, _mm256_mullo_epi32(u_lo32, km100)),
+            _mm256_mullo_epi32(v_lo32, km208),
+        ),
+        8,
+    );
+    let g_hi = _mm256_srai_epi32(
+        _mm256_add_epi32(
+            _mm256_add_epi32(c_hi, _mm256_mullo_epi32(u_hi32, km100)),
+            _mm256_mullo_epi32(v_hi32, km208),
+        ),
+        8,
+    );
+
+    let r_lo = _mm256_srai_epi32(_mm256_add_epi32(c_lo, _mm256_mullo_epi32(v_lo32, k409)), 8);
+    let r_hi = _mm256_srai_epi32(_mm256_add_epi32(c_hi, _mm256_mullo_epi32(v_hi32, k409)), 8);
+
+    // Pack 32-bit signed -> 16-bit signed -> 8-bit unsigned (saturated to 0..255).
+    // Note: `_mm256_packs_epi32` operates per 128-bit lane, so fix lane order via permute4x64.
+    let b16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(b_lo, b_hi), 0xD8);
+    let g16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(g_lo, g_hi), 0xD8);
+    let r16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(r_lo, r_hi), 0xD8);
+
+    let b8 = _mm_packus_epi16(_mm256_castsi256_si128(b16), _mm256_extracti128_si256(b16, 1));
+    let g8 = _mm_packus_epi16(_mm256_castsi256_si128(g16), _mm256_extracti128_si256(g16, 1));
+    let r8 = _mm_packus_epi16(_mm256_castsi256_si128(r16), _mm256_extracti128_si256(r16, 1));
+    let a8 = _mm_set1_epi8(-1);
+
+    // Interleave B, G, R, A into 16 BGRA pixels (64 bytes).
+    let bg_lo = _mm_unpacklo_epi8(b8, g8);
+    let bg_hi = _mm_unpackhi_epi8(b8, g8);
+    let ra_lo = _mm_unpacklo_epi8(r8, a8);
+    let ra_hi = _mm_unpackhi_epi8(r8, a8);
+
+    let px0 = _mm_unpacklo_epi16(bg_lo, ra_lo);
+    let px1 = _mm_unpackhi_epi16(bg_lo, ra_lo);
+    let px2 = _mm_unpacklo_epi16(bg_hi, ra_hi);
+    let px3 = _mm_unpackhi_epi16(bg_hi, ra_hi);
+
+    // SAFETY: caller verified 64 writable bytes at `dst`.
+    unsafe {
+        _mm_storeu_si128(dst.cast::<__m128i>(), px0);
+        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), px1);
+        _mm_storeu_si128(dst.add(32).cast::<__m128i>(), px2);
+        _mm_storeu_si128(dst.add(48).cast::<__m128i>(), px3);
+    }
+}
+
 /// Converts packed `YUY2` (`uyvy = false`) or `UYVY` (`uyvy = true`) BT.601
 /// video-range texels into tightly packed `B8G8R8A8` bytes (`w * h * 4`).
 pub fn yuv_convert(src: &[u8], pitch: u32, w: u32, h: u32, uyvy: bool, dst: &mut [u8]) {
     let pitch_sz = pitch as usize;
+    let w_even = (w as usize) & !1;
     let dst_row_len = (w as usize) * 4;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
+
     for y in 0..h as usize {
-        let row_src = &src[y * pitch_sz..];
-        let row_dst = &mut dst[y * dst_row_len..(y + 1) * dst_row_len];
+        let row_src = &src[y * pitch_sz..y * pitch_sz + w_even * 2];
+        let row_dst = &mut dst[y * dst_row_len..y * dst_row_len + w_even * 4];
         let mut x = 0usize;
-        while x + 1 < w as usize {
-            let l = &row_src[x * 2..x * 2 + 4];
-            let y0 = i32::from(if uyvy { l[1] } else { l[0] }) - 16;
-            let y1 = i32::from(if uyvy { l[3] } else { l[2] }) - 16;
-            let u = i32::from(if uyvy { l[0] } else { l[1] }) - 128;
-            let v = i32::from(if uyvy { l[2] } else { l[3] }) - 128;
-            let yy = [y0, y1];
-            for (k, &yk) in yy.iter().enumerate() {
-                let c = 298 * yk;
-                let q = &mut row_dst[(x + k) * 4..(x + k + 1) * 4];
-                q[0] = clip8((c + 516 * u + 128) >> 8);
-                q[1] = clip8((c - 100 * u - 208 * v + 128) >> 8);
-                q[2] = clip8((c + 409 * v + 128) >> 8);
-                q[3] = 255;
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while x + 16 <= w_even {
+                // SAFETY: `use_avx2` verified AVX2; `x + 16 <= w_even` ensures
+                // `row_src` has 32 bytes from `x * 2` and `row_dst` has 64 bytes from `x * 4`.
+                unsafe {
+                    yuv_convert_16px_avx2(
+                        row_src.as_ptr().add(x * 2),
+                        row_dst.as_mut_ptr().add(x * 4),
+                        uyvy,
+                    );
+                }
+                x += 16;
             }
-            x += 2;
+        }
+
+        let tail_src = &row_src[x * 2..];
+        let tail_dst = &mut row_dst[x * 4..];
+        if uyvy {
+            for (l, q) in tail_src.as_chunks::<4>().0.iter().zip(tail_dst.as_chunks_mut::<8>().0) {
+                let u = i32::from(l[0]) - 128;
+                let y0 = i32::from(l[1]) - 16;
+                let v = i32::from(l[2]) - 128;
+                let y1 = i32::from(l[3]) - 16;
+                let bu = 516 * u + 128;
+                let guv = -100 * u - 208 * v + 128;
+                let rv = 409 * v + 128;
+                let c0 = 298 * y0;
+                q[0] = clip8((c0 + bu) >> 8);
+                q[1] = clip8((c0 + guv) >> 8);
+                q[2] = clip8((c0 + rv) >> 8);
+                q[3] = 255;
+                let c1 = 298 * y1;
+                q[4] = clip8((c1 + bu) >> 8);
+                q[5] = clip8((c1 + guv) >> 8);
+                q[6] = clip8((c1 + rv) >> 8);
+                q[7] = 255;
+            }
+        } else {
+            for (l, q) in tail_src.as_chunks::<4>().0.iter().zip(tail_dst.as_chunks_mut::<8>().0) {
+                let y0 = i32::from(l[0]) - 16;
+                let u = i32::from(l[1]) - 128;
+                let y1 = i32::from(l[2]) - 16;
+                let v = i32::from(l[3]) - 128;
+                let bu = 516 * u + 128;
+                let guv = -100 * u - 208 * v + 128;
+                let rv = 409 * v + 128;
+                let c0 = 298 * y0;
+                q[0] = clip8((c0 + bu) >> 8);
+                q[1] = clip8((c0 + guv) >> 8);
+                q[2] = clip8((c0 + rv) >> 8);
+                q[3] = 255;
+                let c1 = 298 * y1;
+                q[4] = clip8((c1 + bu) >> 8);
+                q[5] = clip8((c1 + guv) >> 8);
+                q[6] = clip8((c1 + rv) >> 8);
+                q[7] = 255;
+            }
         }
     }
 }
@@ -536,13 +726,21 @@ pub struct UploadTarget {
 pub struct PbRes {
     hold: Option<u64>,
     hold_made: u64,
+    scratch: Vec<u8>,
 }
 
 impl PbRes {
     /// Creates a new push-buffer resource stager.
     #[must_use]
     pub const fn new() -> Self {
-        Self { hold: None, hold_made: 0 }
+        Self { hold: None, hold_made: 0, scratch: Vec::new() }
+    }
+
+    fn stage_scratch(&mut self, mem: &GuestMem, pa: u32, len: usize) -> bool {
+        if self.scratch.len() < len {
+            self.scratch.resize(len, 0);
+        }
+        mem.read_bytes(pa, &mut self.scratch[..len])
     }
 
     /// Begins (`on = true`) or ends (`on = false`) a draw arena hold so blocks
@@ -697,8 +895,7 @@ impl PbRes {
             return false;
         };
         let src_bytes = (sub.pitch as usize).saturating_mul(desc.h as usize);
-        let mut src = vec![0u8; src_bytes];
-        if !io.mem.read_bytes(res_data_pa(h5[1]).wrapping_add(sub.offset), &mut src) {
+        if !self.stage_scratch(io.mem, res_data_pa(h5[1]).wrapping_add(sub.offset), src_bytes) {
             return false;
         }
         let total = desc.w.saturating_mul(desc.h).saturating_mul(4);
@@ -708,7 +905,14 @@ impl PbRes {
         let Some(dst) = io.arena.slice_mut(slice) else {
             return false;
         };
-        yuv_convert(&src, sub.pitch, desc.w, desc.h, desc.fmt == XFMT_UYVY, dst);
+        yuv_convert(
+            &self.scratch[..src_bytes],
+            sub.pitch,
+            desc.w,
+            desc.h,
+            desc.fmt == XFMT_UYVY,
+            dst,
+        );
         let _ = io.fe.reserve(HleCmd::Tex(HleCmdTex {
             id,
             xfmt: XFMT_LIN_A8R8G8B8,
@@ -740,8 +944,8 @@ impl PbRes {
             return false;
         }
 
-        let mut src_all = vec![0u8; ri.bytes as usize];
-        if !io.mem.read_bytes(res_data_pa(h5[1]), &mut src_all) {
+        let src_len = ri.bytes as usize;
+        if !self.stage_scratch(io.mem, res_data_pa(h5[1]), src_len) {
             return false;
         }
 
@@ -776,7 +980,9 @@ impl PbRes {
             && (depth & 1) == 0
         {
             let min_bytes = desc.w.div_ceil(4) * desc.h.div_ceil(4) * depth * 8;
-            if ri.bytes >= min_bytes && dxt1_holds_dxt3(&src_all, desc.w, desc.h, depth) {
+            if ri.bytes >= min_bytes
+                && dxt1_holds_dxt3(&self.scratch[..src_len], desc.w, desc.h, depth)
+            {
                 vfmt = XFMT_DXT3;
                 depth /= 2;
             }
@@ -810,7 +1016,7 @@ impl PbRes {
                 let Some(sub) = res_subresource(desc, f, l) else {
                     return false;
                 };
-                let s = &src_all[sub.offset as usize..];
+                let s = &self.scratch[sub.offset as usize..src_len];
                 let layout = res_level(desc, l);
                 let img = XgRect { x: layout.border_offset, y: layout.border_offset, w, h };
 
@@ -952,14 +1158,20 @@ impl PbRes {
         }
         let sub = res_subresource(&desc, 0, 0)?;
         let src_bytes = (sub.pitch as usize).saturating_mul(desc.h as usize);
-        let mut src = vec![0u8; src_bytes];
-        if !io.mem.read_bytes(res_data_pa(h5[1]).wrapping_add(sub.offset), &mut src) {
+        if !self.stage_scratch(io.mem, res_data_pa(h5[1]).wrapping_add(sub.offset), src_bytes) {
             return None;
         }
         let total = desc.w.saturating_mul(desc.h).saturating_mul(4);
         let slice = self.alloc16(total, io.arena, io.fe, io.host)?;
         let dst = io.arena.slice_mut(slice)?;
-        yuv_convert(&src, sub.pitch, desc.w, desc.h, desc.fmt == XFMT_UYVY, dst);
+        yuv_convert(
+            &self.scratch[..src_bytes],
+            sub.pitch,
+            desc.w,
+            desc.h,
+            desc.fmt == XFMT_UYVY,
+            dst,
+        );
         Some((slice.off, desc.w, desc.h))
     }
 
@@ -1160,6 +1372,39 @@ mod tests {
         let mut rgba = [0u8; 8];
         yuv_convert(&yuy2, 4, 2, 1, false, &mut rgba);
         assert_eq!(rgba, [255, 255, 255, 255, 255, 255, 255, 255]);
+
+        // Wide YUY2 & UYVY rows exercise the 16-pixel AVX2 path + scalar tail.
+        let w = 34u32;
+        let h = 2u32;
+        let pitch = w * 2;
+        let mut src = vec![0u8; (pitch * h) as usize];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 37 + 19) & 0xFF) as u8;
+        }
+        for uyvy in [false, true] {
+            let mut got = vec![0u8; (w * h * 4) as usize];
+            yuv_convert(&src, pitch, w, h, uyvy, &mut got);
+            for y in 0..h as usize {
+                for x in (0..w as usize).step_by(2) {
+                    let l = &src[y * pitch as usize + x * 2..][..4];
+                    let y0 = i32::from(if uyvy { l[1] } else { l[0] }) - 16;
+                    let y1 = i32::from(if uyvy { l[3] } else { l[2] }) - 16;
+                    let u = i32::from(if uyvy { l[0] } else { l[1] }) - 128;
+                    let v = i32::from(if uyvy { l[2] } else { l[3] }) - 128;
+                    for (k, yk) in [y0, y1].into_iter().enumerate() {
+                        let c = 298 * yk;
+                        let exp = [
+                            clip8((c + 516 * u + 128) >> 8),
+                            clip8((c - 100 * u - 208 * v + 128) >> 8),
+                            clip8((c + 409 * v + 128) >> 8),
+                            255,
+                        ];
+                        let off = (y * w as usize + x + k) * 4;
+                        assert_eq!(&got[off..off + 4], &exp, "uyvy={uyvy} x={} y={y}", x + k);
+                    }
+                }
+            }
+        }
 
         // Z-read channel maps.
         assert_eq!(zread_map(XFMT_LIN_A8R8G8B8), Some([2, 1, 0, 3]));

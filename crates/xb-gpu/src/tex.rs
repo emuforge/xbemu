@@ -1116,31 +1116,83 @@ pub fn unswizzle_rect(
         let myh = my & !0xAu32;
         let mut sy = deposit(my, r.y);
         let mut j = 0u32;
-        while j < r.h {
-            let dst_row0 = (py + j) as usize * pitch_sz + px as usize * bpp_sz;
-            let mut sx = deposit(mx, r.x);
-            let mut i = 0u32;
-            while i < r.w {
-                let block_base = (sx | sy) as usize * bpp_sz;
-                let col_off = i as usize * bpp_sz;
-                for y in 0..4usize {
-                    let dst_row = dst_row0 + y * pitch_sz + col_off;
-                    let lut = &SWIZZLE_BLOCK_4X4_LUT[y * 4..y * 4 + 4];
-                    for (x, &at) in lut.iter().enumerate() {
-                        copy_texel(
-                            dst,
-                            dst_row + x * bpp_sz,
-                            src,
-                            block_base + usize::from(at) * bpp_sz,
-                            bpp_sz,
-                        );
+        match bpp {
+            4 => {
+                while j < r.h {
+                    let dst_row0 = (py + j) as usize * pitch_sz + px as usize * 4;
+                    let mut sx = deposit(mx, r.x);
+                    let mut i = 0u32;
+                    while i < r.w {
+                        let b = &src[(sx | sy) as usize * 4..][..64];
+                        let col_off = i as usize * 4;
+                        let r0 = &mut dst[dst_row0 + col_off..][..16];
+                        r0[0..8].copy_from_slice(&b[0..8]);
+                        r0[8..16].copy_from_slice(&b[16..24]);
+                        let r1 = &mut dst[dst_row0 + pitch_sz + col_off..][..16];
+                        r1[0..8].copy_from_slice(&b[8..16]);
+                        r1[8..16].copy_from_slice(&b[24..32]);
+                        let r2 = &mut dst[dst_row0 + 2 * pitch_sz + col_off..][..16];
+                        r2[0..8].copy_from_slice(&b[32..40]);
+                        r2[8..16].copy_from_slice(&b[48..56]);
+                        let r3 = &mut dst[dst_row0 + 3 * pitch_sz + col_off..][..16];
+                        r3[0..8].copy_from_slice(&b[40..48]);
+                        r3[8..16].copy_from_slice(&b[56..64]);
+                        sx = next_in(sx, mxh);
+                        i += 4;
                     }
+                    sy = next_in(sy, myh);
+                    j += 4;
                 }
-                sx = next_in(sx, mxh);
-                i += 4;
             }
-            sy = next_in(sy, myh);
-            j += 4;
+            2 => {
+                while j < r.h {
+                    let dst_row0 = (py + j) as usize * pitch_sz + px as usize * 2;
+                    let mut sx = deposit(mx, r.x);
+                    let mut i = 0u32;
+                    while i < r.w {
+                        let b = &src[(sx | sy) as usize * 2..][..32];
+                        let col_off = i as usize * 2;
+                        let r0 = &mut dst[dst_row0 + col_off..][..8];
+                        r0[0..4].copy_from_slice(&b[0..4]);
+                        r0[4..8].copy_from_slice(&b[8..12]);
+                        let r1 = &mut dst[dst_row0 + pitch_sz + col_off..][..8];
+                        r1[0..4].copy_from_slice(&b[4..8]);
+                        r1[4..8].copy_from_slice(&b[12..16]);
+                        let r2 = &mut dst[dst_row0 + 2 * pitch_sz + col_off..][..8];
+                        r2[0..4].copy_from_slice(&b[16..20]);
+                        r2[4..8].copy_from_slice(&b[24..28]);
+                        let r3 = &mut dst[dst_row0 + 3 * pitch_sz + col_off..][..8];
+                        r3[0..4].copy_from_slice(&b[20..24]);
+                        r3[4..8].copy_from_slice(&b[28..32]);
+                        sx = next_in(sx, mxh);
+                        i += 4;
+                    }
+                    sy = next_in(sy, myh);
+                    j += 4;
+                }
+            }
+            _ => {
+                while j < r.h {
+                    let dst_row0 = (py + j) as usize * pitch_sz + px as usize;
+                    let mut sx = deposit(mx, r.x);
+                    let mut i = 0u32;
+                    while i < r.w {
+                        let b = &src[(sx | sy) as usize..][..16];
+                        let col_off = i as usize;
+                        dst[dst_row0 + col_off..][..4].copy_from_slice(&[b[0], b[1], b[4], b[5]]);
+                        dst[dst_row0 + pitch_sz + col_off..][..4]
+                            .copy_from_slice(&[b[2], b[3], b[6], b[7]]);
+                        dst[dst_row0 + 2 * pitch_sz + col_off..][..4]
+                            .copy_from_slice(&[b[8], b[9], b[12], b[13]]);
+                        dst[dst_row0 + 3 * pitch_sz + col_off..][..4]
+                            .copy_from_slice(&[b[10], b[11], b[14], b[15]]);
+                        sx = next_in(sx, mxh);
+                        i += 4;
+                    }
+                    sy = next_in(sy, myh);
+                    j += 4;
+                }
+            }
         }
         return;
     }

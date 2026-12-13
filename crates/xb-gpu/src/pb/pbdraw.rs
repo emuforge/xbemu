@@ -7191,14 +7191,24 @@ impl PbDraw {
                 }
                 continue;
             }
-            let mut raw = [0u8; 16];
+            let need_sz = need as usize;
             let ok = if let Some(words) = inl_vert {
                 let byte_len = words.len() * 4;
-                let end = inl_off + (need as usize);
+                let end = inl_off + need_sz;
+                let dst = &mut self.carry.raw[a];
                 if end <= byte_len {
-                    for (bi, slot) in raw[..need as usize].iter_mut().enumerate() {
-                        let bpos = inl_off + bi;
-                        *slot = ((words[bpos >> 2] >> ((bpos & 3) * 8)) & 0xFF) as u8;
+                    let w0 = inl_off >> 2;
+                    let full_words = need_sz >> 2;
+                    for wi in 0..full_words {
+                        dst[wi * 4..wi * 4 + 4].copy_from_slice(&words[w0 + wi].to_le_bytes());
+                    }
+                    let rem = need_sz & 3;
+                    if rem != 0 {
+                        let tail = words[w0 + full_words].to_le_bytes();
+                        dst[full_words * 4..need_sz].copy_from_slice(&tail[..rem]);
+                    }
+                    if need_sz < 16 {
+                        dst[need_sz..].fill(0);
                     }
                     inl_off += ((attr_bytes(fword) + 3) & !3) as usize;
                     true
@@ -7210,12 +7220,19 @@ impl PbDraw {
                 let base = u64::from(self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF);
                 let stride = u64::from(fword >> 8);
                 let pa = base + stride * u64::from(last_idx);
-                pa + u64::from(need) <= ram
-                    && io.mem.read_bytes(pa as u32, &mut raw[..need as usize])
+                if pa + u64::from(need) <= ram
+                    && io.mem.read_bytes(pa as u32, &mut self.carry.raw[a][..need_sz])
+                {
+                    if need_sz < 16 {
+                        self.carry.raw[a][need_sz..].fill(0);
+                    }
+                    true
+                } else {
+                    false
+                }
             };
             if ok {
                 self.carry.fmt[a] = fmt;
-                self.carry.raw[a] = raw;
                 self.carry.mask |= 1u16 << a;
             }
         }

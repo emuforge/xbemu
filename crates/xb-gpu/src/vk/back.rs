@@ -12,7 +12,7 @@
 //!   and color-keyed video overlay, asynchronous readback landings, and clean
 //!   joinable shutdown with full Vulkan object teardown.
 
-use std::collections::HashMap;
+use crate::hle::hash::FastHashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -323,7 +323,7 @@ struct MaskedClearPass {
     layout: vk::PipelineLayout,
     vs: vk::ShaderModule,
     fs: vk::ShaderModule,
-    pipes: HashMap<(vk::Format, vk::Format, bool, u8), vk::Pipeline>,
+    pipes: FastHashMap<(vk::Format, vk::Format, bool, u8), vk::Pipeline>,
     failed: bool,
 }
 
@@ -333,7 +333,7 @@ impl MaskedClearPass {
             layout: vk::PipelineLayout::null(),
             vs: vk::ShaderModule::null(),
             fs: vk::ShaderModule::null(),
-            pipes: HashMap::new(),
+            pipes: FastHashMap::default(),
             failed: false,
         }
     }

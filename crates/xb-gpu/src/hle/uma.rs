@@ -4,8 +4,7 @@
 //! with generational invalidation when overlapping memory is written or
 //! reclaimed, and exposes the platform zero-copy guest-RAM query.
 
-use std::collections::HashMap;
-
+use super::hash::FastHashMap;
 use super::mem::ranges_overlap;
 
 /// An entry in [`UmaTable`] associating a resource object ID with a guest
@@ -39,7 +38,7 @@ impl UmaEntry {
 /// resources with overlap queries and generational invalidation.
 #[derive(Clone, Debug, Default)]
 pub struct UmaTable {
-    entries: HashMap<u32, UmaEntry>,
+    entries: FastHashMap<u32, UmaEntry>,
     generation: u64,
 }
 
@@ -47,7 +46,7 @@ impl UmaTable {
     /// Creates an empty unified memory table.
     #[must_use]
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), generation: 0 }
+        Self { entries: FastHashMap::default(), generation: 0 }
     }
 
     /// Current monotonic generation counter.
