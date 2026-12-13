@@ -88,8 +88,8 @@ process and outlive a boot.
 
 ## Titles one after another
 
-The renderer keeps its state in C globals and is made once in a process
-(`xb-gpu`, "One `Gpu` per process"); it keeps the RAM pointer, the interrupt
+The renderer binds one Vulkan device and RAM size per process (`xb-gpu`,
+"One active `Gpu` per process"); it keeps the RAM pointer, the interrupt
 hub and the `GpuHost` it was made with. So the first boot makes them and
 `process.rs` keeps them for the life of the process: the `Gpu`, the guest
 RAM, the `IrqHub`, the write tracker, the page table's shared copy
@@ -199,14 +199,13 @@ else applies while the title runs.
   ask for the store to run again, so a busy voice is waited for.
 - `Platform::smbus` answers 0 (the kernel answers the devices titles ask for).
 - `GpuHost::disc_stats` and `code_changed` keep their defaults.
-- Hosts other than Linux x86-64: `guest::make_cpu` and the monotonic clock in
-  `machine.rs` are the two host-specific places.
 
 ## `unsafe`
 
 Allowed. On Linux, five blocks, each with a `// SAFETY:` comment: `Gpu::new`
-and `GuestRam::new` (handing the RAM mapping to the C) and three libc clock
-calls in `machine.rs`. macOS has its own thread clock and class calls.
+and `GuestRam::new` (handing the RAM mapping to `xb-gpu` and `xb-apu`) and
+three libc clock calls in `machine.rs`. macOS and Windows have their own
+thread clock helpers.
 
 ## Logs
 

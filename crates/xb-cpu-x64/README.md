@@ -27,9 +27,10 @@ Design: `docs/hw/cpu-x64.md`.
   instruction has run, so a faulting instruction can be run again from its
   start.
 * Nothing emitted between guest instructions changes the host's flags.
-* The guest base is a multiple of 4 GiB.
+* The guest base is 0 (zero-base mode when Linux allows it) or a multiple of 4 GiB.
 * Blocks are killed only from Rust, outside translated code.
-* At most 16 translators per process.
+* Repeated MMIO instructions are cached in `Sites` to bypass signal faults.
+* At most 64 translators per process.
 
 ## `unsafe`
 

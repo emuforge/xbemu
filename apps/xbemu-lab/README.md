@@ -47,8 +47,8 @@ xbemu-lab ask SESSION 'wait 9000; press start; wait 2000'
 ```
 
 `--cpu translator` (or `kvm`) runs a session or a sweep on that CPU backend,
-to see what a change does on each; `auto`, the default, is KVM where the host
-has it, as the app's.
+to see what a change does on each; `auto`, the default, is the translator on
+Linux x86-64 and the interpreter elsewhere, matching the standalone app.
 
 Each answer names a picture (`view`) of what the title now shows. **The
 title is paused between requests**, so time taken to look and think does

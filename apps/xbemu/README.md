@@ -8,7 +8,8 @@ joins `xb-core` to forge-app through a thin layer. It is
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | The Xbox as data for forge-app: its buttons (the eight pressure-sensitive ones first, then the digital ones in the order of their bits), its two sticks, its settings and the help text. It calls `forge_app::standalone::main_with_paths`, so a disc image is opened by its path and never read whole. |
+| `src/lib.rs` | The Xbox as data for forge-app: its buttons (the eight pressure-sensitive ones first, then the digital ones in the order of their bits), its two sticks, its settings, the `EMULATOR`/`CORE` definitions, desktop entry, and `android_main`. |
+| `src/main.rs` | Thin desktop binary entry point forwarding to `xbemu::main()`. |
 | `src/game.rs` | forge-app's `Console` over `xb_core::Core`. The console runs by itself (`Pace::Own`): the renderer wakes the app when it has a new picture, `step` hands the core the controllers and never waits, the menu stops the title (`Console::run`), and the sound goes from the APU's thread straight into forge-app's `SoundFeed`. Pictures are shared with forge-app's OpenGL without a copy where both are on the same GPU and driver, and go through memory otherwise. |
 | `src/migrate.rs` | What the app before forge-app kept, read once into forge-app's files (below). |
 
@@ -116,12 +117,14 @@ changes the mapping, which is kept in `controls.txt`.
 ## Settings
 
 The menu has forge-app's settings (Fullscreen, Aspect, VSync, Show FPS, Volume,
-Rumble) and the console's own: Render scale (first, after Resume), Widescreen
-and CPU backend (both are taken when the console is turned on again, from Reset
-game), FXAA, Anisotropic filter, Disc speed and Performance profile. Aspect is
-the console's own shape by default: 4:3 for a picture in standard definition,
-16:9 when the title draws anamorphic widescreen, and the picture's own shape in
-high definition. The settings are in `settings.txt`, as forge-app writes it.
+Rumble) and the console's own (in `src/lib.rs`): Render scale, Widescreen, FXAA
+(via the default-built `aa` extra), Anisotropic filter, Disc speed, 3D audio
+(HRTF), AV cable, Region, PAL-60, Audio DSP, Prebuild shaders, Performance
+profile, and CPU backend. See `docs/using.md#settings` for defaults and which
+settings apply immediately vs on reset. Aspect is the console's own shape by
+default: 4:3 for a picture in standard definition, 16:9 when the title draws
+anamorphic widescreen, and the picture's own shape in high definition. The
+settings are in `settings.txt`, as forge-app writes it.
 
 ## Data
 

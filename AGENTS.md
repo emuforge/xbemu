@@ -8,19 +8,34 @@ MUST, SHOULD and MAY are used as in RFC 2119.
 
 ## Orientation
 
-- `docs/architecture.md` is the design: threads, memory model, crate contracts.
-  Read it before changing anything that crosses a crate boundary.
-- `docs/status.md` says what works today and what does not. Read it before
-  starting and keep it true.
+- `docs/overview.md` is xbemu's landing page on `emuforge.org/emulators/xbemu/`
+  (not in `SUMMARY.md`). Keep it truthful when big capabilities or platforms
+  change.
+- `docs/architecture.md` is the design: crates, threads, clocks, memory map,
+  synchronization, and front-end `Core` API. Read it before changing anything
+  that crosses a crate boundary.
+- `docs/status.md` and `docs/features.md` say what subsystems, apps, and
+  commandments are implemented today. Read them before starting and keep them
+  true. Never put game lists or sweep counts in `docs/`: those belong strictly
+  in `xbemu-compatibility`.
+- `docs/using.md` covers player usage, controls, menu settings, and platform
+  notes; `docs/development.md` covers building, `tools/check.sh`, tests,
+  `xbemu-lab`, log analysis, and contributor workflows; `docs/releasing.md`
+  covers shared forge CI workflows and published artifacts.
+- `docs/performance.md` documents hot-path optimizations and how equivalence is
+  verified; `docs/savestates.md` documents the `forge-state` sections,
+  `STATE_LAYOUT`, and cache-partition deduplication; `docs/how-it-was-made.md`
+  records owner decisions, agent milestones, and verification caveats.
+- `docs/hw/README.md` indexes the hardware and format reference pages (CPU
+  backends, memory/write tracking, HLE kernel runtime and exports, NV2A front
+  end / shaders / Vulkan renderer, MCPX APU, storage namespace, USB/XID, legacy
+  ports, XBE, XDVDFS, CCI).
 - `ROADMAP.md` is where the project is going: platforms, front ends, releases.
-- `docs/development.md` covers building, running, the data directory and the
-  scripted-input hook; `docs/releasing.md` the workflows and what they
-  publish; `docs/hw/` the hardware and format reference pages.
 - Each crate's `README.md` says what it owns, its invariants, whether `unsafe`
   is allowed, and its test command.
 - `titles/README.md` describes the titles stash: how a developer's own game
   images reach the tests that boot a real title.
-- "The reference" is xbased 1.2.5 (C, GPLv3+), the emulator this core derives
+- "The reference" is xbased 1.2.5+ (C, GPLv3+), the emulator this core derives
   from. Agents are expected to read it when a behavior is in question; it is
   not in this repository. Ask the operator where their clone is.
 
@@ -52,8 +67,8 @@ Set by the project's owner; these outrank convenience.
 - **The menu is forge-app's,** as for every emuforge emulator: the standalone
   app (`apps/xbemu`) is forge-app with a thin layer over `xb-core`, and the core
   has no menu, window, slots or settings file. When a front end is in charge
-  (`--core` today; the C API and libretro are not offered yet), it controls
-  the settings.
+  (`--core` and the dynamic `forge-c` library `apps/xbemu-core` today; libretro
+  is not offered yet), it controls the settings.
 - **emuforge's own interface is the standard.** libretro is a shared adapter on
   it, and no crate here has code for libretro.
 - **One binary for each platform.** How it is started decides the mode, and no
@@ -62,11 +77,12 @@ Set by the project's owner; these outrank convenience.
 - **The core stays pure.** xbemu's features, with emuforge's button mapping, are
   the [base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base)
   of every emuforge core. Anything else (HD textures, frame rate changes,
-  shaders, cheats) is an
+  shaders, cheats, anti-aliasing) is an
   [extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
-  welcome as an optional crate that plugs in, here in `extras/<name>` (with its
-  own workspace and lock file) or elsewhere. Nothing in `crates/` or `apps/`
-  depends on it.
+  welcome as an optional crate that plugs in at the app layer (such as
+  `forge-extra-aa` behind the default `aa` feature in `apps/xbemu` and
+  `apps/xbemu-core`), in `extras/<name>` (with its own workspace and lock
+  file), or elsewhere. Nothing in `crates/` depends on an extra.
 - **One standard build, measured automatically.** No new Cargo feature or
   environment variable may change what the
   [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
@@ -188,8 +204,9 @@ Rules that outlive any one change. Breaking one needs the owner's word.
   to make. Ask the operator for the path to their image; do not search their
   disks for games, and never copy one into the repository
   (`titles/README.md`).
-- The two CPU backends are each other's oracle: a guest-code test runs on both
-  and the results must agree.
+- The three CPU backends (`xb-cpu-kvm`, `xb-cpu-x64`, and `xb-cpu-interp`, both
+  interpreted and AArch64-JIT) are each other's oracle: a guest-code test runs
+  across available backends and the results must agree.
 
 ## Logs
 
@@ -214,6 +231,13 @@ detail goes to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`,
   or was not tried, or the story of how a fix was found. Measurements taken
   while working stay out unless a decision rests on one, and then the
   decision carries it.
+- **Keep `docs/` up to emuforge standards.** Follow the harness's
+  `guides/documentation.md`: update the relevant page in `docs/` in the same
+  commit whenever architecture, hardware, settings, savestates, or performance
+  mechanisms change. Never put game lists, sweep outcomes, or per-title
+  compatibility tables in `docs/` (those belong only in `xbemu-compatibility`).
+  Use no HTML and no em dashes (U+2014), keep links inside `docs/` relative,
+  and verify with `forge-docs check .`.
 - **Before every commit, `tools/check.sh` MUST pass.** It runs what CI runs:
   formatting, clippy, the tests, `cargo deny` and the check of `docs/`. A commit is not made on a subset of
   it. A change to macOS-only code is checked on a Mac too, since Linux does

@@ -19,8 +19,11 @@ Where xbemu is going. `docs/status.md` says where it is.
   ([how](https://github.com/emuforge/harness/blob/main/guides/frontends.md)).
 - A pure core: the base that every emuforge core has.
   [Extras](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras),
-  such as HD textures, shaders and frame rate changes, are optional crates that
-  plug in, here or elsewhere. The plug points for them come after the modes below.
+  such as HD textures, shaders, anti-aliasing and frame rate changes, are
+  optional crates that plug in at the app layer or outside `crates/`.
+  `forge-extra-aa` (FXAA) is already wired into `apps/xbemu` and
+  `apps/xbemu-core`; core plug points for further extras come after the modes
+  below.
 - Builds for every platform the CPU and GPU back ends reach, published from
   GitHub: a pre-release from every commit to `main`, a stable release from
   every version tag.
@@ -30,11 +33,12 @@ Where xbemu is going. `docs/status.md` says where it is.
 1. **Compatibility.** More titles: missing kernel exports first, then what
    each title needs.
 2. **The modes of the one binary.** The standalone app is forge-app's, and so
-   are `--core` and `--control`. Next, `--core` hands its pictures to the front
-   end (the core already shares them on the GPU or through memory), and then
-   come the C API and the shared libretro adapter, which need the live part of
-   the interface (`docs/status.md` says why). All of them use forge's standard
-   wrapping.
+   are `--core` and `--control`, while `apps/xbemu-core` already publishes the
+   dynamic `forge-c` (`emuforge.h`) library. Next, `--core` hands its pictures
+   to the front end (the core already shares them on the GPU or through memory),
+   followed by unifying the modes and supporting the shared libretro adapter
+   (`docs/status.md` says what libretro still needs). All of them use forge's
+   standard wrapping.
 3. **Performance.** First the one
    [standard build](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-standard-build)
    and an automatic measurement of it. Then work where a measurement shows a title

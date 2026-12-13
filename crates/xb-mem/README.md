@@ -6,7 +6,7 @@ Layer L1. Depends on `xb-types`, `log` and (on Unix hosts) `libc`.
 
 | Type | What | Threads |
 |---|---|---|
-| `Ram` | Guest physical RAM: one shared memory object (`memfd_create` on Linux, an unlinked `shm_open` object on macOS) mapped once read-write in the host. A cheap `Clone` handle implementing `xb_types::mem::PhysMem`; exposes the descriptor for CPU backends and a raw pointer for the vendored C. | any |
+| `Ram` | Guest physical RAM: one shared memory object (`memfd_create` on Linux/Android, unlinked `shm_open` on macOS, `CreateFileMappingW` on Windows) mapped once read-write in the host. A cheap `Clone` handle implementing `xb_types::mem::PhysMem`; exposes the descriptor for CPU backends and a raw pointer for `xb-gpu` and `xb-apu`. | any |
 | `AddressSpace` | The guest's page table (one `u32` entry per 4 KiB page of the 4 GiB space), the reverse map from physical page to virtual address, host access by guest virtual address, and the allocators that relocate pages. | guest CPU |
 | `PhysAllocator` | Which RAM pages are in use and which are pinned. | guest CPU |
 | `WriteTracker` | Per-physical-page write tracking with the reference's semantics, over an `Arc<dyn PageProtector>`. | any |
@@ -70,15 +70,14 @@ for a consistent snapshot.
 Allowed, and confined to two places; the crate root has
 `#![deny(unsafe_code)]` and these two modules opt in:
 
-- `src/host/linux.rs`, `src/host/macos.rs`: creating the memory object
-  (`memfd_create`, `shm_open`), `mmap`, `munmap`, `Send`/`Sync` for the
-  mapping.
+- `src/host/linux.rs`, `src/host/macos.rs`, `src/host/windows.rs`: creating
+  the shared memory object (`memfd_create`, `shm_open`, `CreateFileMappingW`),
+  mapping/unmapping, and `Send`/`Sync` for the mapping.
 - `src/ram.rs`: the raw copies into and out of the mapping, and a test
   that maps a second view of the descriptor.
 
 Another host adds a module under `src/host/` exporting the same `SharedMem`
-(Windows: `CreateFileMappingW` / `MapViewOfFile`) and the matching accessor
-on `Ram` next to `Ram::fd`.
+and matching accessor on `Ram` next to `Ram::fd`.
 
 ## Tests
 
