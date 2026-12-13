@@ -1883,13 +1883,11 @@ impl Kernel {
         if let Some(until) = self.spin.until_ns
             && self.now() >= until
         {
-            // The hold ended at its time: clear `spin.eip` so the thread runs
-            // the pass that follows instead of immediately re-walking the
-            // expired proof before executing an instruction, and arm a look
-            // soon after.
+            // The hold ended at its time: keep `spin.eip` so the thread is
+            // caught again as soon as it returns to the loop after its pass,
+            // and arm a look soon after.
             let now_ns = self.now();
             self.spin.until_ns = None;
-            self.spin.eip = 0;
             self.spin.look_due = Some(now_ns + LOOK_AGAIN_NS);
             self.clock_arm();
         }
