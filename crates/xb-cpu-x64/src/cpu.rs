@@ -245,17 +245,17 @@ impl X64Cpu {
             frame: frame.get(),
         })?;
         log::debug!(target: "cpu",
-            "x64 translator: guest memory at host {:#x}{}, {} MiB of RAM, segment base by {}",
-            mem.base(),
-            if mem.base() == 0 { " (zero-base)" } else { "" },
-            ram_size >> 20,
-            if mem.base() == 0 {
-                "none"
-            } else if wrgsbase {
-                "WRGSBASE"
-            } else {
-                "arch_prctl"
-            });
+        "x64 translator: guest memory at host {:#x}{}, {} MiB of RAM, segment base by {}",
+        mem.base(),
+        if mem.base() == 0 { " (zero-base)" } else { "" },
+        ram_size >> 20,
+        if mem.base() == 0 {
+            "none"
+        } else if wrgsbase {
+            "WRGSBASE"
+        } else {
+            "arch_prctl"
+        });
         Ok(Self {
             mem,
             frame,

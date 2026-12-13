@@ -317,10 +317,7 @@ impl Kernel {
                 cpu.set_fault_address(va);
             }
             self.wake.take();
-            let flags = RunFlags {
-                exit_when_interruptible: self.irq_window,
-                defer_x87_save: true,
-            };
+            let flags = RunFlags { exit_when_interruptible: self.irq_window, defer_x87_save: true };
             self.ticker.set_in_guest(true);
             let exit = cpu.run(&mut self.frame, bus, flags);
             self.ticker.set_in_guest(false);

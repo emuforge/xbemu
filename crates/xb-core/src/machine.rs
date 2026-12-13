@@ -270,10 +270,7 @@ struct RegsSlot {
 
 impl RegsSlot {
     fn new() -> Self {
-        Self {
-            seq: AtomicU32::new(0),
-            words: std::array::from_fn(|_| AtomicU32::new(0)),
-        }
+        Self { seq: AtomicU32::new(0), words: std::array::from_fn(|_| AtomicU32::new(0)) }
     }
 
     #[inline]
