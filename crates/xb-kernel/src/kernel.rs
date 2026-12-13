@@ -335,34 +335,25 @@ pub(crate) struct SpinState {
     /// of each pass where no proof can be (DirectSound's look at the APU, at
     /// DISPATCH_LEVEL), and nothing else stops the CPU there.
     pub clock_episode: Option<u64>,
-    /// Consecutive misses, driving exponential backoff so real work is not
-    /// walked on every kick.
+    /// Consecutive misses during [`Self::clock_episode`], driving exponential
+    /// backoff so real work is not walked every 100 us.
     pub miss_streak: u8,
-    /// Per-EIP cooldown for sampled misses (`(eip, streak, until_ns)`), indexed
-    /// by `(eip >> 2) & 31`, so hot non-wait sites are not re-walked hundreds
-    /// of times a second.
-    pub miss_cache: [(u32, u8, u64); 32],
 }
 
 /// How long after a hold on a proof until a time looks that find none are
 /// tried again ([`SpinState::clock_episode`]), in guest nanoseconds.
 const CLOCK_EPISODE_NS: u64 = 10_000_000;
 
-/// Minimum hold duration for a clock proof to start a [`CLOCK_EPISODE_NS`]
-/// look-again episode: very short waits (< 1 ms) cost more to re-prove than
-/// they save.
-const CLOCK_EPISODE_MIN_HOLD_NS: u64 = 1_000_000;
-
 /// How long after a hold that ended at its time the CPU is stopped to look
 /// again ([`SpinState::look_due`]), in guest nanoseconds.
-const LOOK_AGAIN_NS: u64 = 250_000;
+const LOOK_AGAIN_NS: u64 = 100_000;
 
 /// While such looks go on, how long after one that found no proof the next
 /// may be, in guest nanoseconds: a loop that keeps the clock's last reading
 /// in a variable needs a pass of its own before it is proven again, and a
 /// thread that comes back to its loop's start several times a pass would
 /// otherwise be looked at each time (Fuzion Frenzy).
-const MISS_AGAIN_NS: u64 = 250_000;
+const MISS_AGAIN_NS: u64 = 50_000;
 
 /// A wait loop's proof that holds until a reading of the clock, made by a
 /// look: until then the thread does not leave the loop, as its proof says.
@@ -1531,13 +1522,6 @@ impl Kernel {
         if self.spin.look_after.is_some_and(|t| now_ns < t) {
             return false;
         }
-        let miss_slot = ((regs.eip >> 2) as usize) & 31;
-        if sampled && regs.eip != self.spin.eip {
-            let (meip, _, until) = self.spin.miss_cache[miss_slot];
-            if meip == regs.eip && now_ns < until {
-                return false;
-            }
-        }
         self.spin.tsc = tsc().map(|(t, hz)| (t, hz, now_ns));
         let began = census_on().then(std::time::Instant::now);
         let walk = self.look_here(p);
@@ -1546,41 +1530,27 @@ impl Kernel {
             self.spin.census.look_ns += began.elapsed().as_nanos() as u64;
         }
         if let Err(miss) = walk {
-            let transient = matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread);
             let now_ns = self.now();
-            if !transient && sampled && regs.eip != self.spin.eip {
-                let (prev_eip, prev_streak, _) = self.spin.miss_cache[miss_slot];
-                let streak =
-                    if prev_eip == regs.eip { prev_streak.saturating_add(1).min(5) } else { 0 };
-                let cooldown = 500_000u64 << streak;
-                self.spin.miss_cache[miss_slot] = (regs.eip, streak, now_ns + cooldown);
-            }
             if self.spin.clock_episode.is_some_and(|e| now_ns < e) {
                 self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
-                let shift = self.spin.miss_streak.saturating_sub(1).min(4);
+                let shift = self.spin.miss_streak.saturating_sub(1).min(5);
                 let step = LOOK_AGAIN_NS << shift;
                 self.spin.look_after = Some(now_ns + (MISS_AGAIN_NS << shift));
-                if self.spin.miss_streak <= 3 {
+                if self.spin.miss_streak <= 5 {
                     self.spin.look_due = Some(now_ns + step);
                     self.clock_arm();
                 }
-            } else if !transient {
-                self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
+            } else {
+                self.spin.miss_streak = 0;
                 if sampled {
-                    let shift = self.spin.miss_streak.saturating_sub(1).min(4);
-                    self.spin.look_after = Some(now_ns + (250_000u64 << shift));
+                    self.spin.look_after = Some(now_ns + 250_000);
                 }
-            } else if sampled {
-                self.spin.look_after = Some(now_ns + 250_000);
             }
-            if transient {
+            if matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread) {
                 return false;
             }
             self.spin.run_at = None;
             return false;
-        }
-        if self.spin.miss_cache[miss_slot].0 == regs.eip {
-            self.spin.miss_cache[miss_slot] = (0, 0, 0);
         }
         self.spin.miss_streak = 0;
         self.spin.until_ns = None;
@@ -1599,12 +1569,8 @@ impl Kernel {
             if !clock_waits_on() {
                 return false;
             }
-            let target = self.clock_time(clock, until.saturating_add(1));
-            self.spin.until_ns = Some(target);
-            let now_ns = self.now();
-            if target.saturating_sub(now_ns) >= CLOCK_EPISODE_MIN_HOLD_NS {
-                self.spin.clock_episode = Some(now_ns + CLOCK_EPISODE_NS);
-            }
+            self.spin.until_ns = Some(self.clock_time(clock, until.saturating_add(1)));
+            self.spin.clock_episode = Some(self.now() + CLOCK_EPISODE_NS);
         }
         let now = std::time::Instant::now();
         match self.spin.run_at {
@@ -1919,14 +1885,13 @@ impl Kernel {
         {
             // The hold ended at its time: clear `spin.eip` so the thread runs
             // the pass that follows instead of immediately re-walking the
-            // expired proof before executing an instruction.
+            // expired proof before executing an instruction, and arm a look
+            // soon after.
             let now_ns = self.now();
             self.spin.until_ns = None;
             self.spin.eip = 0;
-            if self.spin.clock_episode.is_some_and(|e| now_ns < e) {
-                self.spin.look_due = Some(now_ns + LOOK_AGAIN_NS);
-                self.clock_arm();
-            }
+            self.spin.look_due = Some(now_ns + LOOK_AGAIN_NS);
+            self.clock_arm();
         }
         self.update_time();
         self.clock_tick(p);
