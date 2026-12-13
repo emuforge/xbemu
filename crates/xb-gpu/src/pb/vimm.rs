@@ -215,6 +215,7 @@ pub const fn vimm_element_bytes(fmt: u32) -> u32 {
 ///
 /// Returns `None` if `fmt` is invalid or `bytes` is shorter than the element
 /// size.
+#[inline]
 #[must_use]
 pub fn vimm_element(fmt: u32, bytes: &[u8]) -> Option<[f32; 4]> {
     let need = vimm_element_bytes(fmt) as usize;

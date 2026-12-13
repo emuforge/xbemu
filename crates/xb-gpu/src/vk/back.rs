@@ -2256,6 +2256,7 @@ impl RenderWorker {
         }
     }
 
+    #[inline]
     fn on_draw_inner(&mut self, c: &HleCmdDraw, is_more: bool, more_delta: i32) {
         if !is_more {
             self.more_head = Some(*c);
@@ -3701,6 +3702,15 @@ impl VkBack {
         });
         let interpreters_ok = draw_engine.interpreters_available(&gpl);
         let pipe_async = PipeAsync::new(config.pipe_opts, interpreters_ok, build_fn);
+
+        if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
+            let warm_builder = draw_engine.pipe_builder();
+            let warm_pcache = Arc::clone(&pcache);
+            let warm_compiler = Arc::clone(&compiler);
+            let _ = std::thread::Builder::new().name("hle.uberwarm".to_owned()).spawn(move || {
+                warm_builder.prewarm_uber_spirv(&warm_pcache, warm_compiler.as_ref());
+            });
+        }
 
         let prebuild_progress = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
         if pipe_async.is_prebuild() {

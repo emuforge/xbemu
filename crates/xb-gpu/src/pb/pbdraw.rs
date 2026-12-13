@@ -1253,6 +1253,17 @@ struct RecopiedEntry {
     swap: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct TexStageCache {
+    valid: bool,
+    stamp: u64,
+    gen_key: u64,
+    binds: u64,
+    swaps: u64,
+    regs: [u32; 6],
+    res: StageTex,
+}
+
 /// NV2A Kelvin push-buffer decoder and command-stream emitter.
 pub struct PbDraw {
     shared: Arc<PbDrawShared>,
@@ -1352,6 +1363,8 @@ pub struct PbDraw {
     tex: Box<[PbTex; TEX_SLOTS]>,
     tex_count: usize,
     tex_use_seq: u64,
+    tex_cache_gen: u64,
+    tex_stage_cache: [TexStageCache; HLE_TSS_STAGES],
     pass: u32,
     native_keys: Vec<NativeKey>,
     recopied: Vec<RecopiedEntry>,
@@ -1983,6 +1996,8 @@ impl PbDraw {
             tex: Box::new([PbTex::default(); TEX_SLOTS]),
             tex_count: 0,
             tex_use_seq: 0,
+            tex_cache_gen: 0,
+            tex_stage_cache: [TexStageCache::default(); HLE_TSS_STAGES],
             pass: 1,
             native_keys: Vec::new(),
             recopied: Vec::new(),
@@ -2083,6 +2098,7 @@ impl PbDraw {
         io.barrier.clear_stale(io.barrier_host);
         self.coh.clear();
         self.objs.clear();
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         self.rt_cache_valid = false;
         self.vbind_cache_valid = false;
         self.binds = 0;
@@ -2190,6 +2206,7 @@ impl PbDraw {
         self.restored_until = 0;
         self.vb_recopied.fill(RecopiedEntry::default());
         self.objs.clear();
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         self.binds = 0;
         self.wseq = 0;
         self.zr.clear();
@@ -2886,6 +2903,7 @@ impl PbDraw {
     fn free_object_at(&mut self, idx: usize, io: &mut PbDrawIo<'_>) {
         self.rt_cache_valid = false;
         let obj = self.objs.swap_remove(idx);
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         if self.bound_rt == obj.id {
             self.bound_rt = 0;
         }
@@ -3086,6 +3104,7 @@ impl PbDraw {
             rows_anew: false,
         };
         self.objs.push(obj);
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         self.rt_cache_valid = false;
         self.shared.nobjs.store(self.objs.len() as u32, Ordering::Relaxed);
         self.objs.len() - 1
@@ -3693,6 +3712,7 @@ impl PbDraw {
     }
 
     fn grow_target(&mut self, idx: usize, th: u32, io: &mut PbDrawIo<'_>) -> Option<usize> {
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         let o = self.objs[idx];
         if o.id == self.bound_rt
             || o.owner
@@ -5948,6 +5968,7 @@ impl PbDraw {
     }
 
     fn tex_evict(&mut self, io: &mut PbDrawIo<'_>) {
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         if self.tex_count < TEX_MAX {
             return;
         }
@@ -6234,8 +6255,53 @@ impl PbDraw {
         let ctl1 = self.reg(base + 0x10);
         let filt = self.reg(base + 0x14);
         let rect_reg = self.reg(base + 0x1C);
-        let pa = off & 0x0FFF_FFFF;
         let code = (fmt >> 8) & 0x7F;
+        let regs = [ctl0, off, fmt, ctl1, filt, rect_reg];
+        let stamp = (u64::from(self.pass) << 32) | u64::from(io.barrier.host_marks());
+        if code != XFMT_P8 {
+            let c = self.tex_stage_cache[s];
+            if c.valid
+                && c.stamp == stamp
+                && c.gen_key == self.tex_cache_gen
+                && c.binds == self.binds
+                && c.swaps == self.swaps
+                && c.regs == regs
+            {
+                return c.res;
+            }
+        }
+        let res = self.tex_stage_uncached(s, off, fmt, ctl1, filt, rect_reg, code, io);
+        if code != XFMT_P8 && res.id != 0 {
+            self.tex_stage_cache[s] = TexStageCache {
+                valid: true,
+                stamp: (u64::from(self.pass) << 32) | u64::from(io.barrier.host_marks()),
+                gen_key: self.tex_cache_gen,
+                binds: self.binds,
+                swaps: self.swaps,
+                regs,
+                res,
+            };
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pre-loaded stage registers avoid redundant shadow-register reads"
+    )]
+    fn tex_stage_uncached(
+        &mut self,
+        s: usize,
+        off: u32,
+        fmt: u32,
+        ctl1: u32,
+        filt: u32,
+        rect_reg: u32,
+        code: u32,
+        io: &mut PbDrawIo<'_>,
+    ) -> StageTex {
+        let base = 0x1B00u32 + 64 * (s as u32);
+        let pa = off & 0x0FFF_FFFF;
         let fi = fmt_info(code);
         let linear = fi.is_some_and(|f| (f.flags & FMT_FLAG_LIN) != 0);
         let tex_rect = if linear { rect_reg } else { 0 };

@@ -1414,6 +1414,23 @@ impl DrawPipeBuilder {
         pipe
     }
 
+    /// Pre-compiles the common uber-shader vertex and fragment SPIR-V variants
+    /// into `pcache` so hybrid stand-in pipelines avoid first-use GLSL
+    /// compilation stalls on the render thread.
+    pub fn prewarm_uber_spirv(&self, pcache: &PipelineCache, compiler: &dyn GlslCompiler) {
+        let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
+        for fixed_function in [false, true] {
+            let src = uber_gen_vs(&UberVsCfg { set: self.uber_set_index, fixed_function, opts });
+            let _ = pcache.compile_cached(compiler, HleShaderStage::Vertex, &src);
+        }
+        for depth in [0u32, 1u32] {
+            for full in [false, true] {
+                let src = uber_gen_fs(&UberFsCfg { set: self.uber_set_index, depth, full, opts });
+                let _ = pcache.compile_cached(compiler, HleShaderStage::Fragment, &src);
+            }
+        }
+    }
+
     /// Destroys all descriptor set layouts and pipeline layouts owned by this
     /// builder.
     ///
@@ -5839,6 +5856,7 @@ impl DrawEngine {
         slot
     }
 
+    #[inline]
     fn resolve_stage(
         &mut self,
         ctx: &mut DrawExecCtx<'_>,

@@ -940,6 +940,7 @@ impl CmdProducer {
     /// Draw and draw-more records wake lazily (only once queued bytes reach
     /// the batch threshold) so the render thread batches draws; every other
     /// command wakes immediately.
+    #[inline]
     pub fn commit(&mut self) {
         self.publish();
         if matches!(self.last_op, HleOp::Draw | HleOp::DrawMore) {
