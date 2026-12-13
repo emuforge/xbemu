@@ -341,6 +341,10 @@ impl Cpu for MachineCpu {
         exit
     }
 
+    fn flush_fpu(&mut self, ctx: &mut Context) {
+        self.inner.flush_fpu(ctx);
+    }
+
     fn kicker(&self) -> Kicker {
         self.inner.kicker()
     }

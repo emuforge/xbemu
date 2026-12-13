@@ -46,6 +46,9 @@ pub(crate) struct Stubs {
     pub(crate) lookup: u64,
     /// Where a return lands when it pops the bottom of the shadow stack.
     pub(crate) ret_reset: u64,
+    /// Pops a matched shadow return entry (`ret 8`) when re-entering after a
+    /// kernel call that returned directly to the guest call's next address.
+    pub(crate) ret8: u64,
     /// Inline helper called by translated `RDTSC`: reads `bus.tsc()` without
     /// leaving translated code or splitting the basic block.
     pub(crate) rdtsc: u64,
@@ -78,6 +81,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
     let mut dispatch = a.create_label();
     let mut lookup = a.create_label();
     let mut ret_reset = a.create_label();
+    let mut ret8 = a.create_label();
     let mut rdtsc = a.create_label();
     let mut set_gs = a.create_label();
     let mut hit0 = a.create_label();
@@ -97,7 +101,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.mov(r15, rdi)?;
         a.mov(qword_ptr(f(Frame::HOST_RSP)), rsp)?;
         a.stmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
-        a.mov(rsp, qword_ptr(f(Frame::SHADOW_TOP)))?;
+        a.mov(rsp, qword_ptr(f(Frame::SHADOW_RSP)))?;
         a.mov(r8, qword_ptr(f(Frame::MEM_BASE)))?;
         a.mov(rax, qword_ptr(f(Frame::FX_PTR)))?;
         // The x87 and MMX registers stay the guest's across exits (host code
@@ -130,6 +134,12 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.set_label(&mut ret_reset)?;
         a.mov(rsp, qword_ptr(f(Frame::SHADOW_TOP)))?;
         a.jmp(dispatch)?;
+
+        // ret8: pop one matched return prediction from the shadow stack and
+        // hardware RSB (kernel call returned directly to the guest CALL's
+        // next address).
+        a.set_label(&mut ret8)?;
+        a.ret_1(8i32)?;
 
         // fault: the handler redirected a faulting instruction here with
         // every register as it was.
@@ -242,6 +252,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.ldmxcsr(dword_ptr(f(Frame::HOST_MXCSR)))?;
         a.set_label(&mut exit_mx_done)?;
         a.cld()?;
+        a.mov(qword_ptr(f(Frame::SHADOW_RSP)), rsp)?;
         a.mov(rsp, qword_ptr(f(Frame::HOST_RSP)))?;
         for r in callee.into_iter().rev() {
             a.pop(r)?;
@@ -262,6 +273,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         dispatch: ip(&dispatch)?,
         lookup: ip(&lookup)?,
         ret_reset: ip(&ret_reset)?,
+        ret8: ip(&ret8)?,
         rdtsc: ip(&rdtsc)?,
         set_gs: ip(&set_gs)?,
     };

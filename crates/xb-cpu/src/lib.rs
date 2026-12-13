@@ -206,6 +206,11 @@ pub struct RunFlags {
     /// (at once if it already has). Set when an interrupt is pending but the
     /// guest had them disabled.
     pub exit_when_interruptible: bool,
+    /// Caller will invoke [`Cpu::flush_fpu`] before inspecting or replacing
+    /// `ctx.fx` (thread switch, savestate, or leaving the run loop). Backends
+    /// that keep x87/MMX state live in host registers across exits can skip
+    /// saving it on return until flushed.
+    pub defer_x87_save: bool,
 }
 
 /// Makes a running [`Cpu`] return [`Exit::Kicked`] at the next instruction
@@ -268,8 +273,13 @@ pub trait Cpu: Mapper + Send {
     fn name(&self) -> &'static str;
 
     /// Runs guest code from `ctx` until something needs the host. On return
-    /// `ctx` holds the guest's state.
+    /// `ctx` holds the guest's state (except deferred x87/MMX state when
+    /// [`RunFlags::defer_x87_save`] is set, which [`Cpu::flush_fpu`] writes).
     fn run(&mut self, ctx: &mut Context, bus: &mut dyn Bus, flags: RunFlags) -> Exit;
+
+    /// Flushes any deferred x87/MMX state into `ctx.fx` and signals that
+    /// `ctx` may be saved or replaced by another thread's context.
+    fn flush_fpu(&mut self, _ctx: &mut Context) {}
 
     /// A handle that stops a running `run` from another thread.
     fn kicker(&self) -> Kicker;

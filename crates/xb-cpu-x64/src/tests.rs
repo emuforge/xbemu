@@ -414,7 +414,7 @@ fn cli_sti_and_popfd_track_if_and_exit_when_interruptible() {
     });
     s.load(&mut cpu, ram.bytes());
     let mut ctx = s.context();
-    let wait = RunFlags { exit_when_interruptible: true };
+    let wait = RunFlags { exit_when_interruptible: true, ..RunFlags::default() };
     // Already interruptible: at once, nothing run.
     assert_eq!(cpu.run(&mut ctx, &mut NoBus, wait), Exit::Kicked);
     assert_eq!(ctx.regs.eip, t::CODE);

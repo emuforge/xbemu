@@ -1357,7 +1357,17 @@ impl Kernel {
 
     /// One entry from the CPU: the event, then what the way back to the
     /// guest looks at (completed I/O, interrupt lines, the scheduler).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn entry(&mut self, p: &mut dyn Platform, exit: Exit) {
+        self.entry_with(p, exit, None);
+    }
+
+    pub(crate) fn entry_with(
+        &mut self,
+        p: &mut dyn Platform,
+        exit: Exit,
+        cpu: Option<&mut dyn xb_cpu::Cpu>,
+    ) {
         self.stats.entries += 1;
         // The census's kick is no reason to look for a wait, nor for the
         // clock to leave its tick out: with it, the kernel does as without.
@@ -1409,12 +1419,16 @@ impl Kernel {
             Exit::Fatal(text) => self.request_stop(format!("cpu: {text}")),
         }
 
-        self.exit_tail(p);
+        self.exit_tail_with(p, cpu);
     }
 
     /// What follows every exit and every wait: completed I/O, interrupts and
     /// the scheduler.
-    pub(crate) fn exit_tail(&mut self, p: &mut dyn Platform) {
+    pub(crate) fn exit_tail_with(
+        &mut self,
+        p: &mut dyn Platform,
+        cpu: Option<&mut dyn xb_cpu::Cpu>,
+    ) {
         // Disc reads done meanwhile complete, and asserted lines are
         // delivered, on the way back to the guest. Not while the thread has
         // just begun a wait: a read completing now would wake it through its
@@ -1439,6 +1453,9 @@ impl Kernel {
             && self.stop.is_none()
             && (self.sched.force_switch || !(running && irql >= 2))
         {
+            if let Some(cpu) = cpu {
+                cpu.flush_fpu(&mut self.frame);
+            }
             self.schedule(p);
         }
         self.stats_tick();
@@ -1833,7 +1850,16 @@ impl Kernel {
     /// the CPU at once, Halo's file reader, which retries a failed read
     /// after a yield, ran sixty thousand times a second against the main
     /// thread's wait for the vertical blank.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn spin_wait(&mut self, p: &mut dyn Platform) {
+        self.spin_wait_with(p, None);
+    }
+
+    pub(crate) fn spin_wait_with(
+        &mut self,
+        p: &mut dyn Platform,
+        cpu: Option<&mut dyn xb_cpu::Cpu>,
+    ) {
         self.stats.entries += 1;
         self.stats.spin_waits += 1;
         self.ticker.refreshed();
@@ -1874,7 +1900,7 @@ impl Kernel {
         self.io_take_timing();
         self.frame_release();
         self.frame_take();
-        self.exit_tail(p);
+        self.exit_tail_with(p, cpu);
     }
 
     /// The per-second statistics line, at DEBUG.

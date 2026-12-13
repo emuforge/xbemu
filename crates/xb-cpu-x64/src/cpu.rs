@@ -131,6 +131,11 @@ pub struct X64Cpu {
     /// still this translator's, the x87 and MMX registers are not loaded
     /// again.
     fx_x87: [u8; X87_LEN],
+    /// Hardware x87/MMX registers hold live guest state not yet flushed to
+    /// `Context::fx` (`RunFlags::defer_x87_save`).
+    fpu_live: bool,
+    /// Translation cache generation the current `Frame::shadow_rsp` belongs to.
+    shadow_gen: u64,
 }
 
 /// The x87 part of an `FXSAVE` image: the control, status and tag words,
@@ -143,6 +148,11 @@ thread_local! {
     /// The translator whose guest's x87 and MMX registers this thread's
     /// processor holds, by [`X64Cpu::id`]; 0 for none.
     static FPU_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The host `GS` base last installed on this thread (`usize::MAX`: unset).
+    /// Linux x86-64 userspace leaves `GS` unused, so avoiding redundant
+    /// `WRGSBASE` / `arch_prctl` on every `run` saves a serializing instruction
+    /// per kernel call.
+    static GS_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// A number for each translator ([`FPU_OWNER`]).
@@ -200,6 +210,7 @@ impl X64Cpu {
             (top as *mut u64).add(1).write(0);
             let f = &mut *frame.get();
             f.shadow_top = top as u64;
+            f.shadow_rsp = top as u64;
             f.mem_base = mem.base() as u64;
         }
         let slot = host::register_cpu(&CpuRegistration {
@@ -236,6 +247,8 @@ impl X64Cpu {
             sites: Sites::default(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             fx_x87: [0; X87_LEN],
+            fpu_live: false,
+            shadow_gen: 0,
         })
     }
 
@@ -1036,14 +1049,18 @@ impl Cpu for X64Cpu {
             return Exit::Kicked;
         }
         host::ensure_signal_stack();
-        if self.wrgsbase {
-            let set_gs = self.cache.stubs().set_gs;
-            // SAFETY: `set_gs` is the two-instruction WRGSBASE stub assembled
-            // for System V calling convention when `self.wrgsbase` is true.
-            let set_gs: extern "sysv64" fn(u64) = unsafe { std::mem::transmute(set_gs) };
-            set_gs(self.mem.base() as u64);
-        } else if let Err(e) = host::set_guest_segment_base(self.mem.base()) {
-            return Exit::Fatal(format!("x64: {e}"));
+        let mem_base = self.mem.base();
+        if GS_BASE.get() != mem_base {
+            if self.wrgsbase {
+                let set_gs = self.cache.stubs().set_gs;
+                // SAFETY: `set_gs` is the two-instruction WRGSBASE stub assembled
+                // for System V calling convention when `self.wrgsbase` is true.
+                let set_gs: extern "sysv64" fn(u64) = unsafe { std::mem::transmute(set_gs) };
+                set_gs(mem_base as u64);
+            } else if let Err(e) = host::set_guest_segment_base(mem_base) {
+                return Exit::Fatal(format!("x64: {e}"));
+            }
+            GS_BASE.set(mem_base);
         }
         // FXRSTOR faults on MXCSR bits the host does not have.
         let mxcsr = u32::from_le_bytes([ctx.fx.0[24], ctx.fx.0[25], ctx.fx.0[26], ctx.fx.0[27]]);
@@ -1068,15 +1085,54 @@ impl Cpu for X64Cpu {
         // The processor's x87 and MMX registers are the guest's when this
         // translator left them there and nothing gave the context others
         // since (a thread switch, a savestate, a new thread).
-        let warm = FPU_OWNER.get() == self.id && x87_of(&ctx.fx.0) == self.fx_x87;
+        let warm = if self.fpu_live && FPU_OWNER.get() == self.id {
+            true
+        } else {
+            self.fpu_live = false;
+            FPU_OWNER.get() == self.id && x87_of(&ctx.fx.0) == self.fx_x87
+        };
         self.f().fx_load = u32::from(!warm);
+        if !warm {
+            // A different FPU context was loaded (thread switch or state load):
+            // drop the previous thread's return predictions.
+            let f = self.f();
+            f.shadow_rsp = f.shadow_top;
+        }
         self.pending_write = None;
         self.spurious = (0, 0, 0);
         let enter = self.cache.stubs().enter;
         // SAFETY: `enter` is the address of the enter stub, which follows
         // the System V calling convention for this signature.
         let enter: extern "sysv64" fn(*mut Frame) = unsafe { std::mem::transmute(enter) };
-        let mut next = Next::Lookup;
+        let mut next = {
+            let gen_now = self.cache.generation();
+            let trap = self.trap;
+            let has_pending = self.sites.has_pending();
+            let ret8 = self.cache.stubs().ret8;
+            let gen_changed = gen_now != self.shadow_gen;
+            let use_ret8 = {
+                let f = self.f();
+                if gen_changed
+                    || f.shadow_rsp > f.shadow_top
+                    || f.shadow_top - f.shadow_rsp > (1 << 20)
+                {
+                    f.shadow_rsp = f.shadow_top;
+                }
+                let eip = f.eip;
+                let in_trap = eip >= trap.0 && eip < trap.1;
+                !in_trap
+                    && !has_pending
+                    && f.shadow_rsp < f.shadow_top
+                    && f.shadow_rsp & 7 == 0
+                    // SAFETY: `shadow_rsp` is strictly below `shadow_top` and
+                    // above the guard page (depth <= 1 MiB inside the 2 MiB
+                    // `ShadowStack`), so `[shadow_rsp + 8]` holds the negated guest
+                    // return address pushed by the matching `CALL`.
+                    && unsafe { *(f.shadow_rsp as *const u32).add(2) } == 0u32.wrapping_sub(eip)
+            };
+            self.shadow_gen = gen_now;
+            if use_ret8 { Next::At(ret8) } else { Next::Lookup }
+        };
         let exit = loop {
             let code = match next {
                 Next::Leave(exit) => break exit,
@@ -1095,6 +1151,12 @@ impl Cpu for X64Cpu {
                     }
                 }
             };
+            let gen_now = self.cache.generation();
+            if gen_now != self.shadow_gen {
+                let f = self.f();
+                f.shadow_rsp = f.shadow_top;
+                self.shadow_gen = gen_now;
+            }
             self.f().next_code = code;
             self.enters += 1;
             // Translated code runs with the guest's registers, on its own
@@ -1133,9 +1195,18 @@ impl Cpu for X64Cpu {
             };
         };
         if self.f().fx_load == 0 {
-            // Translated code ran: the x87 and MMX registers go to the
-            // context (the stubs wrote the rest), and stay in the processor.
-            self.save_x87(&mut ctx.fx.0);
+            if flags.defer_x87_save {
+                // Translated code ran and the caller will call `flush_fpu`
+                // before inspecting or replacing `ctx.fx`: leave x87/MMX live
+                // in the processor.
+                self.fpu_live = true;
+                FPU_OWNER.set(self.id);
+            } else {
+                // Translated code ran: the x87 and MMX registers go to the
+                // context (the stubs wrote the rest), and stay in the processor.
+                self.save_x87(&mut ctx.fx.0);
+                self.fpu_live = false;
+            }
         }
         let f = self.f();
         for (d, s) in ctx.regs.gpr.iter_mut().zip(f.gregs) {
@@ -1144,6 +1215,15 @@ impl Cpu for X64Cpu {
         ctx.regs.eip = f.eip;
         ctx.regs.eflags = (f.eflags as u32 & GUEST_FLAGS) | xb_cpu::eflags::FIXED | f.vif | f.vac;
         exit
+    }
+
+    fn flush_fpu(&mut self, ctx: &mut Context) {
+        if self.fpu_live {
+            self.save_x87(&mut ctx.fx.0);
+            self.fpu_live = false;
+        }
+        let f = self.f();
+        f.shadow_rsp = f.shadow_top;
     }
 
     fn kicker(&self) -> Kicker {

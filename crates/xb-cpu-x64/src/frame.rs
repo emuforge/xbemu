@@ -64,6 +64,9 @@ pub(crate) struct Frame {
     pub(crate) host_rsp: u64,
     /// The stack pointer of an empty shadow stack.
     pub(crate) shadow_top: u64,
+    /// Current shadow stack pointer, preserved across exits while the same
+    /// thread and code generation continue.
+    pub(crate) shadow_rsp: u64,
     /// Host address the enter stub jumps to.
     pub(crate) next_code: u64,
     /// The running context's FXSAVE image.
@@ -102,6 +105,7 @@ impl Frame {
     pub(crate) const FX_LOAD: i64 = offset_of!(Frame, fx_load) as i64;
     pub(crate) const HOST_RSP: i64 = offset_of!(Frame, host_rsp) as i64;
     pub(crate) const SHADOW_TOP: i64 = offset_of!(Frame, shadow_top) as i64;
+    pub(crate) const SHADOW_RSP: i64 = offset_of!(Frame, shadow_rsp) as i64;
     pub(crate) const NEXT_CODE: i64 = offset_of!(Frame, next_code) as i64;
     pub(crate) const FX_PTR: i64 = offset_of!(Frame, fx_ptr) as i64;
     pub(crate) const FS_BASE: i64 = offset_of!(Frame, fs_base) as i64;

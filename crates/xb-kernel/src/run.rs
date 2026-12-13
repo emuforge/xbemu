@@ -268,6 +268,7 @@ impl Kernel {
         self.ticker.set_running(true);
         self.update_time();
         let outcome = self.run_loop(cpu, bus, platform);
+        cpu.flush_fpu(&mut self.frame);
         self.ticker.set_running(false);
         self.clock.pause_begin();
         self.wake.set_kicker(None);
@@ -289,6 +290,7 @@ impl Kernel {
                 return RunOutcome::Paused;
             }
             if self.stop.is_none() && self.sched.picking {
+                cpu.flush_fpu(&mut self.frame);
                 self.pick(platform); // the idle scheduler, after a pause
                 if self.sched.picking && self.stop.is_none() {
                     continue; // a request ended its wait
@@ -308,18 +310,21 @@ impl Kernel {
                 self.gm.flush(cpu);
             }
             if self.in_wait_loop(platform, &mut || cpu.guest_tsc(bus)) {
-                self.spin_wait(platform);
+                self.spin_wait_with(platform, Some(cpu));
                 continue;
             }
             if let Some(va) = self.paging.fault_address.take() {
                 cpu.set_fault_address(va);
             }
             self.wake.take();
-            let flags = RunFlags { exit_when_interruptible: self.irq_window };
+            let flags = RunFlags {
+                exit_when_interruptible: self.irq_window,
+                defer_x87_save: true,
+            };
             self.ticker.set_in_guest(true);
             let exit = cpu.run(&mut self.frame, bus, flags);
             self.ticker.set_in_guest(false);
-            self.entry(platform, exit);
+            self.entry_with(platform, exit, Some(cpu));
         }
     }
 

@@ -852,7 +852,7 @@ fn kick_before_run(h: &mut Harness<'_>) -> Result<Outcome, String> {
 }
 
 fn interruptible(h: &mut Harness<'_>) -> Result<Outcome, String> {
-    let flags = RunFlags { exit_when_interruptible: true };
+    let flags = RunFlags { exit_when_interruptible: true, ..RunFlags::default() };
     h.load(snippets::STI);
     let mut ctx = h.context();
     let exit = h.run_with(&mut ctx, flags);
