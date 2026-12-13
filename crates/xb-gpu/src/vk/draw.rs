@@ -1415,18 +1415,68 @@ impl DrawPipeBuilder {
     }
 
     /// Pre-compiles the common uber-shader vertex and fragment SPIR-V variants
-    /// into `pcache` so hybrid stand-in pipelines avoid first-use GLSL
-    /// compilation stalls on the render thread.
-    pub fn prewarm_uber_spirv(&self, pcache: &PipelineCache, compiler: &dyn GlslCompiler) {
+    /// into `pcache`, and when GPL + dynamic rendering are active also
+    /// pre-compiles their Vulkan driver GPL shader libraries so first-use
+    /// hybrid draws link without driver compilation stalls on the render
+    /// thread.
+    pub fn prewarm_uber(&self, env: &PipeBuildEnv<'_>, stop: &std::sync::atomic::AtomicBool) {
         let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
         for fixed_function in [false, true] {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let src = uber_gen_vs(&UberVsCfg { set: self.uber_set_index, fixed_function, opts });
-            let _ = pcache.compile_cached(compiler, HleShaderStage::Vertex, &src);
+            let _ = env.pcache.compile_cached(env.compiler, HleShaderStage::Vertex, &src);
         }
         for depth in [0u32, 1u32] {
             for full in [false, true] {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let src = uber_gen_fs(&UberFsCfg { set: self.uber_set_index, depth, full, opts });
-                let _ = pcache.compile_cached(compiler, HleShaderStage::Fragment, &src);
+                let _ = env.pcache.compile_cached(env.compiler, HleShaderStage::Fragment, &src);
+            }
+        }
+        let Some(gpl) = env.gpl else {
+            return;
+        };
+        if !gpl.is_enabled() || !self.dev.caps().dyn_render {
+            return;
+        }
+        // Build the 4 VS (fixed_fn x zclamp) and 4 FS (depth x full) GPL shader
+        // libraries once in the background, destroying the temporary dummy
+        // linked pipelines while keeping the cached GPL library parts live.
+        let mut dummy = PipeKey {
+            color_fmt: vk::Format::B8G8R8A8_UNORM,
+            depth_fmt: vk::Format::D24_UNORM_S8_UINT,
+            has_stencil: true,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            color_write_mask: 0xF,
+            use_vsh: true,
+            use_psh: true,
+            ..PipeKey::default()
+        };
+        let d = self.dev.device();
+        let variants = [
+            (false, false, 0u32, false),
+            (false, true, 0u32, true),
+            (true, false, 1u32, false),
+            (true, true, 1u32, true),
+        ];
+        for (fixed_fn_vs, zclamp, fs_depth, fs_full) in variants {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            dummy.use_vsh = !fixed_fn_vs;
+            dummy.vsh_key.zclamp = u8::from(zclamp);
+            dummy.ff_vs.zclamp = u8::from(zclamp);
+            let p = self.build_uber(env, &dummy, fixed_fn_vs, fs_depth, fs_full);
+            if p != vk::Pipeline::null() {
+                // SAFETY: Temporary dummy pipeline was never submitted to any
+                // command buffer; its GPL library parts remain cached in `gpl`.
+                unsafe {
+                    d.destroy_pipeline(p, None);
+                }
             }
         }
     }
@@ -2454,6 +2504,11 @@ pub struct DrawEngine {
     fb_pooled: bool,
     fb_last: FbLast,
     active_zeq: u8,
+    ahead_st: HleCmdState,
+    ahead_st_valid: bool,
+    ahead_fut: HleCmdState,
+    ahead_fut_valid: bool,
+    need_ahead: bool,
 }
 
 impl DrawEngine {
@@ -2722,6 +2777,11 @@ impl DrawEngine {
             fb_pooled,
             fb_last: FbLast::default(),
             active_zeq: 0,
+            ahead_st: HleCmdState::default(),
+            ahead_st_valid: false,
+            ahead_fut: HleCmdState::default(),
+            ahead_fut_valid: false,
+            need_ahead: false,
         };
 
         // Seed slot 0 with fallback white views and default sampler.
@@ -3806,6 +3866,117 @@ impl DrawEngine {
         self.more_reset();
     }
 
+    /// Consumes and returns whether the last draw encountered an unseen
+    /// pipeline and requests a command-ring lookahead scan.
+    #[inline]
+    pub fn take_need_ahead(&mut self) -> bool {
+        std::mem::take(&mut self.need_ahead)
+    }
+
+    /// Saves live render state and switches to lookahead shadow state.
+    pub fn ahead_begin(&mut self, resume: bool) {
+        self.ahead_st = self.state;
+        self.ahead_st_valid = self.st_valid;
+        if resume {
+            self.state = self.ahead_fut;
+            self.st_valid = self.ahead_fut_valid;
+        }
+    }
+
+    /// Saves lookahead shadow state for resumption and restores live state.
+    pub fn ahead_end(&mut self) {
+        self.ahead_fut = self.state;
+        self.ahead_fut_valid = self.st_valid;
+        self.state = self.ahead_st;
+        self.st_valid = self.ahead_st_valid;
+    }
+
+    /// Dry-runs a future draw during command-ring lookahead, queuing any
+    /// unseen specialized pipeline onto `pipe_async` without recording Vulkan
+    /// commands or mutating live draw state.
+    pub fn dry_draw(
+        &mut self,
+        surf_pool: &SurfPool,
+        pipe_async: &mut PipeAsync,
+        draw: &HleCmdDraw,
+        targets: (u32, u32),
+    ) -> bool {
+        let (rt_id, ds_id) = targets;
+        if draw.count == 0 || !self.st_valid {
+            return false;
+        }
+        let rt_surf = surf_pool.get_surf(rt_id);
+        let ds_surf = surf_pool.get_surf(ds_id);
+        if rt_surf.is_none() && ds_surf.is_none() {
+            return false;
+        }
+        let (rt_fmt, rt_scale) = match rt_surf {
+            Some(s) => (s.vk_fmt, s.scale.max(1)),
+            None => match ds_surf {
+                Some(ds) => (vk::Format::UNDEFINED, ds.scale.max(1)),
+                None => (vk::Format::UNDEFINED, 1u32),
+            },
+        };
+        let (ds_fmt, has_stencil, ds_xfmt) = ds_surf
+            .map_or((vk::Format::UNDEFINED, false, 0u32), |s| {
+                (s.vk_fmt, s.aspect.contains(vk::ImageAspectFlags::STENCIL), s.desc.xfmt)
+            });
+
+        let prog = draw.vsh != 0;
+        let decl = if draw.nbind != 0 {
+            let Ok(d) = self.builder.decl_attrs(draw, prog) else {
+                return false;
+            };
+            d
+        } else {
+            DeclAttrs::default()
+        };
+        let mut tex_words = [0u32; 4];
+        for s in 0..HLE_TSS_STAGES {
+            let tid = draw.tex[s];
+            if tid != 0
+                && (surf_pool.get_tex(tid).is_some()
+                    || Self::tex_surface(surf_pool, tid, rt_id).is_some())
+            {
+                tex_words[s] = 1;
+            }
+        }
+        let (topology, _) = resolve_topology(draw.prim, self.dev.quirks());
+        let built = self.build_draw_state(
+            surf_pool,
+            draw,
+            (rt_id, rt_fmt, rt_scale, ds_id, ds_fmt, has_stencil, ds_xfmt),
+            topology,
+            &tex_words,
+            (decl.in_mask, decl.int_mask, decl.cmp_mask, decl.w1_mask),
+        );
+        let mut key_buf = [0u8; 640];
+        let key_slice = built.pipe_key.serialize_into(&mut key_buf);
+        let key_hash = xxh64(key_slice, 0x5842_504B);
+
+        if self.pipelines.contains_key(&key_hash)
+            || self.pending_async.contains_key(&key_hash)
+            || self.failed_pipes.contains(&key_hash)
+        {
+            return false;
+        }
+        let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
+        let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+        if pipe_async.queue(PipeJob {
+            hash: key_hash,
+            key_bytes: key_slice.to_vec(),
+            vsh_hash: draw.vsh,
+            vsh_tokens,
+        }) {
+            self.pending_async.insert(key_hash, vsh_tag);
+            if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
+                *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Records a draw call into the currently open render pass on `cmd`.
     ///
     /// # Safety
@@ -4116,6 +4287,7 @@ impl DrawEngine {
                                         vsh_tokens,
                                     }) {
                                         e.insert(vsh_tag);
+                                        self.need_ahead = true;
                                         return;
                                     }
                                 } else {
@@ -4181,6 +4353,7 @@ impl DrawEngine {
                                 {
                                     self.pending_async.insert(key_hash, vsh_tag);
                                     *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+                                    self.need_ahead = true;
                                 }
                                 ctx.pcache.record_recipe(PipelineRecipe {
                                     key_hash,
@@ -4191,6 +4364,7 @@ impl DrawEngine {
                                 using_uber = true;
                                 up
                             } else {
+                                self.need_ahead = true;
                                 let (res, p) = self.builder.build_specialized(
                                     &env,
                                     &key_bytes,

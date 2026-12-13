@@ -1170,9 +1170,25 @@ impl CmdConsumer {
     /// command without consuming them.
     #[must_use]
     pub fn ahead_iter(&self) -> AheadIter<'_> {
+        let (pos, head) = self.ahead_range();
+        AheadIter { shared: &self.shared, pos, head }
+    }
+
+    /// Returns `(start, head)` ring sequence positions for published commands
+    /// strictly after the current front command.
+    #[must_use]
+    pub fn ahead_range(&self) -> (u32, u32) {
         let head = self.shared.head.0.load(Ordering::Acquire);
         let tail = self.shared.tail.0.load(Ordering::Relaxed);
-        let pos = if tail != head { tail.wrapping_add(1) } else { tail };
+        let start = if tail != head { tail.wrapping_add(1) } else { tail };
+        (start, head)
+    }
+
+    /// Iterates over published commands from ring position `pos` up to `head`
+    /// without consuming them. Caller must ensure `pos` lies within the
+    /// range returned by [`Self::ahead_range`].
+    #[must_use]
+    pub fn ahead_iter_from(&self, pos: u32, head: u32) -> AheadIter<'_> {
         AheadIter { shared: &self.shared, pos, head }
     }
 
@@ -1418,6 +1434,15 @@ pub struct AheadIter<'a> {
     shared: &'a CmdRingShared,
     pos: u32,
     head: u32,
+}
+
+impl AheadIter<'_> {
+    /// Current ring sequence position of the iterator.
+    #[inline]
+    #[must_use]
+    pub const fn pos(&self) -> u32 {
+        self.pos
+    }
 }
 
 impl<'a> Iterator for AheadIter<'a> {

@@ -520,6 +520,14 @@ const HLE_PEND_NS: u64 = 1_000_000;
 /// Maximum number of kicks coalesced into a single submission.
 const HLE_PEND_MAX: u32 = 16;
 
+#[derive(Default)]
+struct AheadCursor {
+    valid: bool,
+    at: u32,
+    rt: u32,
+    ds: u32,
+}
+
 struct RenderWorker {
     shared: SharedState,
     arena: ArenaReader,
@@ -559,6 +567,8 @@ struct RenderWorker {
     overlay_tex: OverlayTex,
     stats: VkBackStats,
     epoch: Instant,
+    ahead: AheadCursor,
+    uber_warm: Option<JoinHandle<()>>,
 }
 
 impl RenderWorker {
@@ -580,6 +590,12 @@ impl RenderWorker {
                     let swap_ahead =
                         matches!(cmd, HleCmd::Swap(_)) && consumer.ahead(HleOp::Swap, 255);
                     self.dispatch(cmd, swap_ahead);
+                    if self.draw_engine.take_need_ahead()
+                        && self.shared.gpl.is_enabled()
+                        && self.pipe_async.mode() != crate::vk::pipeasync::PipeMode::Sync
+                    {
+                        self.ahead_scan(&consumer);
+                    }
                     self.pend_age_check();
                     if (self.stats.cmds & 1023) == 0 {
                         self.poll_completions();
@@ -612,6 +628,62 @@ impl RenderWorker {
         }
         self.teardown();
         self.shared.running.store(false, Ordering::Release);
+    }
+
+    fn ahead_scan(&mut self, consumer: &CmdConsumer) {
+        let (start, head) = consumer.ahead_range();
+        let resume = self.ahead.valid
+            && (self.ahead.at.wrapping_sub(start) as i32) >= 0
+            && (head.wrapping_sub(self.ahead.at) as i32) >= 0;
+        let mut at = if resume { self.ahead.at } else { start };
+        if at == head {
+            return;
+        }
+        let mut rt = if resume { self.ahead.rt } else { self.rt_id };
+        let mut ds = if resume { self.ahead.ds } else { self.ds_id };
+        let t0 = self.now_ns();
+        let mut draws = 0u32;
+        let mut reset = false;
+        self.draw_engine.ahead_begin(resume);
+        let mut iter = consumer.ahead_iter_from(at, head);
+        while draws < 4096 {
+            let Some(cmd) = iter.next() else {
+                break;
+            };
+            let mut stop = false;
+            match cmd {
+                HleCmd::DeviceCreate(_) | HleCmd::DeviceReset(_) => {
+                    reset = true;
+                    stop = true;
+                }
+                HleCmd::State(s) => self.draw_engine.cmd_state(s),
+                HleCmd::StatePart(p) => self.draw_engine.cmd_state_part(p),
+                HleCmd::SetRt(r) => {
+                    rt = r.rt;
+                    ds = r.ds;
+                }
+                HleCmd::Vsh(v) => self.draw_engine.cmd_vsh(v),
+                HleCmd::Draw(d) => {
+                    let _ = self.draw_engine.dry_draw(
+                        &self.surf_pool,
+                        &mut self.pipe_async,
+                        d,
+                        (rt, ds),
+                    );
+                    draws += 1;
+                    if (draws & 63) == 0 && self.now_ns().saturating_sub(t0) > 3_000_000 {
+                        stop = true;
+                    }
+                }
+                _ => {}
+            }
+            at = iter.pos();
+            if stop {
+                break;
+            }
+        }
+        self.draw_engine.ahead_end();
+        self.ahead = AheadCursor { valid: !reset, at, rt, ds };
     }
 
     fn pend_flush(&mut self) {
@@ -3497,6 +3569,9 @@ impl RenderWorker {
             }
         }
         self.poll_completions();
+        if let Some(h) = self.uber_warm.take() {
+            let _ = h.join();
+        }
         self.pipe_async.shutdown();
         self.shared.pcache.save(&self.shared.dev, true);
 
@@ -3703,14 +3778,29 @@ impl VkBack {
         let interpreters_ok = draw_engine.interpreters_available(&gpl);
         let pipe_async = PipeAsync::new(config.pipe_opts, interpreters_ok, build_fn);
 
-        if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
+        let stop = Arc::new(AtomicBool::new(false));
+        let uber_warm = if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
             let warm_builder = draw_engine.pipe_builder();
+            let warm_compat = Arc::clone(&compat);
             let warm_pcache = Arc::clone(&pcache);
+            let warm_gpl = Arc::clone(&gpl);
             let warm_compiler = Arc::clone(&compiler);
-            let _ = std::thread::Builder::new().name("hle.uberwarm".to_owned()).spawn(move || {
-                warm_builder.prewarm_uber_spirv(&warm_pcache, warm_compiler.as_ref());
-            });
-        }
+            let warm_stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("hle.uberwarm".to_owned())
+                .spawn(move || {
+                    let env = PipeBuildEnv {
+                        compat: &warm_compat,
+                        pcache: &warm_pcache,
+                        gpl: Some(&warm_gpl),
+                        compiler: warm_compiler.as_ref(),
+                    };
+                    warm_builder.prewarm_uber(&env, &warm_stop);
+                })
+                .ok()
+        } else {
+            None
+        };
 
         let prebuild_progress = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
         if pipe_async.is_prebuild() {
@@ -3761,7 +3851,6 @@ impl VkBack {
         let swap_count = Arc::new(AtomicU64::new(0));
         let gamma_seq = Arc::new(AtomicU32::new(0));
         let running = Arc::new(AtomicBool::new(true));
-        let stop = Arc::new(AtomicBool::new(false));
         let batch_stats = Arc::new(Mutex::new(BatchStats::default()));
         let back_stats = Arc::new(Mutex::new(VkBackStats::default()));
         let vis_pend_count = Arc::new(AtomicU32::new(0));
@@ -3850,6 +3939,8 @@ impl VkBack {
             overlay_tex: OverlayTex::default(),
             stats: VkBackStats::default(),
             epoch: Instant::now(),
+            ahead: AheadCursor::default(),
+            uber_warm,
         };
 
         let handle = thread::Builder::new()

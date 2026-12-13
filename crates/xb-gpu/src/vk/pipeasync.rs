@@ -349,7 +349,9 @@ impl PipeAsync {
     }
 
     fn spawn_workers(&mut self) {
-        for idx in 0..PIPE_WORKERS {
+        let count = thread::available_parallelism()
+            .map_or(PIPE_WORKERS, |n| n.get().saturating_sub(2).clamp(PIPE_WORKERS, 4));
+        for idx in 0..count {
             let shared = Arc::clone(&self.shared);
             let builder = Arc::clone(&self.builder);
             let name = format!("hle.pipe.{idx}");
