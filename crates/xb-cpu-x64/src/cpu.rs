@@ -28,8 +28,9 @@
 
 use std::collections::HashSet;
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use iced_x86::{
     Code, Formatter, Instruction, InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess,
@@ -1029,6 +1030,55 @@ impl Mapper for X64Cpu {
     }
 }
 
+/// Host TSC Q32 scale factor `(TSC_HZ << 32) / host_tsc_hz`, calibrated once
+/// per process on CPUs with an invariant TSC. `None` falls back to `Bus::tsc`.
+fn host_tsc_ratio_q32() -> Option<u64> {
+    static RATIO: OnceLock<Option<u64>> = OnceLock::new();
+    *RATIO.get_or_init(|| {
+        // Check CPUID 0x8000_0007 EDX bit 8 (Invariant TSC).
+        let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0007 {
+            return None;
+        }
+        let edx = core::arch::x86_64::__cpuid(0x8000_0007).edx;
+        if edx & (1 << 8) == 0 {
+            return None;
+        }
+        // Try CPUID leaf 0x15 (TSC / core crystal clock) first to avoid waiting.
+        let max_basic = core::arch::x86_64::__cpuid(0).eax;
+        let hz = if max_basic >= 0x15 {
+            let leaf = core::arch::x86_64::__cpuid(0x15);
+            if leaf.eax != 0 && leaf.ebx != 0 && leaf.ecx != 0 {
+                (u128::from(leaf.ecx) * u128::from(leaf.ebx) / u128::from(leaf.eax)) as u64
+            } else {
+                calibrate_host_tsc_hz()
+            }
+        } else {
+            calibrate_host_tsc_hz()
+        };
+        if hz == 0 {
+            return None;
+        }
+        let ratio = (u128::from(xb_cpu::TSC_HZ) << 32) / u128::from(hz);
+        u64::try_from(ratio).ok().filter(|&r| r != 0)
+    })
+}
+
+fn calibrate_host_tsc_hz() -> u64 {
+    let t0 = Instant::now();
+    // SAFETY: RDTSC is always available on x86-64.
+    let c0 = unsafe { core::arch::x86_64::_rdtsc() };
+    std::thread::sleep(Duration::from_millis(10));
+    let elapsed_ns = t0.elapsed().as_nanos();
+    // SAFETY: RDTSC is always available on x86-64.
+    let c1 = unsafe { core::arch::x86_64::_rdtsc() };
+    let dc = c1.wrapping_sub(c0);
+    if elapsed_ns == 0 || dc == 0 {
+        return 0;
+    }
+    ((u128::from(dc) * 1_000_000_000) / elapsed_ns) as u64
+}
+
 /// Trampoline invoked by `stubs.rdtsc` to read the guest TSC from `bus`.
 extern "sysv64" fn rdtsc_trampoline(bus: *mut &mut dyn Bus) -> u64 {
     // SAFETY: `bus` points to the live `&mut dyn Bus` local in `X64Cpu::run`
@@ -1254,5 +1304,31 @@ impl Cpu for X64Cpu {
 
     fn invalidate_code(&mut self, pa: u32, len: u32) {
         self.cache.invalidate_physical(pa, len, &self.mem);
+    }
+
+    fn set_tsc(&mut self, tsc: u64) {
+        if let Some(ratio) = host_tsc_ratio_q32() {
+            // SAFETY: RDTSC is always available on x86-64.
+            let host_now = unsafe { core::arch::x86_64::_rdtsc() };
+            let f = self.f();
+            f.tsc_host_origin = host_now;
+            f.tsc_guest_origin = tsc;
+            f.tsc_ratio = ratio;
+        }
+    }
+
+    fn guest_tsc(&mut self, bus: &mut dyn Bus) -> Option<(u64, u64)> {
+        let (ratio, host_origin, guest_origin) = {
+            let f = self.f();
+            (f.tsc_ratio, f.tsc_host_origin, f.tsc_guest_origin)
+        };
+        if ratio != 0 {
+            // SAFETY: RDTSC is always available on x86-64.
+            let host_now = unsafe { core::arch::x86_64::_rdtsc() };
+            let delta = host_now.wrapping_sub(host_origin);
+            let scaled = ((u128::from(delta) * u128::from(ratio)) >> 32) as u64;
+            return Some((guest_origin.wrapping_add(scaled), xb_cpu::TSC_HZ));
+        }
+        Some((bus.tsc(), xb_cpu::TSC_HZ))
     }
 }

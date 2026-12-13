@@ -756,3 +756,44 @@ fn a_trap_round_trip_is_cheap() {
     println!("trap round trip: {ns:.0} ns ({:?})", cpu.stats());
     assert!(ns < 20_000.0, "a trap round trip took {ns:.0} ns");
 }
+
+#[test]
+fn set_tsc_runs_hardware_rdtsc_inline() {
+    struct PanicTscBus;
+    impl Bus for PanicTscBus {
+        fn mmio_read(&mut self, _: u32, _: u8) -> u32 {
+            0
+        }
+        fn mmio_write(&mut self, _: u32, _: u8, _: u32) {}
+        fn io_read(&mut self, _: u16, _: u8) -> u32 {
+            0
+        }
+        fn io_write(&mut self, _: u16, _: u8, _: u32) {}
+        fn page_fault(&mut self, _: u32, _: Option<u32>, _: bool) -> FaultAction {
+            FaultAction::Raise
+        }
+        fn tsc(&mut self) -> u64 {
+            panic!("inline hardware RDTSC should not call Bus::tsc")
+        }
+    }
+    let (mut cpu, ram) = machine();
+    let origin = 0x1234_5678_9ABCu64;
+    cpu.set_tsc(origin);
+    let s = asm32(|c| {
+        c.mov(ecx, 0xCAFE_BABEu32)?;
+        c.stc()?;
+        c.rdtsc()?;
+        c.mov(esi, eax)?;
+        c.mov(edi, edx)?;
+        c.adc(ecx, 0)
+    });
+    s.load(&mut cpu, ram.bytes());
+    let mut ctx = s.context();
+    assert_eq!(cpu.run(&mut ctx, &mut PanicTscBus, RunFlags::default()), Exit::Trap);
+    let got = u64::from(ctx.regs.gpr[reg::ESI]) | (u64::from(ctx.regs.gpr[reg::EDI]) << 32);
+    let (after, hz) = cpu.guest_tsc(&mut PanicTscBus).expect("guest_tsc");
+    assert_eq!(hz, xb_cpu::TSC_HZ);
+    assert!(got >= origin, "got {got:#x} < origin {origin:#x}");
+    assert!(after >= got, "after {after:#x} < got {got:#x}");
+    assert_eq!(ctx.regs.gpr[reg::ECX], 0xCAFE_BABFu32, "carry flag preserved across RDTSC");
+}

@@ -89,6 +89,7 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
     let mut warm = a.create_label();
     let mut fx_done = a.create_label();
     let mut exit_mx_done = a.create_label();
+    let mut rdtsc_slow = a.create_label();
     let mut rdtsc_mx_in = a.create_label();
     let mut rdtsc_mx_out = a.create_label();
 
@@ -176,10 +177,29 @@ pub(crate) fn build(at: u64, l1: u64, wrgsbase: bool) -> Result<(Vec<u8>, Stubs)
         a.jmp(qword_ptr(r9 + r11 + 24))?;
 
         // rdtsc: called from translated code with shadow stack in rsp.
-        // Calls `frame.tsc_fn(frame.tsc_arg)` on the host stack, preserving
-        // every guest register except EAX/EDX, flags, XMM0-XMM7, MXCSR, and
-        // R8 (mem_base), without leaving translated code.
+        // Fast path (when `set_tsc` calibrated `tsc_ratio`): scale the host's
+        // invariant hardware TSC inline with zero XMM spills and zero host
+        // calls. Fallback (`tsc_ratio == 0`): call `frame.tsc_fn(frame.tsc_arg)`.
         a.set_label(&mut rdtsc)?;
+        a.pushfq()?;
+        a.mov(r11, qword_ptr(f(Frame::TSC_RATIO)))?;
+        a.test(r11, r11)?;
+        a.jz(rdtsc_slow)?;
+        a.rdtsc()?;
+        a.shl(rdx, 32u32)?;
+        a.or(rax, rdx)?;
+        a.sub(rax, qword_ptr(f(Frame::TSC_HOST_ORIGIN)))?;
+        a.mul(r11)?;
+        a.shrd(rax, rdx, 32u32)?;
+        a.add(rax, qword_ptr(f(Frame::TSC_GUEST_ORIGIN)))?;
+        a.mov(rdx, rax)?;
+        a.shr(rdx, 32u32)?;
+        a.mov(eax, eax)?;
+        a.popfq()?;
+        a.ret()?;
+
+        a.set_label(&mut rdtsc_slow)?;
+        a.popfq()?;
         a.mov(r13, rsp)?;
         a.mov(rsp, qword_ptr(f(Frame::HOST_RSP)))?;
         a.pushfq()?;

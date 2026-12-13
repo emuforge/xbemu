@@ -90,6 +90,13 @@ pub(crate) struct Frame {
     pub(crate) tsc_fn: u64,
     /// Opaque argument passed to `tsc_fn` (`&mut dyn Bus` slot in `X64Cpu::run`).
     pub(crate) tsc_arg: u64,
+    /// Fixed-point Q32 scale `(TSC_HZ << 32) / host_tsc_hz`; 0 falls back to
+    /// `tsc_fn(tsc_arg)` (unit tests or hosts without invariant TSC).
+    pub(crate) tsc_ratio: u64,
+    /// Host `_rdtsc()` snapshot taken when `set_tsc` anchored guest time.
+    pub(crate) tsc_host_origin: u64,
+    /// Guest TSC value at `tsc_host_origin`.
+    pub(crate) tsc_guest_origin: u64,
 }
 
 impl Frame {
@@ -112,6 +119,9 @@ impl Frame {
     pub(crate) const MEM_BASE: i64 = offset_of!(Frame, mem_base) as i64;
     pub(crate) const TSC_FN: i64 = offset_of!(Frame, tsc_fn) as i64;
     pub(crate) const TSC_ARG: i64 = offset_of!(Frame, tsc_arg) as i64;
+    pub(crate) const TSC_RATIO: i64 = offset_of!(Frame, tsc_ratio) as i64;
+    pub(crate) const TSC_HOST_ORIGIN: i64 = offset_of!(Frame, tsc_host_origin) as i64;
+    pub(crate) const TSC_GUEST_ORIGIN: i64 = offset_of!(Frame, tsc_guest_origin) as i64;
 }
 
 /// The frame's allocation, shared between the translator and its kickers.
