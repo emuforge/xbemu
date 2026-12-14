@@ -739,8 +739,9 @@ impl Drop for VkDevice {
 }
 
 fn load_vulkan_entry() -> Result<ash::Entry, VkInitError> {
-    // SAFETY: Dynamically loading the platform Vulkan loader library via `ash`.
-    unsafe { ash::Entry::load() }.map_err(|e| VkInitError::NoVulkan(format!("loader: {e}")))
+    // SAFETY: Dynamically loading the platform Vulkan loader or bundled MoltenVK via `ash`.
+    unsafe { crate::headless::load_entry() }
+        .map_err(|e| VkInitError::NoVulkan(format!("loader: {e}")))
 }
 
 fn spec_has_minus_vk13(spec: &str) -> bool {

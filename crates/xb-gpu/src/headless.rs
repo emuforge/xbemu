@@ -57,14 +57,26 @@ impl SurfaceProvider for HeadlessSurface {
 /// As [`ash::Entry::load`]: the library's initialization must be sound.
 pub(crate) unsafe fn load_entry() -> Result<ash::Entry, ash::LoadingError> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    for path in crate::vulkan_libraries() {
-        if path.is_absolute() && !path.exists() {
-            continue;
+    {
+        let mut last = None;
+        for path in crate::vulkan_libraries() {
+            if path.is_absolute() && !path.exists() {
+                continue;
+            }
+            // SAFETY: the caller's contract.
+            match unsafe { ash::Entry::load_from(&path) } {
+                Ok(entry) => return Ok(entry),
+                Err(e) => {
+                    log::warn!(target: "gpu", "Vulkan load_from({}) failed: {e}", path.display());
+                    last = Some(e);
+                }
+            }
         }
-        // SAFETY: the caller's contract.
-        if let Ok(entry) = unsafe { ash::Entry::load_from(&path) } {
-            return Ok(entry);
+        #[cfg(target_os = "ios")]
+        if let Some(e) = last {
+            return Err(e);
         }
+        let _ = last;
     }
     // SAFETY: the caller's contract.
     unsafe { ash::Entry::load() }
