@@ -21,7 +21,8 @@ MUST, SHOULD and MAY are used as in RFC 2119.
 - `docs/using.md` covers player usage, controls, menu settings, and platform
   notes; `docs/development.md` covers building, `tools/check.sh`, tests,
   `xbemu-lab`, log analysis, and contributor workflows; `docs/releasing.md`
-  covers shared forge CI workflows and published artifacts.
+  covers shared forge CI workflows and published artifacts; `docs/releases.md`
+  holds the versioned release notes used when cutting tags.
 - `docs/performance.md` documents hot-path optimizations and how equivalence is
   verified; `docs/savestates.md` documents the `forge-state` sections,
   `STATE_LAYOUT`, and cache-partition deduplication; `docs/how-it-was-made.md`
@@ -238,7 +239,8 @@ detail goes to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`,
 - **Keep `docs/` up to emuforge standards.** Follow the harness's
   `guides/documentation.md`: update the relevant page in `docs/` in the same
   commit whenever architecture, hardware, settings, savestates, or performance
-  mechanisms change. Never put game lists, sweep outcomes, or per-title
+  mechanisms change, and update `docs/releases.md` on `main` before cutting any
+  version tag. Never put game lists, sweep outcomes, or per-title
   compatibility tables in `docs/` (those belong only in `xbemu-compatibility`).
   Use no HTML and no em dashes (U+2014), keep links inside `docs/` relative,
   and verify with `forge-docs check .`.

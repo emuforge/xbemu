@@ -125,6 +125,8 @@ cache partitions (`Partition3` to `Partition5`) but **never overwrites saved gam
   `Contents/Frameworks` so no separate Vulkan SDK is needed. Uses the interpreter with AArch64 JIT
   (requires `com.apple.security.cs.allow-jit` when signed with hardened runtime). Pre-releases are
   ad-hoc signed; allow the app once in Privacy & Security or remove the quarantine attribute.
+- **iOS (arm64):** Sideload the unsigned/ad-hoc `.ipa` (which bundles `MoltenVK.framework`). Uses
+  the portable Rust interpreter on iOS.
 - **Android (arm64):** Install the `.apk`. Picked files are opened through Android's document
   provider; a split CCI can only open its first part through the picker because sibling files are
   not accessible to the app.

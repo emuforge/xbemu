@@ -9,6 +9,7 @@
 - [Features](features.md)
 - [Development](development.md)
 - [Releasing](releasing.md)
+- [Releases](releases.md)
 
 # Design
 

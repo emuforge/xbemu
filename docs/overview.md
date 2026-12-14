@@ -6,9 +6,9 @@ starts directly from its disc image (CCI, XISO, or a raw image). **Your own game
 it needs.**
 
 It is early. Builds are published for Linux (x86-64 and arm64, glibc and musl), Windows (x86-64),
-macOS (Apple silicon, via MoltenVK), and Android (arm64), both as standalone apps and as dynamic
-`forge-c` core libraries. [Status](status.md) says what is implemented and where the known gaps
-are.
+macOS (Apple silicon, via MoltenVK), iOS (arm64, via MoltenVK), and Android (arm64), both as
+standalone apps and as dynamic `forge-c` core libraries. [Status](status.md) says what is
+implemented and where the known gaps are.
 
 ## Where it comes from
 

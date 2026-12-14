@@ -15,6 +15,7 @@ at `main`. Per-game test results live in the
 - **[Features](features.md)**: emuforge base features, Xbox hardware coverage, and optional extras.
 - **[Development](development.md)**: building, `tools/check.sh`, tests, `xbemu-lab`, log analysis, and contributor workflow.
 - **[Releasing](releasing.md)**: CI workflows, published artifacts for each platform, and local release builds.
+- **[Releases](releases.md)**: versioned release notes and alpha baseline highlights.
 
 ## Design
 

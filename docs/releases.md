@@ -1,0 +1,92 @@
+# Releases
+
+Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
+[compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
+
+## 0.1.0 - Alpha baseline
+
+First alpha baseline release of xbemu, a pure-Rust original Xbox emulator core and standalone
+app. xbemu boots original Xbox games and homebrew directly from a disc image with no BIOS or
+dashboard required because the Xbox kernel (`xboxkrnl.exe`) is reimplemented on the host.
+
+This is an alpha baseline release intended to establish a clean versioned starting point across
+all supported desktop and mobile platforms. Expect rough edges in unimplemented kernel exports,
+edge-case NV2A draw states, and platform-specific backends.
+
+### Supported formats and hardware
+
+- **Disc and executable formats:** CCI (single file and split sets), XISO, raw XGD1/2/3 `.iso`
+  images, XDVDFS filesystem parsing, and XBE parsing/decryption.
+- **CPU execution:** Pentium III x86-32 (x87, MMX, SSE) via three backends:
+  - x86-64 translator (`xb-cpu-x64`, default on Linux x86-64) with zero-base guest memory,
+    fault-based kick polling, inline scaled RDTSC, deferred FXSAVE, and direct MMIO site patching.
+  - Portable Rust interpreter with an AArch64 JIT (`xb-cpu-interp`, default on Linux arm64,
+    macOS arm64, iOS arm64, Android arm64, and Windows x86-64).
+  - Linux x86-64 KVM developer backend (`xb-cpu-kvm`, opt-in via `XBEMU_CPU=kvm`).
+- **Memory and HLE kernel:** 64 MiB (retail) and 128 MiB (debug kit) unified guest RAM, 4 GiB
+  software page table, synchronous per-page `WriteTracker`, 219 implemented kernel function
+  exports (plus 34 data exports and 36 stand-ins), scheduler, SEH, virtual/contiguous/pool memory,
+  EEPROM generation, crypto, `XLaunchNewImage` in-process warm restarts, and inductive wait-loop
+  proving.
+- **Pure-Rust NV2A GPU (`xb-gpu`):** Register front end, vblank/PTIMER timing, push-buffer and
+  Kelvin 3D decoder, fixed-function / VSH / PSH GLSL 4.50 code generation, pure-Rust GLSL-to-SPIR-V
+  compiler, and `ash`-based Vulkan 1.1+ renderer with 1x to 4x render scaling, forced anisotropy,
+  optional FXAA (`forge-extra-aa`), GPL/async pipeline caching, and host-memory zero-copy import
+  where supported.
+- **Pure-Rust MCPX APU (`xb-apu`):** 256-voice voice processor (ADPCM-XQ, 8-point Lagrange
+  resampling, SVF/ParaEQ/I3DL2/3D HRTF), Motorola DSP56300 Global Processor and Encode Processor
+  with x86-64 GP JIT recompiler, scatter-gather DMA, and 48 kHz stereo and 5.1 output.
+- **Storage and peripherals:** DVD drive (`\Device\CdRom0`), hard disk partitions
+  (`Partition0`..`Partition9`, per-title cache partitions `Partition3`..`Partition5`), USB OpenHCI
+  1.0 controller, 4-port root hub, up to four XID gamepads with analog buttons/triggers and dual
+  rumble, ACPI/GPIO ports, AC'97 codec interface, and nvnet link-down stub.
+
+### App and core features
+
+- Shared `forge-app` standalone interface with gamepad and keyboard overlay menu, aspect ratio
+  and VSync controls, screenshots, customizable button mappings, and live-applied settings where
+  hardware permits.
+- Ten LZ4-compressed versioned `forge-state` savestate slots with thumbnails and cache-partition
+  deduplication that never overwrite player saves on `Partition1`.
+- Default-built FXAA post-processing extra (`forge-extra-aa`), `--control` Unix socket mode,
+  `--core` stdin/stdout JSON mode, dynamic `forge-c` core (`xbemu-core`), and headless
+  compatibility lab (`xbemu-lab`).
+
+### Published platforms and artifacts
+
+All artifacts carry GitHub build provenance attestations (`gh attestation verify`) and SHA-256
+checksums (`SHA256SUMS`):
+
+- **Linux x86-64 and arm64 (glibc 2.28+ and musl):** AppImage, `.tar.gz` standalone bundle,
+  `xbemu-lab` tarball, and dynamic `forge-c` core (`libxbemu_core.so`).
+- **macOS arm64 (Apple silicon, macOS 12+):** `.app` bundle with bundled MoltenVK and dynamic
+  `forge-c` core (`libxbemu_core.dylib`).
+- **iOS arm64:** Unsigned/ad-hoc `.ipa` with bundled `MoltenVK.framework` for sideloading and
+  `xbemu_core.framework` zip.
+- **Windows x86-64:** Portable `.zip` with static MSVC CRT and dynamic `forge-c` core
+  (`xbemu_core.dll`).
+- **Android arm64:** Signed `.apk` and dynamic `forge-c` core (`libxbemu_core.so`).
+
+### Known limitations
+
+- No libretro core or WebAssembly build is offered (see [Status](status.md)).
+- Windows x86-64 uses the portable interpreter rather than the Linux-only x86-64 translator;
+  Intel macOS (`x86_64`) is not built.
+- MoltenVK on macOS and iOS lacks point-mode polygons, sampler LOD bias, and wide lines.
+- Savestates are refused for titles that modify their own page directory or IDT, and KVM
+  savestates are not interchangeable with translator or interpreter savestates.
+- Networking (nvnet always reports link down), memory units, Xbox Communicator headset, and
+  CHD/extracted-folder disc loading are not implemented yet.
+
+### Documentation and attribution
+
+- [Using xbemu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Architecture](architecture.md) | [Savestates](savestates.md) | [Releasing](releasing.md)
+- Credits and GPL-3.0-or-later lineage: [Attribution](../ATTRIBUTION.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/)
+
+## 0.0.1
+
+Early pre-alpha infrastructure tag establishing automated GitHub release packaging (including the
+Linux `xbemu-core` dynamic `forge-c` zip alongside standalone bundles) prior to the pure-Rust
+GPU/APU rewrite and iOS/macOS/Windows/Android rollout.

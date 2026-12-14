@@ -11,7 +11,7 @@ individual games do belongs in the
 | Disc and executable formats | `crates/xb-formats` | Implemented: CCI (single and split sets), XISO, raw XGD1/2/3 images, XDVDFS, and XBE parsing/decryption |
 | Guest RAM and write tracking | `crates/xb-mem` | Implemented: 64/128 MiB shared physical RAM, 4 GiB software page table, relocation allocator, and synchronous per-page `WriteTracker` with coalesced write faults and batched dirty marking |
 | CPU: x86-64 translator | `crates/xb-cpu-x64` | Implemented: default backend on Linux x86-64; zero-base guest memory, fault-based kick polling, inline scaled RDTSC, deferred FXSAVE, direct MMIO site patching |
-| CPU: interpreter and AArch64 JIT | `crates/xb-cpu-interp` | Implemented: default backend on Linux arm64, macOS arm64, Android arm64, and Windows x86-64; AArch64 JIT compiles hot blocks (including NEON MMX/SSE and common x87 forms); slower than the x86-64 translator on heavy scenes |
+| CPU: interpreter and AArch64 JIT | `crates/xb-cpu-interp` | Implemented: default backend on Linux arm64, macOS arm64, iOS arm64, Android arm64, and Windows x86-64; AArch64 JIT compiles hot blocks (including NEON MMX/SSE and common x87 forms); slower than the x86-64 translator on heavy scenes |
 | CPU: KVM backend | `crates/xb-cpu-kvm` | Implemented: Linux x86-64 developer option (`XBEMU_CPU=kvm`) and cross-check oracle; savestates are not interchangeable with the translator |
 | HLE kernel (`xboxkrnl.exe`) | `crates/xb-kernel` | Implemented: 219 function exports (20 with guest-code fast paths), 34 data exports, 36 stand-ins (`STUBS.md`), 82 unimplemented (stop with a diagnostic); scheduler, SEH, virtual/contiguous/pool memory, EEPROM, crypto, `XLaunchNewImage` warm restarts, inductive wait-loop prover |
 | Storage and I/O namespace | `crates/xb-fs` | Implemented: `\Device\CdRom0`, `\Device\Harddisk0\Partition0..9`, per-title cache partitions (`Partition3..5`), case-preserving host path mapping, async I/O workers |
@@ -24,7 +24,7 @@ individual games do belongs in the
 
 | App | Crate | State |
 |---|---|---|
-| Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), Android (arm64 APK); menu overlay, 4 gamepads, 10 savestate slots, `--control`, `--core`, default-built `aa` (FXAA) extra |
+| Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), iOS (arm64 `.ipa` with bundled MoltenVK), Android (arm64 APK); menu overlay, 4 gamepads, 10 savestate slots, `--control`, `--core`, default-built `aa` (FXAA) extra |
 | Dynamic `forge-c` core | `apps/xbemu-core` | Implemented on `forge-c`: `cdylib` (`emuforge.h`) packaged for all release platforms (`*-core.zip`) |
 | Compatibility lab | `apps/xbemu-lab` | Implemented: headless unattended collection sweeps, live sessions on Unix, and compatibility result packing |
 | Libretro and WebAssembly | none | Not offered: see [Why xbemu is not a libretro or WebAssembly core yet](#why-xbemu-is-not-a-libretro-or-webassembly-core-yet) |

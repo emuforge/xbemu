@@ -31,6 +31,8 @@ then the CI report. Its files (shown with `<prefix>` = `xbemu-<commit>` on
 | `<prefix>-aarch64-linux-musl-core.zip` | dynamic `forge-c` core (`libxbemu_core.so`) for Linux arm64 musl |
 | `<prefix>-arm64-macos.zip` | macOS app for Apple silicon: unpack and move `xbemu.app` to Applications |
 | `<prefix>-arm64-macos-core.zip` | dynamic `forge-c` core (`libxbemu_core.dylib`) for macOS arm64 |
+| `<prefix>-arm64-ios.ipa` | unsigned/ad-hoc iOS arm64 app with bundled `MoltenVK.framework` for sideloading |
+| `<prefix>-arm64-ios-core.zip` | dynamic `forge-c` core (`xbemu_core.framework`) for iOS arm64 |
 | `<prefix>-x86_64-windows.zip` | portable Windows x86-64 app (`xbemu.exe` with static MSVC CRT) |
 | `<prefix>-x86_64-windows-core.zip` | dynamic `forge-c` core (`xbemu_core.dll`) for Windows x86-64 |
 | `<prefix>-arm64-android.apk` | Android app for arm64 devices |
@@ -99,8 +101,12 @@ com.apple.quarantine /Applications/xbemu.app`. A release signed with a
 Developer ID and notarized needs the hardened runtime and
 `packaging/macos/xbemu.entitlements`, which lets the CPU backend generate code.
 
-## The Windows and Android builds
+## The iOS, Windows, and Android builds
 
+- **iOS (`arm64`):** built on a macOS runner via forge's `release/build-ios.sh`
+  with Khronos `MoltenVK.framework` bundled (`ios_moltenvk: true`), producing an
+  unsigned/ad-hoc `<prefix>-arm64-ios.ipa` for sideloading and
+  `<prefix>-arm64-ios-core.zip` (`xbemu_core.framework`).
 - **Windows (`x86_64`):** built on a Windows runner via forge's
   `release/build-windows.sh` with static MSVC CRT linking (`+crt-static`),
   verified in-box system DLL imports, embedded icon, and `emuforge_*` export
@@ -113,7 +119,7 @@ Developer ID and notarized needs the hardened runtime and
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64, Windows x86-64, Android arm64, and GitHub release publishing) |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64, iOS arm64, Windows x86-64, Android arm64, and GitHub release publishing) |
 | `report.yml` | the end of each `ci.yml` run | calls `emuforge/forge`'s `build-report.yml`: posts the CI report on the release (`ci-report.json`), sends a Discord notification, and triggers a hub/site refresh |
 
 CI has no game data and no GPU: tests that need either pass there without
