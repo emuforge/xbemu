@@ -790,12 +790,12 @@ fn create_instance(
         flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
     }
 
-    // On macOS, disable MoltenVK fast math unless the user explicitly set
+    // On macOS and iOS, disable MoltenVK fast math unless the user explicitly set
     // `MVK_CONFIG_FAST_MATH_ENABLED` in the environment.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let mvk_disable_fast_math = std::env::var_os("MVK_CONFIG_FAST_MATH_ENABLED").is_none()
         && has_ext(&avail_exts, ash::ext::layer_settings::NAME);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let mvk_disable_fast_math = false;
 
     if mvk_disable_fast_math {

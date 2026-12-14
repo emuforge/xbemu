@@ -8,9 +8,9 @@ mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::SharedMem;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use macos::SharedMem;
 
 #[cfg(target_os = "windows")]
@@ -22,6 +22,7 @@ pub(crate) use windows::SharedMem;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows"
 )))]
 compile_error!("xb-mem has no shared-memory implementation for this host yet (see src/host)");

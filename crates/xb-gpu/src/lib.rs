@@ -88,7 +88,7 @@ pub use headless::HeadlessSurface;
 pub use host::{
     CpuRegs, DiscStats, GpuHost, StaleNeighbour, SurfaceProvider, VkInstance, VkSurfaceKHR,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use os::vulkan_libraries;
 pub use present::{FrameStats, OverlayImage};
 pub use share::SharedPicture;

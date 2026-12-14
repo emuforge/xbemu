@@ -96,7 +96,7 @@ mod cpu_time {
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(super) fn remember_this_thread() {
         // SAFETY: `pthread_self` is the calling thread's handle; the port
         // stays valid while the thread lives (`forget` runs as it ends).
@@ -104,7 +104,7 @@ mod cpu_time {
         HANDLE.store(port, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(super) fn guest_ns() -> u64 {
         let port = HANDLE.load(Ordering::Relaxed);
         if port == 0 {
@@ -138,7 +138,12 @@ mod cpu_time {
         fn timeEndPeriod(period: u32) -> u32;
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     pub(super) fn remember_this_thread() {
         #[cfg(windows)]
         // SAFETY: paired with `timeEndPeriod(1)` in `forget` when the guest thread ends, so
@@ -148,7 +153,12 @@ mod cpu_time {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     pub(super) fn guest_ns() -> u64 {
         let _ = HANDLE.load(Ordering::Relaxed);
         0

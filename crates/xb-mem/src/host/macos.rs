@@ -8,10 +8,15 @@
 //! `pread`/`pwrite`.
 #![expect(unsafe_code, reason = "system calls and the mapping's lifetime")]
 
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::File;
+#[cfg(target_os = "ios")]
+use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -35,31 +40,44 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 impl SharedMem {
     /// Creates a zero-filled memory object of `len` bytes and maps it.
     pub(crate) fn new(len: usize) -> io::Result<Self> {
-        // Names are limited to 31 bytes (PSHMNAMLEN); the object is unlinked
-        // before anything else can open it by name.
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name =
-            CString::new(format!("/xbemu.{}.{n}", std::process::id())).map_err(io::Error::other)?;
-        // SAFETY: `name` is a NUL-terminated string that outlives the call;
-        // the mode is passed as the variadic `mode_t` argument. macOS's
-        // `shm_open` rejects `O_CLOEXEC` with EINVAL, so `FD_CLOEXEC` is set
-        // with `fcntl` immediately after.
-        let fd = unsafe {
-            libc::shm_open(
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600 as libc::c_uint,
-            )
+        #[cfg(target_os = "macos")]
+        let file = {
+            // Names are limited to 31 bytes (PSHMNAMLEN); the object is unlinked
+            // before anything else can open it by name.
+            let name = CString::new(format!("/xbemu.{}.{n}", std::process::id()))
+                .map_err(io::Error::other)?;
+            // SAFETY: `name` is a NUL-terminated string that outlives the call;
+            // the mode is passed as the variadic `mode_t` argument. macOS's
+            // `shm_open` rejects `O_CLOEXEC` with EINVAL, so `FD_CLOEXEC` is set
+            // with `fcntl` immediately after.
+            let fd = unsafe {
+                libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just returned by the kernel and nothing else owns it.
+            let file = unsafe { File::from_raw_fd(fd) };
+            // SAFETY: `name` is still a valid NUL-terminated string.
+            if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            file
         };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just returned by the kernel and nothing else owns it.
-        let file = unsafe { File::from_raw_fd(fd) };
-        // SAFETY: `name` is still a valid NUL-terminated string.
-        if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        #[cfg(target_os = "ios")]
+        let file = {
+            // iOS App Sandbox blocks `shm_open`; an immediately-unlinked file in
+            // `$TMPDIR` provides the same anonymous shared mapping descriptor.
+            let path = std::env::temp_dir().join(format!("xbemu.{}.{n}", std::process::id()));
+            let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+            let _ = std::fs::remove_file(&path);
+            file
+        };
         // SAFETY: `file` owns a valid file descriptor; `F_SETFD` takes an `int`.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());

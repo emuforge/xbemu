@@ -558,7 +558,7 @@ pub fn detect_quirks(
     if arm_before_r40 {
         q = q.union(GpuQuirks::NO_SEM_WAIT);
     }
-    if moltenvk || cfg!(target_os = "macos") {
+    if moltenvk || cfg!(any(target_os = "macos", target_os = "ios")) {
         q = q.union(GpuQuirks::TRIANGLE_FANS_AS_LISTS);
     }
     q

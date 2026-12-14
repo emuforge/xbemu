@@ -41,7 +41,7 @@ mod imp {
     /// Sleeps until `deadline_ns` on `CLOCK_MONOTONIC`: macOS has no
     /// `clock_nanosleep`; `mach_wait_until` is its absolute, uncoalesced
     /// wait. Returns early only if the deadline has passed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn sleep_until_ns(deadline_ns: u64) {
         /// `mach_timebase_info_data_t`.
         #[repr(C)]
@@ -79,7 +79,12 @@ mod imp {
 
     /// Sleeps until `deadline_ns` on `CLOCK_MONOTONIC` (relative sleeps, for
     /// systems without an absolute wait).
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     pub fn sleep_until_ns(deadline_ns: u64) {
         loop {
             let now = monotonic_ns();
@@ -162,22 +167,38 @@ pub use imp::{monotonic_ns, sleep_until_ns};
 ///
 /// The front end's window surface must come from the same library as the
 /// renderer's instance, so the standalone app looks in the same order.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[must_use]
 pub fn vulkan_libraries() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
-    if let Some(contents) = std::env::current_exe().ok().and_then(|exe| {
-        exe.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf)
-    }) {
-        paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(contents) = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf)
+        }) {
+            paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+        }
+        paths.extend(
+            [
+                "libvulkan.1.dylib",
+                "/opt/homebrew/lib/libvulkan.1.dylib",
+                "/usr/local/lib/libvulkan.1.dylib",
+            ]
+            .map(std::path::PathBuf::from),
+        );
     }
-    paths.extend(
-        [
-            "libvulkan.1.dylib",
-            "/opt/homebrew/lib/libvulkan.1.dylib",
-            "/usr/local/lib/libvulkan.1.dylib",
-        ]
-        .map(std::path::PathBuf::from),
-    );
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
+            paths.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+            paths.push(dir.join("Frameworks/libMoltenVK.dylib"));
+        }
+        paths.extend(
+            ["MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"].map(std::path::PathBuf::from),
+        );
+    }
     paths
 }
