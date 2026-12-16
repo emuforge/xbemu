@@ -3,6 +3,25 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.1
+
+Maintenance release fixing Android dynamic core loading for `xbemu-core`.
+
+### Notable changes
+
+- **Android `forge-c` core (`libxbemu_core.so`):** Updated `forge` to define the Android
+  `android_main` stub in `forge_c::export!`, eliminating the unresolved `android_main` symbol that
+  prevented `emuforge` from loading the bundled `xbemu` core via `dlopen` on Android.
+- **Shared `forge` updates:** Picked up `forge-c` dynamic core caching, save-load deduplication,
+  and idle gamepad sleep improvements from `forge`.
+
+### Documentation and attribution
+
+- [Using xbemu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Architecture](architecture.md) | [Savestates](savestates.md) | [Releasing](releasing.md)
+- Credits and GPL-3.0-or-later lineage: [Attribution](../ATTRIBUTION.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/)
+
 ## 0.1.0 - Alpha baseline
 
 First alpha baseline release of xbemu, a pure-Rust original Xbox emulator core and standalone
