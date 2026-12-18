@@ -60,8 +60,8 @@ Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/m
   Communicator headset, CHD and extracted-folder disc loading, and GPU selection in the menu
   (currently controlled via `XBASED_GPU`).
 - **Guest RAM zero-copy import:** `VK_EXT_external_memory_host` direct RAM import is enabled on
-  integrated GPUs that support it (such as Intel iGPUs); discrete GPUs stage through host-visible
-  buffers.
+  x86-64 integrated GPUs that support it (such as Intel iGPUs); discrete GPUs and Android /
+  AArch64 hosts stage through host-visible coherent buffers.
 - **Savestate compatibility across backends and layouts:** KVM savestates do not load on the
   translator or interpreter (and vice versa). Savestates from incompatible `STATE_LAYOUT` versions
   are rejected cleanly with an error.

@@ -30,16 +30,22 @@ probes `GpuCaps` and `GpuQuirks` (overridable via `XBASED_HLE_CAPS` and `XBASED_
   SSBOs when push-constant limits are small).
 - **Driver crash guard (`DrvCrashTracker`):** Tracks repeated driver crashes during pipeline/GPL
   compilation and automatically disables GPL on drivers that fail.
+- **Per-driver quirks (`quirks.rs`):** Detects known driver workarounds automatically, including
+  re-recording dynamic vertex input after pipeline binds on stock Qualcomm Adreno drivers
+  (`VI_AFTER_PIPELINE`), Mali depth/push-descriptor workarounds, and Turnip depth/blend resets.
 - **macOS / MoltenVK portability:** Enables portability enumeration and adapts to MoltenVK's known
   gaps (no point-mode polygons, no sampler LOD bias, no wide lines).
 
 ## Zero-copy guest RAM and UMA write barriers (`src/hle/mem.rs`, `uma.rs`, `src/vk/guest_ram.rs`, `timeline.rs`)
 
-- **`GuestRamVk` (`guest_ram.rs`):** On integrated GPUs exposing `VK_EXT_external_memory_host`
-  (such as Intel iGPUs), imports `xb-mem`'s guest RAM directly as a `VkBuffer` so vertex/index
-  reads need no staging copy (`XBEMU_GPU_RAM_COPY=1` forces staging for testing). Discrete GPUs
-  stream through persistently mapped `MappedBuffer` staging buffers with `nonCoherentAtomSize`
-  flushes/invalidates.
+- **`GuestRamVk` (`guest_ram.rs`):** On x86-64 integrated GPUs exposing
+  `VK_EXT_external_memory_host` (such as Intel iGPUs), imports `xb-mem`'s guest RAM directly as a
+  `VkBuffer` so vertex/index reads need no staging copy (`XBEMU_GPU_RAM_COPY=1` forces staging for
+  testing). Discrete GPUs and Android / AArch64 hosts (where imported host pointers are not
+  hardware cache-snooped by the GPU without ARM64 cache-line maintenance) stream through
+  persistently mapped `MappedBuffer` staging buffers that prefer `HOST_COHERENT` memory and fall
+  back to `nonCoherentAtomSize`-aligned flushes/invalidates (including full indexed vertex spans
+  and `DrawMore` continuations) when only non-coherent memory is available.
 - **`UmaTable` (`uma.rs`) and `Barrier` (`hle/mem.rs`):** Tracks guest physical memory ranges for
   all active GPU surfaces and textures alongside per-page (4 KiB) GPU timeline high-water marks
   (`PageUse`, `PageFree`):
