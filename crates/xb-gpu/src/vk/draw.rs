@@ -4502,6 +4502,8 @@ impl DrawEngine {
                 self.pipes_bound += 1;
                 if quirks.contains(GpuQuirks::STATE_AFTER_PIPELINE) {
                     self.state_dirty = true;
+                } else if quirks.contains(GpuQuirks::VI_AFTER_PIPELINE) {
+                    self.bound_dyn.vi_valid = false;
                 }
                 if pipe_key.color_fmt == vk::Format::UNDEFINED
                     && quirks.contains(GpuQuirks::BLEND_CONST_RESET)
@@ -4983,6 +4985,7 @@ impl DrawEngine {
     /// `cmd` must be recording inside an active render pass on `self.dev`.
     pub unsafe fn try_cmd_draw_more(
         &mut self,
+        arena: &ArenaReader,
         _guest_ram_vk: Option<&GuestRamVk>,
         cmd: vk::CommandBuffer,
         more: &HleCmdDrawMore,
@@ -5004,6 +5007,34 @@ impl DrawEngine {
         if expand_fan || head.ib_off != u32::MAX || first_i64 < 0 || first_i64 > i64::from(u32::MAX)
         {
             return false;
+        }
+        if arena.needs_flush() {
+            let arena_len = arena.len() as u64;
+            if head.nbind > 0 {
+                let nb = (head.nbind as usize).min(HLE_DRAW_MAX_BIND);
+                for i in 0..nb {
+                    if ((head.guest_vb >> i) & 1) == 0 {
+                        let st = head.bind_stride[i];
+                        let off = u64::from(
+                            head.bind_off[i].wrapping_add(st.wrapping_mul(more.delta as u32)),
+                        );
+                        if off < arena_len {
+                            let bytes =
+                                u64::from(st).saturating_mul(u64::from(more.count)).max(256);
+                            arena.flush(off, (arena_len - off).min(bytes));
+                        }
+                    }
+                }
+            } else if (head.guest_vb & HLE_DRAW_GUEST_FVF) == 0 {
+                let off = u64::from(
+                    head.vb_off.wrapping_add(head.stride.wrapping_mul(more.delta as u32)),
+                );
+                if off < arena_len {
+                    let bytes =
+                        u64::from(head.stride).saturating_mul(u64::from(more.count)).max(256);
+                    arena.flush(off, (arena_len - off).min(bytes));
+                }
+            }
         }
         let first = first_i64 as u32;
         // SAFETY: Pipeline, descriptors, push constants, and vertex buffers
@@ -6846,9 +6877,10 @@ impl DrawEngine {
             attrs[..copy_a].copy_from_slice(&decl_ad[..copy_a]);
             nattrs = copy_a;
             let arena_vk = arena.vk_buffer();
-            let need_stage = arena_vk.is_none()
+            let arena_flush = arena_vk.is_some() && arena.needs_flush();
+            let need_vert_count = (arena_vk.is_none() || arena_flush)
                 && (guest_ram_vk.is_none() || (0..nb).any(|i| ((draw.guest_vb >> i) & 1) == 0));
-            let vert_count = if !need_stage {
+            let vert_count = if !need_vert_count {
                 0
             } else if draw.ib_off != u32::MAX {
                 let ib_bytes = draw.count.saturating_mul(2);
@@ -6875,12 +6907,22 @@ impl DrawEngine {
                 } else if let Some(abuf) = arena_vk {
                     let off = u64::from(draw.bind_off[i]);
                     if off < arena.len() as u64 {
-                        arena.flush(
-                            off,
-                            (arena.len() as u64 - off).min(
-                                u64::from(stride).saturating_mul(u64::from(draw.count)).max(256),
-                            ),
-                        );
+                        if arena_flush {
+                            let min_end = decl_ad
+                                .iter()
+                                .filter(|a| a.binding == i as u32)
+                                .map(|a| a.offset.saturating_add(16))
+                                .max()
+                                .unwrap_or(16);
+                            let bytes = if stride == 0 {
+                                u64::from(min_end)
+                            } else {
+                                u64::from(vert_count)
+                                    .saturating_mul(u64::from(stride))
+                                    .max(u64::from(min_end))
+                            };
+                            arena.flush(off, (arena.len() as u64 - off).min(bytes));
+                        }
                         bufs[nbinds] = abuf;
                         offs[nbinds] = off;
                     } else {

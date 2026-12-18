@@ -576,6 +576,7 @@ pub fn yuv_convert(src: &[u8], pitch: u32, w: u32, h: u32, uyvy: bool, dst: &mut
     for y in 0..h as usize {
         let row_src = &src[y * pitch_sz..y * pitch_sz + w_even * 2];
         let row_dst = &mut dst[y * dst_row_len..y * dst_row_len + w_even * 4];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut x = 0usize;
 
         #[cfg(target_arch = "x86_64")]

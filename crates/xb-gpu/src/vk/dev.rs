@@ -1207,7 +1207,13 @@ fn probe_physical_device(
     let is_moltenvk = drv_props.driver_id == vk::DriverId::MOLTENVK;
     let bindless_ok = bindless_limits_ok && bindless_feats_ok && !is_moltenvk;
 
+    // Zero-copy guest RAM import via VK_EXT_external_memory_host assumes
+    // hardware CPU/GPU cache coherence (as on x86_64 iGPUs). On AArch64 /
+    // Android SoCs, imported host allocations are not cache-snooped by the GPU
+    // and BarrierHost::cache_clean is not wired up, causing stale reads.
     let host_ptr_ok = has_host_ptr_ext
+        && !cfg!(target_os = "android")
+        && !cfg!(target_arch = "aarch64")
         && props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
         && std::env::var_os("XBEMU_GPU_RAM_COPY").is_none();
 
@@ -1726,6 +1732,20 @@ fn init_device_on_instance(
         probed.driver_identity.driver_info,
     );
     let drv_crash = DrvCrashTracker::new(config.crash_dir, fp);
+    log::debug!(
+        target: "gpu",
+        "vk: {} ({:?}, {}) quirks={} vids={} lva={} eds1={} eds2={} bindless={} host_ptr={}",
+        probed.driver_identity.driver_name,
+        probed.driver_identity.driver_id,
+        probed.driver_identity.driver_info,
+        quirks.format_names(),
+        probed.caps.vids,
+        probed.caps.legacy_vattr,
+        probed.caps.eds1,
+        probed.caps.eds2,
+        probed.caps.bindless,
+        probed.caps.host_ptr,
+    );
 
     Ok(VkDevice {
         entry,

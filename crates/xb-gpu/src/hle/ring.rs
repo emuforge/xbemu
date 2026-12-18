@@ -470,6 +470,11 @@ impl ArenaBuf {
     }
 
     #[inline]
+    fn needs_flush(&self) -> bool {
+        matches!(self.backing, ArenaBacking::External { flush: Some(_), .. })
+    }
+
+    #[inline]
     fn flush(&self, off: u64, len: u64) {
         if let ArenaBacking::External { flush: Some(f), .. } = &self.backing {
             f(off, len);
@@ -677,6 +682,14 @@ impl ArenaReader {
     #[must_use]
     pub fn vk_buffer(&self) -> Option<ash::vk::Buffer> {
         self.buf.vk_buffer()
+    }
+
+    /// Returns `true` when backed by non-coherent Vulkan memory that requires
+    /// explicit [`Self::flush`] calls before GPU reads.
+    #[inline]
+    #[must_use]
+    pub fn needs_flush(&self) -> bool {
+        self.buf.needs_flush()
     }
 
     /// Flushes host writes in `[off, off + len)` when backed by non-coherent

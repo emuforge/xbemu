@@ -2559,7 +2559,12 @@ impl RenderWorker {
             }
             // SAFETY: Render pass is open and previous draw state is bound.
             let handled = unsafe {
-                self.draw_engine.try_cmd_draw_more(self.shared.guest_ram_vk.as_deref(), cb, c)
+                self.draw_engine.try_cmd_draw_more(
+                    &self.arena,
+                    self.shared.guest_ram_vk.as_deref(),
+                    cb,
+                    c,
+                )
             };
             if handled {
                 self.stats.draws += 1;
@@ -3665,8 +3670,10 @@ impl VkBack {
             .map_err(|e| VkInitError::DeviceCreateFailed(e, "upload arena init".to_owned()))?,
         );
         let flush: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = if arena_vk.is_coherent() {
+            log::debug!(target: "gpu", "upload arena: coherent=true ({} MiB)", arena_bytes >> 20);
             None
         } else {
+            log::debug!(target: "gpu", "upload arena: coherent=false ({} MiB)", arena_bytes >> 20);
             let fbuf = Arc::clone(&arena_vk);
             Some(Arc::new(move |off: u64, len: u64| fbuf.flush(off, len)))
         };
