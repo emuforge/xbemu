@@ -15,7 +15,7 @@ fn clean(bytes: &[u8]) -> Option<String> {
 }
 
 fn identify(path: &Path) -> Result<forge_c::Identity, String> {
-    xb_formats::block::set_opener(forge_disc::opened::open);
+    xbemu::game::open_as_the_app_does();
     let info = xb_core::disc_info(path)?;
     let region = [(1, "NA"), (2, "JP"), (4, "EU")]
         .iter()

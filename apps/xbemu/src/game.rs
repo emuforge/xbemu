@@ -193,15 +193,37 @@ fn pad(input: &Input) -> PadState {
     pad
 }
 
+/// A disc image that is read as forge-app reads a game.
+struct Image(Arc<dyn forge_disc::opened::ReadAt>);
+
+impl xb_formats::block::HostFile for Image {
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.0.size())
+    }
+
+    fn read_some(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let left = usize::try_from(self.0.size().saturating_sub(offset)).unwrap_or(usize::MAX);
+        let count = buf.len().min(left);
+        self.0.read_at(offset, &mut buf[..count])?;
+        Ok(count)
+    }
+}
+
+/// From now on, disc images are opened as forge-app opens a game: one that the player picked on
+/// Android through the picker's grant, and one of a server through what reads it there.
+pub fn open_as_the_app_does() {
+    xb_formats::block::set_opener(|path| {
+        Ok(Box::new(Image(forge_disc::opened::open_at(path)?)))
+    });
+}
+
 impl Game {
     /// Boots the disc image at `path`.
     ///
     /// # Errors
     /// Why it cannot boot, in words for the player.
     pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        // A disc image is opened as forge-app opens a game: one that the player picked on
-        // Android through the picker's grant, read only.
-        xb_formats::block::set_opener(forge_disc::opened::open);
+        open_as_the_app_does();
         let feed = Arc::new(Feed::default());
         let settings = core_settings(start.settings());
         let config = CoreConfig {

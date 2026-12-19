@@ -95,6 +95,16 @@ impl<T: BlockSource + ?Sized> BlockSource for Arc<T> {
     }
 }
 
+/// A file that is read by position, from any thread: one of this host, or what the app's front end
+/// has for a disc image that is somewhere else ([`set_opener`]).
+pub trait HostFile: Send + Sync {
+    /// Its size in bytes.
+    fn size(&self) -> io::Result<u64>;
+
+    /// One read: up to `buf.len()` bytes at `offset`. It may wait for them.
+    fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
 /// Positional reads on a host file, one implementation per host family.
 mod host {
     use std::fs::File;
@@ -109,9 +119,16 @@ mod host {
         pub(super) fn new(file: File) -> Self {
             Self(file)
         }
+    }
+
+    #[cfg(unix)]
+    impl super::HostFile for PosFile {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.0.metadata()?.len())
+        }
 
         /// One `pread`: up to `buf.len()` bytes at `offset`.
-        pub(super) fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
             std::os::unix::fs::FileExt::read_at(&self.0, buf, offset)
         }
     }
@@ -125,10 +142,17 @@ mod host {
         pub(super) fn new(file: File) -> Self {
             Self(file)
         }
+    }
+
+    #[cfg(windows)]
+    impl super::HostFile for PosFile {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.0.metadata()?.len())
+        }
 
         /// One overlapped read: up to `buf.len()` bytes at `offset`. It moves
         /// the handle's cursor, which nothing here uses.
-        pub(super) fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
             std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset)
         }
     }
@@ -143,9 +167,17 @@ mod host {
         pub(super) fn new(file: File) -> Self {
             Self(std::sync::Mutex::new(file))
         }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    impl super::HostFile for PosFile {
+        fn size(&self) -> io::Result<u64> {
+            let f = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(f.metadata()?.len())
+        }
 
         /// A seek and a read under the lock.
-        pub(super) fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        fn read_some(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
             use std::io::{Read, Seek, SeekFrom};
             let mut f = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             f.seek(SeekFrom::Start(offset))?;
@@ -159,18 +191,21 @@ mod host {
 /// The size is taken once, at open. Reads are positional, so the source is
 /// shared between threads freely.
 pub struct FileSource {
-    file: host::PosFile,
+    file: Box<dyn HostFile>,
     len: u64,
 }
 
+/// Opens a file that is read by position.
+pub type Opener = fn(&Path) -> io::Result<Box<dyn HostFile>>;
+
 /// How disc images are opened, when not by their paths: the app's front end may read a file only
 /// another way, as Android lets an app read a file that the player picked only through the
-/// picker.
-static OPENER: std::sync::OnceLock<fn(&Path) -> std::io::Result<File>> = std::sync::OnceLock::new();
+/// picker, or as a server has it.
+static OPENER: std::sync::OnceLock<Opener> = std::sync::OnceLock::new();
 
 /// From now on, every [`FileSource`] is opened with `open`. It can be set once; it says so when
 /// it was already.
-pub fn set_opener(open: fn(&Path) -> std::io::Result<File>) -> bool {
+pub fn set_opener(open: Opener) -> bool {
     OPENER.set(open).is_ok()
 }
 
@@ -185,15 +220,16 @@ impl FileSource {
         let path = path.as_ref();
         let file = match OPENER.get() {
             Some(open) => open(path)?,
-            None => File::open(path)?,
+            None => Box::new(host::PosFile::new(File::open(path)?)),
         };
-        Self::from_file(file)
+        let len = file.size()?;
+        Ok(Self { file, len })
     }
 
     /// Wraps an open file.
     pub fn from_file(file: File) -> Result<Self> {
         let len = file.metadata()?.len();
-        Ok(Self { file: host::PosFile::new(file), len })
+        Ok(Self { file: Box::new(host::PosFile::new(file)), len })
     }
 }
 

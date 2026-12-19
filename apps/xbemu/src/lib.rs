@@ -11,7 +11,7 @@
 //! with [`EMULATOR`].
 #![deny(unsafe_code)]
 
-mod game;
+pub mod game;
 mod migrate;
 
 use forge_app::standalone::{Axis, Button, Core, Emulator, Opens, Setting, Values};
