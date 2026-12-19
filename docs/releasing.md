@@ -41,7 +41,7 @@ then the CI report. Its files (shown with `<prefix>` = `xbemu-<commit>` on
 | `ci-report.json` | what CI did: each job, its result and its time. Added after the build, so it is not in `SHA256SUMS` and has no attestation |
 
 Each file of the build carries a build provenance attestation:
-`gh attestation verify <file> --repo emuforge/xbemu` checks that this
+`gh attestation verify <file> --repo emuforge/xbemu --signer-repo emuforge/forge` checks that this
 repository's workflow built it from that commit. `xbemu --version` prints the
 commit or version a binary was built from.
 

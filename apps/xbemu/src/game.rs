@@ -212,9 +212,7 @@ impl xb_formats::block::HostFile for Image {
 /// From now on, disc images are opened as forge-app opens a game: one that the player picked on
 /// Android through the picker's grant, and one of a server through what reads it there.
 pub fn open_as_the_app_does() {
-    xb_formats::block::set_opener(|path| {
-        Ok(Box::new(Image(forge_disc::opened::open_at(path)?)))
-    });
+    xb_formats::block::set_opener(|path| Ok(Box::new(Image(forge_disc::opened::open_at(path)?))));
 }
 
 impl Game {

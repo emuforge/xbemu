@@ -3,6 +3,19 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.2
+
+Discs from a server, and a fix for Android.
+
+- **Discs from a server:** the emuforge app reads a disc image as it is needed and does not download it
+  first.
+- **Fixed on Android:** vertices that were damaged on their way to the GPU.
+- **Smaller downloads:** the Linux programs, libraries and AppImages have no debug information. CI keeps
+  it apart, for reading crash reports.
+- **Every button has a default key,** also one that a gamepad does not have.
+- **For front ends:** core interface 0.3. A page is told the exact shape of the picture, so a game in a
+  browser looks as it does in the app.
+
 ## 0.1.1
 
 Maintenance release fixing Android dynamic core loading for `xbemu-core`.
@@ -73,7 +86,7 @@ edge-case NV2A draw states, and platform-specific backends.
 
 ### Published platforms and artifacts
 
-All artifacts carry GitHub build provenance attestations (`gh attestation verify`) and SHA-256
+All artifacts carry GitHub build provenance attestations (`gh attestation verify --signer-repo emuforge/forge`) and SHA-256
 checksums (`SHA256SUMS`):
 
 - **Linux x86-64 and arm64 (glibc 2.28+ and musl):** AppImage, `.tar.gz` standalone bundle,
