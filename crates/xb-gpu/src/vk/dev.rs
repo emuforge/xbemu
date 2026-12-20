@@ -537,6 +537,11 @@ impl VkDevice {
         self.caps.can_export_fd
     }
 
+    /// Whether `VK_EXT_external_memory_dma_buf` was enabled on this device.
+    pub const fn can_export_dmabuf(&self) -> bool {
+        self.caps.can_export_dmabuf
+    }
+
     /// Returns the minimum host pointer alignment required by
     /// `VK_EXT_external_memory_host` (or `0` when unsupported).
     #[inline]
@@ -950,6 +955,7 @@ struct ProbedDevice {
     has_host_ptr_ext: bool,
     has_swapchain_ext: bool,
     has_export_fd_exts: bool,
+    has_export_dmabuf_ext: bool,
     has_export_win32_exts: bool,
     feat_core: vk::PhysicalDeviceFeatures,
     feat_11_bda: bool,
@@ -1004,6 +1010,9 @@ fn probe_physical_device(
     let has_export_fd_exts = cfg!(unix)
         && has_ext(&avail_exts, ash::khr::external_memory_fd::NAME)
         && has_ext(&avail_exts, ash::khr::external_semaphore_fd::NAME);
+    let has_export_dmabuf_ext = cfg!(unix)
+        && has_export_fd_exts
+        && has_ext(&avail_exts, ash::ext::external_memory_dma_buf::NAME);
     let has_export_win32_exts = cfg!(windows)
         && has_ext(&avail_exts, ash::khr::external_memory_win32::NAME)
         && has_ext(&avail_exts, ash::khr::external_semaphore_win32::NAME);
@@ -1268,6 +1277,7 @@ fn probe_physical_device(
         ahb: false,
         host_ptr: host_ptr_ok,
         can_export_fd: has_export_fd_exts,
+        can_export_dmabuf: has_export_dmabuf_ext,
         device_uuid: id_props.device_uuid,
         driver_uuid: id_props.driver_uuid,
         vk13,
@@ -1369,6 +1379,7 @@ fn probe_physical_device(
         has_host_ptr_ext,
         has_swapchain_ext,
         has_export_fd_exts,
+        has_export_dmabuf_ext,
         has_export_win32_exts,
         feat_core: core_f,
         feat_11_bda: bda_ok,
@@ -1524,6 +1535,9 @@ fn init_device_on_instance(
     if export_fd_appended {
         push_ext(&mut dev_exts, ash::khr::external_memory_fd::NAME);
         push_ext(&mut dev_exts, ash::khr::external_semaphore_fd::NAME);
+        if probed.caps.can_export_dmabuf && probed.has_export_dmabuf_ext {
+            push_ext(&mut dev_exts, ash::ext::external_memory_dma_buf::NAME);
+        }
     }
 
     let create_logical = |exts: &[*const c_char]| -> Result<ash::Device, vk::Result> {
@@ -1685,6 +1699,7 @@ fn init_device_on_instance(
                 "vkCreateDevice failed with external FD extensions ({err:?}); retrying without FD export"
             );
             probed.caps.can_export_fd = false;
+            probed.caps.can_export_dmabuf = false;
             create_logical(&dev_exts[..base_ext_count]).map_err(|e2| {
                 VkInitError::DeviceCreateFailed(e2, "vkCreateDevice (no FD export)".to_owned())
             })?

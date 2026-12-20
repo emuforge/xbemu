@@ -66,9 +66,9 @@ pub use xb_apu::{
     AudioSink, Channels, DrainSignal, NullSink, RingSink, RingSource, SAMPLE_RATE, StreamSpec,
     ring_sink,
 };
-pub use xb_gpu::{DrawStats, SharedPicture};
 #[cfg(unix)]
-pub use xb_gpu::{Shared as SharedPictures, SharedBuffer};
+pub use xb_gpu::{DmabufFrame, Shared as SharedPictures, SharedBuffer};
+pub use xb_gpu::{DrawStats, SharedPicture};
 pub use xb_types::pad::{self, PORTS, PadState, Rumble};
 pub use xb_types::settings::{AvPack, CpuBackend, GameRegion, Settings};
 
@@ -623,6 +623,23 @@ impl Core {
             self.took_picture();
         }
         Ok(shared)
+    }
+
+    /// **The new picture in a linear RGBA8 DMA-BUF,** never copied through CPU memory, passed to
+    /// `present` while its descriptor is held open. Returns `Ok(true)` if a new frame was shown.
+    ///
+    /// # Errors
+    /// DMA-BUF export is unavailable or `present` returned an error.
+    #[cfg(unix)]
+    pub fn dmabuf_picture(
+        &self,
+        present: impl FnOnce(DmabufFrame) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let shown = self.gpu().dmabuf_picture(present)?;
+        if shown {
+            self.took_picture();
+        }
+        Ok(shown)
     }
 
     /// **The picture through memory:** RGBA rows from the top, without gaps,

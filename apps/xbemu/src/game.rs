@@ -6,7 +6,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use forge_app::screen::Screen;
 #[cfg(unix)]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use xb_core::{
     AudioSink, AvPack, Core, CoreConfig, CoreState, CpuBackend, DrainSignal, GameRegion, PORTS,
@@ -326,6 +328,38 @@ impl Game {
         Ok(true)
     }
 
+    /// The new picture, exported directly as a Linux DMA-BUF. Returns `Ok(true)` if handled (or
+    /// unchanged), `Ok(false)` to fall back to CPU readback.
+    #[cfg(unix)]
+    fn present_dmabuf(&mut self, screen: &mut Screen<'_>) -> Result<bool, String> {
+        let Some(core) = self.core.as_ref() else { return Ok(false) };
+        let mut presented_size = None;
+        let res = core.dmabuf_picture(|frame| {
+            presented_size = Some(frame.size);
+            screen.dmabuf(DmabufPicture {
+                fd: frame.fd,
+                size: frame.size,
+                offset: frame.offset,
+                stride: frame.stride,
+                drm_format: DRM_FORMAT_ABGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            })
+        });
+        match res {
+            Ok(_) => {
+                if let Some(size) = presented_size {
+                    self.shape = self.shape_of(size);
+                }
+                Ok(true)
+            }
+            Err(why) => {
+                log::warn!(target: "video", "DMA-BUF zero-copy unavailable ({why}), falling back to memory");
+                self.sharing = Sharing::Off;
+                Ok(false)
+            }
+        }
+    }
+
     /// The new picture through memory.
     fn present_pixels(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let core = self.core.as_ref().ok_or("the console is off")?;
@@ -432,6 +466,10 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.sharing != Sharing::Off && screen.accepts_dmabuf() && self.present_dmabuf(screen)? {
+            return Ok(());
+        }
         #[cfg(unix)]
         if self.shares(screen) && self.present_shared(screen)? {
             return Ok(());

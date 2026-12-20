@@ -93,7 +93,7 @@ pub use os::vulkan_libraries;
 pub use present::{FrameStats, OverlayImage};
 pub use share::SharedPicture;
 #[cfg(unix)]
-pub use share::{Shared, SharedBuffer};
+pub use share::{DmabufFrame, Shared, SharedBuffer};
 
 use engine::EngineShared;
 use hle::mem::StaleNeighbourKind;
@@ -762,6 +762,21 @@ impl Gpu {
     #[cfg(unix)]
     pub fn shared_picture(&self) -> Result<Shared, String> {
         share::shared_picture(&self.shared)
+    }
+
+    /// Exports the newest front frame into a linear RGBA8 DMA-BUF on the GPU (zero CPU readback)
+    /// and invokes `present` while the exported descriptor is valid. Returns `Ok(true)` when a
+    /// new frame was delivered, `Ok(false)` when unchanged.
+    ///
+    /// # Errors
+    ///
+    /// DMA-BUF export is unsupported on this device, or the GPU pass or `present` callback failed.
+    #[cfg(unix)]
+    pub fn dmabuf_picture(
+        &self,
+        present: impl FnOnce(DmabufFrame) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        share::dmabuf_picture(&self.shared, present)
     }
 
     /// The pixels of a picture, through the same pass into memory the host

@@ -24,6 +24,7 @@ emuforge emulators alongside original Xbox hardware emulation. **State** is *don
 | Host performance-profile hold on Linux | done |
 | Rewind and fast forward | not for this console: the Xbox runs asynchronously on its own threads rather than deterministic frame steps |
 | WebAssembly build | not for this console: requires native threads, native CPU backends, and Vulkan 1.1+ |
+| Streaming from a server | done: the GPU hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), which it encodes without reading pixels back |
 
 ## The console's hardware
 

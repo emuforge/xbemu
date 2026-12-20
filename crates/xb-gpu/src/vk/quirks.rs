@@ -70,6 +70,8 @@ pub struct GpuCaps {
     /// Unix external FD export (`VK_KHR_external_memory_fd` and
     /// `VK_KHR_external_semaphore_fd`) enabled for cross-API picture sharing.
     pub can_export_fd: bool,
+    /// Unix DMA-BUF external memory export (`VK_EXT_external_memory_dma_buf`) enabled.
+    pub can_export_dmabuf: bool,
     /// Physical device UUID (`VkPhysicalDeviceIDProperties::deviceUUID`).
     pub device_uuid: [u8; 16],
     /// Driver UUID (`VkPhysicalDeviceIDProperties::driverUUID`).
@@ -157,6 +159,7 @@ impl Default for GpuCaps {
             ahb: false,
             host_ptr: false,
             can_export_fd: false,
+            can_export_dmabuf: false,
             device_uuid: [0; 16],
             driver_uuid: [0; 16],
             vk13: false,

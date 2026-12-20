@@ -245,6 +245,28 @@ fn the_shared_pictures_and_the_pixels_are_the_frame_through_fxaa_and_the_ramp() 
             importer.show(None);
         }
 
+        // The same picture, exported directly as a Linux DMA-BUF (zero CPU readback).
+        let mut dmabuf_got = None;
+        match gpu.dmabuf_picture(|frame| {
+            assert!(frame.fd >= 0, "{what}: valid DMA-BUF fd");
+            assert_eq!(frame.size, (w, h), "{what}: DMA-BUF size");
+            assert_eq!(frame.stride, xb_gpu::share::stride(w), "{what}: DMA-BUF stride");
+            dmabuf_got = Some((frame.fd, frame.size, frame.stride));
+            Ok(())
+        }) {
+            Ok(shown) => {
+                assert!(shown, "{what}: new frame should export a DMA-BUF");
+                assert!(dmabuf_got.is_some());
+                assert!(
+                    !gpu.dmabuf_picture(|_| Ok(())).expect("unchanged DMA-BUF"),
+                    "{what}: same frame should report unchanged"
+                );
+            }
+            Err(why) => {
+                println!("DMA-BUF export skipped on this device: {why}");
+            }
+        }
+
         // The pixels, one call late.
         assert_eq!(
             gpu.read_picture(&mut pixels),

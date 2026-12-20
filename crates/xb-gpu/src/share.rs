@@ -27,7 +27,7 @@
 //! nothing that the title sees.
 
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,22 @@ pub struct SharedBuffer {
     pub ready: OwnedFd,
     /// Signaled by the front end when it no longer reads the buffer.
     pub released: OwnedFd,
+}
+
+/// A linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
+/// `DRM_FORMAT_MOD_LINEAR`), valid for the duration of the callback passed to
+/// [`crate::Gpu::dmabuf_picture`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufFrame {
+    /// Borrowed Linux DMA-BUF file descriptor.
+    pub fd: RawFd,
+    /// Picture dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the DMA-BUF.
+    pub offset: u64,
+    /// Row stride in bytes (4 bytes per pixel, rounded up to a multiple of 256).
+    pub stride: u32,
 }
 
 /// A picture in a [`SharedBuffer`].
@@ -286,6 +302,8 @@ struct Vk {
     uuids: ([u8; 16], [u8; 16]),
     /// Why pictures cannot be shared on this device; `None` when they can.
     no_share: Option<String>,
+    /// Why pictures cannot be exported as DMA-BUFs on this device; `None` when they can.
+    no_dmabuf: Option<String>,
 }
 
 impl Vk {
@@ -296,6 +314,7 @@ impl Vk {
         let device = dev.device();
         let uuids = (dev.device_uuid(), dev.driver_uuid());
         let no_share = Self::why_no_share(instance, physical, dev.can_export_fd());
+        let no_dmabuf = Self::why_no_dmabuf(instance, physical, dev.can_export_dmabuf());
         Vk {
             #[cfg(unix)]
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, device),
@@ -304,6 +323,7 @@ impl Vk {
             back,
             uuids,
             no_share,
+            no_dmabuf,
         }
     }
 
@@ -359,6 +379,36 @@ impl Vk {
             return Some(
                 "its binary semaphores cannot be exported as opaque file descriptors".into(),
             );
+        }
+        None
+    }
+
+    /// Why linear buffers of this device cannot be exported as Linux DMA-BUFs, or `None`.
+    fn why_no_dmabuf(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        dmabuf_ext: bool,
+    ) -> Option<String> {
+        if !cfg!(unix) {
+            return Some("DMA-BUF export is not built on this platform".into());
+        }
+        if !dmabuf_ext {
+            return Some("the device has no VK_EXT_external_memory_dma_buf".into());
+        }
+        let info = vk::PhysicalDeviceExternalBufferInfo::default()
+            .usage(OUT_USAGE)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut buffer = vk::ExternalBufferProperties::default();
+        // SAFETY: Vulkan 1.1 query on the instance's physical device.
+        unsafe {
+            instance.get_physical_device_external_buffer_properties(physical, &info, &mut buffer);
+        }
+        if !buffer
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        {
+            return Some("its buffers cannot be exported as DMA-BUFs".into());
         }
         None
     }
@@ -446,9 +496,24 @@ impl Vk {
     /// memory, exported as an opaque file descriptor.
     #[cfg(unix)]
     fn exported_buffer(&self, size: u64) -> Result<(Buffer, OwnedFd), String> {
+        self.exported_fd_buffer(size, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+    }
+
+    /// A buffer of `size` bytes in a dedicated allocation of the device's own
+    /// memory, exported as a Linux DRM PRIME DMA-BUF file descriptor.
+    #[cfg(unix)]
+    fn exported_dmabuf_buffer(&self, size: u64) -> Result<(Buffer, OwnedFd), String> {
+        self.exported_fd_buffer(size, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+    }
+
+    #[cfg(unix)]
+    fn exported_fd_buffer(
+        &self,
+        size: u64,
+        handle_type: vk::ExternalMemoryHandleTypeFlags,
+    ) -> Result<(Buffer, OwnedFd), String> {
         let d = self.device();
-        let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
-        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
+        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
         let info =
             vk::BufferCreateInfo::default().size(size).usage(OUT_USAGE).push_next(&mut outside);
         // SAFETY: the structures are complete and live until each call
@@ -468,7 +533,7 @@ impl Vk {
                 return Err("no device memory for a shared buffer".into());
             };
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(opaque);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
                 .memory_type_index(kind)
@@ -483,7 +548,7 @@ impl Vk {
             };
             let fd = d.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
                 self.memory_fd.get_memory_fd(
-                    &vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(opaque),
+                    &vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle_type),
                 )
             });
             match fd {
@@ -629,6 +694,14 @@ struct SharedSet {
     last: Option<Key>,
 }
 
+/// Reusable linear DMA-BUF target for zero-copy hardware encoding.
+#[cfg(unix)]
+#[derive(Default)]
+struct DmabufOut {
+    slot: Option<(Buffer, OwnedFd)>,
+    last: Option<Key>,
+}
+
 /// The pixels that are one call late ([`crate::Gpu::read_picture`]).
 #[derive(Default)]
 struct Late {
@@ -663,6 +736,9 @@ enum After {
     /// signaled after it is given back.
     #[cfg(unix)]
     Shared { released: Option<vk::Semaphore>, ready: vk::Semaphore },
+    /// A zero-copy DMA-BUF target read by an external GPU consumer after the pass fence completes.
+    #[cfg(unix)]
+    Dmabuf,
 }
 
 /// A front frame pinned until dropped: holds the display slot pin.
@@ -696,6 +772,8 @@ struct Pass {
     /// The number of the next shared buffer, kept while sharing is off.
     #[cfg(unix)]
     next_id: u32,
+    #[cfg(unix)]
+    dmabuf: DmabufOut,
     late: Late,
     /// [`crate::Gpu::read_picture_now`]'s.
     now: Option<Buffer>,
@@ -838,6 +916,8 @@ impl Pass {
                 set: None,
                 #[cfg(unix)]
                 next_id: 0,
+                #[cfg(unix)]
+                dmabuf: DmabufOut::default(),
                 late: Late::default(),
                 now: None,
                 vk: ctx,
@@ -1040,7 +1120,7 @@ impl Pass {
                     vk::PipelineStageFlags::HOST,
                 ),
                 #[cfg(unix)]
-                After::Shared { .. } => (
+                After::Shared { .. } | After::Dmabuf => (
                     barrier(
                         family,
                         vk::QUEUE_FAMILY_EXTERNAL,
@@ -1065,6 +1145,8 @@ impl Pass {
             After::Host => (Vec::new(), Vec::new()),
             #[cfg(unix)]
             After::Shared { released, ready } => (released.iter().copied().collect(), vec![*ready]),
+            #[cfg(unix)]
+            After::Dmabuf => (Vec::new(), Vec::new()),
         };
         let stages = vec![compute; waits.len()];
         let list = [cb];
@@ -1092,6 +1174,11 @@ impl Pass {
         #[cfg(unix)]
         if let Some(set) = self.set.take() {
             set.destroy(&self.vk);
+        }
+        #[cfg(unix)]
+        if let Some((buf, _fd)) = self.dmabuf.slot.take() {
+            // SAFETY: no pass is in flight (`idle`).
+            unsafe { buf.destroy(&self.vk) };
         }
         let ctx = &self.vk;
         // SAFETY: no pass is in flight (`idle`; on a timeout the device is
@@ -1346,6 +1433,50 @@ pub(crate) fn shared_picture(s: &EngineShared) -> Result<Shared, String> {
         buffers: std::mem::take(&mut set.unsent),
         picture: Some(SharedPicture { id, size: (f.width, f.height), offset: 0, stride }),
     })
+}
+
+/// [`crate::Gpu::dmabuf_picture`].
+#[cfg(unix)]
+pub(crate) fn dmabuf_picture(
+    s: &EngineShared,
+    present: impl FnOnce(DmabufFrame) -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(back) = live_back(s) else {
+        return Ok(false);
+    };
+    let mut guard = lock(&s.share.pass);
+    let pass = pass(&mut guard, back.clone())?;
+    if let Some(why) = &pass.vk.no_dmabuf {
+        return Err(why.clone());
+    }
+    look(s, &back);
+    pass.follow_ramp();
+    let display = Arc::clone(pass.vk.back.display());
+    let _use_guard = display.lock_use();
+    let Some((held, key)) = pass.take(pass.dmabuf.last, s.present.settings.fxaa(), false) else {
+        return Ok(false);
+    };
+    let f = held.frame;
+    let row_stride = stride(f.width);
+    let bytes = u64::from(row_stride) * u64::from(f.height);
+    if pass.dmabuf.slot.as_ref().is_none_or(|(b, _)| b.size < bytes) {
+        pass.idle()?;
+        if let Some((old, _fd)) = pass.dmabuf.slot.take() {
+            // SAFETY: `idle()` drained every pass in flight.
+            unsafe { old.destroy(&pass.vk) };
+        }
+        pass.dmabuf.slot = Some(pass.vk.exported_dmabuf_buffer(bytes)?);
+    }
+    let out = pass.dmabuf.slot.as_ref().expect("allocated above").0.buffer;
+    let work = pass.dispatch(&f, key, out, row_stride, &After::Dmabuf)?;
+    drop(held);
+    drop(_use_guard);
+    pass.finish(work)?;
+    pass.dmabuf.last = Some(key);
+    let fd = pass.dmabuf.slot.as_ref().expect("allocated above").1.as_raw_fd();
+    present(DmabufFrame { fd, size: (f.width, f.height), offset: 0, stride: row_stride })?;
+    s.present.set_shown();
+    Ok(true)
 }
 
 /// [`crate::Gpu::read_picture`].
