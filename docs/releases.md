@@ -3,6 +3,14 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.3
+
+The same emulation as 0.1.2. A game streamed from an emuforge server is encoded where the GPU drew it.
+
+- **Streaming from a server:** where emuserver streams the game, each frame goes to the GPU's video encoder
+  where it was drawn, as a Linux dmabuf, and is not read back. The app's own window is as before.
+- **For front ends:** core interface 0.4 (`Screen::accepts_dmabuf` and `show_dmabuf`).
+
 ## 0.1.2
 
 Discs from a server, and a fix for Android.
