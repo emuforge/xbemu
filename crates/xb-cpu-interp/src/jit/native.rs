@@ -126,7 +126,7 @@ pub(crate) fn body(entry: usize) -> usize {
     entry + 4 * PROLOGUE
 }
 
-const _: () = assert!(crate::cache::FAST == 1 << 14, "the dispatcher masks with 0x3fff");
+const _: () = assert!(crate::cache::FAST == 1 << 16, "the dispatcher masks with 0xffff");
 const _: () = assert!(size_of::<crate::cache::Link>() == 32, "the dispatcher indexes with lsl #5");
 
 /// Where generated code finds what it uses in the [`InterpCpu`].
@@ -801,7 +801,7 @@ fn dispatcher(o: &Off) -> Vec<u32> {
     a.word(0xEB0B_015F); // cmp x10, x11
     out.push(a.b_cond(1)); // b.ne
     // The link for eip.
-    a.word(0x1200_352B); // and w11, w9, #0x3fff
+    a.word(0x1200_3D2B); // and w11, w9, #0xffff
     a.word(0x8B0B_172A); // add x10, x25, x11, lsl #5
     a.ldr_w(12, 10, 0);
     a.cmp_w(12, 9);

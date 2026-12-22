@@ -421,6 +421,92 @@ unsafe fn hrtf_dot_avx2(
     _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
 }
 
+/// AArch64 NEON 32-element HRIR dot product over padded coefficient and delay slices.
+///
+/// # Safety
+///
+/// Caller must ensure `w_base >= 1` and `w_base + HRTF_TAPS_PADDED <= buf.len()`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn hrtf_dot_neon(
+    c: &[f32; HRTF_TAPS_PADDED],
+    tar: Option<&[f32; HRTF_TAPS_PADDED]>,
+    iw: f32,
+    buf: &[f32; HRTF_MIRROR_BUF_LEN],
+    w_base: usize,
+    dfrac: f32,
+) -> f32 {
+    use core::arch::aarch64::*;
+
+    let interp = dfrac > 0.0;
+    // SAFETY: NEON is mandatory on AArch64; caller verified `w_base >= 1` and
+    // `w_base + 32 <= buf.len()`.
+    unsafe {
+        let w0v = vdupq_n_f32(1.0 - dfrac);
+        let dfv = vdupq_n_f32(dfrac);
+        let iwv = vdupq_n_f32(iw);
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+
+        let cp = c.as_ptr();
+        let wp = buf.as_ptr().add(w_base);
+        let wpp = buf.as_ptr().add(w_base - 1);
+
+        match (tar, interp) {
+            (None, false) => {
+                for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                    acc0 = vfmaq_f32(acc0, vld1q_f32(cp.add(i)), vld1q_f32(wp.add(i)));
+                    acc1 = vfmaq_f32(acc1, vld1q_f32(cp.add(i + 4)), vld1q_f32(wp.add(i + 4)));
+                }
+            }
+            (None, true) => {
+                for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                    let s0 =
+                        vfmaq_f32(vmulq_f32(vld1q_f32(wp.add(i)), w0v), vld1q_f32(wpp.add(i)), dfv);
+                    let s1 = vfmaq_f32(
+                        vmulq_f32(vld1q_f32(wp.add(i + 4)), w0v),
+                        vld1q_f32(wpp.add(i + 4)),
+                        dfv,
+                    );
+                    acc0 = vfmaq_f32(acc0, vld1q_f32(cp.add(i)), s0);
+                    acc1 = vfmaq_f32(acc1, vld1q_f32(cp.add(i + 4)), s1);
+                }
+            }
+            (Some(tar), false) => {
+                let tp = tar.as_ptr();
+                for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                    let c0 = vld1q_f32(cp.add(i));
+                    let c1 = vld1q_f32(cp.add(i + 4));
+                    let coeff0 = vfmaq_f32(c0, vsubq_f32(vld1q_f32(tp.add(i)), c0), iwv);
+                    let coeff1 = vfmaq_f32(c1, vsubq_f32(vld1q_f32(tp.add(i + 4)), c1), iwv);
+                    acc0 = vfmaq_f32(acc0, coeff0, vld1q_f32(wp.add(i)));
+                    acc1 = vfmaq_f32(acc1, coeff1, vld1q_f32(wp.add(i + 4)));
+                }
+            }
+            (Some(tar), true) => {
+                let tp = tar.as_ptr();
+                for i in (0..HRTF_TAPS_PADDED).step_by(8) {
+                    let c0 = vld1q_f32(cp.add(i));
+                    let c1 = vld1q_f32(cp.add(i + 4));
+                    let coeff0 = vfmaq_f32(c0, vsubq_f32(vld1q_f32(tp.add(i)), c0), iwv);
+                    let coeff1 = vfmaq_f32(c1, vsubq_f32(vld1q_f32(tp.add(i + 4)), c1), iwv);
+                    let s0 =
+                        vfmaq_f32(vmulq_f32(vld1q_f32(wp.add(i)), w0v), vld1q_f32(wpp.add(i)), dfv);
+                    let s1 = vfmaq_f32(
+                        vmulq_f32(vld1q_f32(wp.add(i + 4)), w0v),
+                        vld1q_f32(wpp.add(i + 4)),
+                        dfv,
+                    );
+                    acc0 = vfmaq_f32(acc0, coeff0, s0);
+                    acc1 = vfmaq_f32(acc1, coeff1, s1);
+                }
+            }
+        }
+
+        vaddvq_f32(vaddq_f32(acc0, acc1))
+    }
+}
+
 /// Evaluates the 32-element dot product of padded HRIR coefficients against a
 /// contiguous delay window, optionally interpolating taps across the frame (`tar`)
 /// and delay samples fractionally (`dfrac`).
@@ -437,6 +523,12 @@ fn hrtf_dot(
     if has_avx2_fma() && w_base >= 1 && w_base + HRTF_TAPS_PADDED <= buf.len() {
         // SAFETY: `has_avx2_fma()` verified AVX2/FMA and bounds were checked above.
         return unsafe { hrtf_dot_avx2(c, tar, iw, buf, w_base, dfrac) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if w_base >= 1 && w_base + HRTF_TAPS_PADDED <= buf.len() {
+        // SAFETY: NEON is mandatory on AArch64 and bounds were checked above.
+        return unsafe { hrtf_dot_neon(c, tar, iw, buf, w_base, dfrac) };
     }
 
     let interp = dfrac > 0.0;
@@ -477,7 +569,7 @@ fn hrtf_dot(
     acc
 }
 
-/// Computes the 32-element dot product of `a` and `b` using AVX2/FMA when available.
+/// Computes the 32-element dot product of `a` and `b` using AVX2/FMA or NEON when available.
 #[inline]
 pub(crate) fn dot_f32_32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert!(a.len() >= 32 && b.len() >= 32);
@@ -486,11 +578,34 @@ pub(crate) fn dot_f32_32(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: `has_avx2_fma()` verified AVX2/FMA and both slices have at least 32 floats.
         return unsafe { dot_f32_32_avx2(a.as_ptr(), b.as_ptr()) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if a.len() >= 32 && b.len() >= 32 {
+        // SAFETY: NEON is mandatory on AArch64 and both slices have at least 32 floats.
+        return unsafe { dot_f32_32_neon(a.as_ptr(), b.as_ptr()) };
+    }
     let mut acc = 0.0_f32;
     for i in 0..32 {
         acc += a[i] * b[i];
     }
     acc
+}
+
+/// # Safety
+/// Caller must guarantee both pointers are valid for reading 32 `f32` values.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dot_f32_32_neon(ap: *const f32, bp: *const f32) -> f32 {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is mandatory on AArch64; caller guarantees 32 readable `f32`s at `ap` and `bp`.
+    unsafe {
+        let mut acc0 = vmulq_f32(vld1q_f32(ap), vld1q_f32(bp));
+        let mut acc1 = vmulq_f32(vld1q_f32(ap.add(4)), vld1q_f32(bp.add(4)));
+        for i in (8..32).step_by(8) {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+        }
+        vaddvq_f32(vaddq_f32(acc0, acc1))
+    }
 }
 
 /// # Safety

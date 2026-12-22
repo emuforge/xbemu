@@ -20,10 +20,34 @@
 //! run, once the page-table entries it records still hold.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use iced_x86::{Decoder, DecoderError, DecoderOptions, FlowControl};
 
 use crate::mem::{Mem, PageFault};
+
+/// Fast multiplicative hasher for `u32` guest addresses and page indices.
+#[derive(Default)]
+struct U32Hasher(u64);
+
+impl Hasher for U32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517C_C1B7_2722_0A95).wrapping_add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type FastU32Map<V> = HashMap<u32, V, BuildHasherDefault<U32Hasher>>;
 
 /// Instructions per block at most.
 const MAX_LEN: usize = 64;
@@ -31,7 +55,7 @@ const MAX_LEN: usize = 64;
 const MAX_BLOCKS: usize = 1 << 17;
 /// Entries in the direct-mapped lookup in front of the map, and in the
 /// table of [`Link`]s; generated code masks addresses with `FAST - 1`.
-pub(crate) const FAST: usize = 1 << 14;
+pub(crate) const FAST: usize = 1 << 16;
 /// Runs after which a block is worth compiling to host code.
 const HOT_AFTER: u32 = 3;
 /// Times a page's blocks may be dropped before its code is no longer
@@ -89,12 +113,12 @@ pub(crate) struct Cache {
     /// Compiled blocks by `start & (FAST - 1)`; allocated once, so its
     /// address can be given to generated code.
     links: Box<[Link]>,
-    by_start: HashMap<u32, u32>,
+    by_start: FastU32Map<u32>,
     /// `(eip, index + 1)`; 0 is an empty slot.
     fast: Box<[(u32, u32)]>,
-    by_page: HashMap<u32, Vec<u32>>,
+    by_page: FastU32Map<Vec<u32>>,
     /// Per physical page: times its blocks were dropped.
-    churn: HashMap<u32, u8>,
+    churn: FastU32Map<u8>,
     /// Runs after which a block is compiled; 0 never compiles (the tests
     /// set it).
     pub(crate) hot_after: u32,
@@ -104,11 +128,11 @@ impl Cache {
     pub(crate) fn new() -> Self {
         Self {
             blocks: Vec::new(),
-            by_start: HashMap::new(),
+            by_start: FastU32Map::default(),
             fast: vec![(0, 0); FAST].into_boxed_slice(),
             links: vec![Link::default(); FAST].into_boxed_slice(),
-            by_page: HashMap::new(),
-            churn: HashMap::new(),
+            by_page: FastU32Map::default(),
+            churn: FastU32Map::default(),
             hot_after: HOT_AFTER,
         }
     }

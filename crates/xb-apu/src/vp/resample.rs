@@ -57,6 +57,7 @@ pub const LAGRANGE_ROWS: [[f32; LAGRANGE_TAPS]; LAGRANGE_PHASES + 1] = build_lag
 
 /// Computes the 8 interpolated Lagrange weights for a 0.16 fixed-point fractional
 /// sample position `frac`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 #[must_use]
 pub fn lagrange_weights(frac: u16) -> [f32; LAGRANGE_TAPS] {
@@ -168,6 +169,41 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
 }
 
 /// Evaluates the 8-point Lagrange resampler at fractional position `frac` (0.16)
+/// over an 8-sample stereo window using AArch64 NEON.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn resample_point_neon(window: &[[f32; 2]; LAGRANGE_TAPS], frac: u16, channels: usize) -> [f32; 2] {
+    use core::arch::aarch64::*;
+
+    let row = usize::from(frac >> 8);
+    let sub = frac & 0x00FF;
+    // SAFETY: NEON is mandatory on AArch64; `row <= 255` so `row + 1 <= 256`
+    // in `LAGRANGE_ROWS` (257 rows of 8 `f32`), and `window` holds 16 `f32`s.
+    unsafe {
+        let lo_p = LAGRANGE_ROWS[row].as_ptr();
+        let (w0, w1) = if sub == 0 {
+            (vld1q_f32(lo_p), vld1q_f32(lo_p.add(4)))
+        } else {
+            let hi_p = LAGRANGE_ROWS[row + 1].as_ptr();
+            let alpha = vdupq_n_f32(f32::from(sub) * (1.0 / 256.0));
+            let l0 = vld1q_f32(lo_p);
+            let l1 = vld1q_f32(lo_p.add(4));
+            let h0 = vld1q_f32(hi_p);
+            let h1 = vld1q_f32(hi_p.add(4));
+            (vfmaq_f32(l0, vsubq_f32(h0, l0), alpha), vfmaq_f32(l1, vsubq_f32(h1, l1), alpha))
+        };
+
+        let ptr = window.as_ptr().cast::<f32>();
+        let a = vld2q_f32(ptr);
+        let b = vld2q_f32(ptr.add(8));
+        let acc0 = vaddvq_f32(vfmaq_f32(vmulq_f32(w0, a.0), w1, b.0));
+        let acc1 =
+            if channels == 2 { vaddvq_f32(vfmaq_f32(vmulq_f32(w0, a.1), w1, b.1)) } else { acc0 };
+        [acc0, acc1]
+    }
+}
+
+/// Evaluates the 8-point Lagrange resampler at fractional position `frac` (0.16)
 /// over an 8-sample stereo window (`window[3]` is at the cursor, `window[4]` one
 /// sample ahead).
 ///
@@ -188,21 +224,29 @@ pub fn resample_point(window: &[[f32; 2]; LAGRANGE_TAPS], frac: u16, channels: u
         return unsafe { resample_point_avx2(window, frac, channels) };
     }
 
-    let w = lagrange_weights(frac);
-    let mut acc0 = 0.0_f32;
-    for (&wk, sample) in w.iter().zip(window.iter()) {
-        acc0 += wk * sample[0];
+    #[cfg(target_arch = "aarch64")]
+    {
+        resample_point_neon(window, frac, channels)
     }
-    let acc1 = if channels == 2 {
-        let mut acc = 0.0_f32;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let w = lagrange_weights(frac);
+        let mut acc0 = 0.0_f32;
         for (&wk, sample) in w.iter().zip(window.iter()) {
-            acc += wk * sample[1];
+            acc0 += wk * sample[0];
         }
-        acc
-    } else {
-        acc0
-    };
-    [acc0, acc1]
+        let acc1 = if channels == 2 {
+            let mut acc = 0.0_f32;
+            for (&wk, sample) in w.iter().zip(window.iter()) {
+                acc += wk * sample[1];
+            }
+            acc
+        } else {
+            acc0
+        };
+        [acc0, acc1]
+    }
 }
 
 /// Computes the 16.16 fixed-point cursor advance per sample across one 32-sample frame,
@@ -234,6 +278,7 @@ pub fn src_float_to_short_array(input: &[f32], output: &mut [i16]) {
 }
 
 /// Accumulates `g * src[i]` into `dst[i]` across one voice frame using scalar arithmetic.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 pub fn mix_one_bin_scalar(
     dst: &mut [f32; NUM_SAMPLES_PER_FRAME],
@@ -297,6 +342,50 @@ unsafe fn mix_one_bin_ramp_avx2(
     }
 }
 
+/// Accumulates `g * src[i]` into `dst[i]` across one voice frame using AArch64 NEON.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn mix_one_bin_neon(
+    dst: &mut [f32; NUM_SAMPLES_PER_FRAME],
+    src: &[f32; NUM_SAMPLES_PER_FRAME],
+    g: f32,
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is mandatory on AArch64 and `NUM_SAMPLES_PER_FRAME` is 32 (multiple of 4).
+    unsafe {
+        let gv = vdupq_n_f32(g);
+        let mut i = 0usize;
+        while i < NUM_SAMPLES_PER_FRAME {
+            let d = vld1q_f32(dst.as_ptr().add(i));
+            let s = vld1q_f32(src.as_ptr().add(i));
+            vst1q_f32(dst.as_mut_ptr().add(i), vfmaq_f32(d, gv, s));
+            i += 4;
+        }
+    }
+}
+
+/// Accumulates `g[i] * src[i]` into `dst[i]` across one voice frame using AArch64 NEON.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn mix_one_bin_ramp_neon(
+    dst: &mut [f32; NUM_SAMPLES_PER_FRAME],
+    src: &[f32; NUM_SAMPLES_PER_FRAME],
+    g: &[f32; NUM_SAMPLES_PER_FRAME],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is mandatory on AArch64 and `NUM_SAMPLES_PER_FRAME` is 32 (multiple of 4).
+    unsafe {
+        let mut i = 0usize;
+        while i < NUM_SAMPLES_PER_FRAME {
+            let d = vld1q_f32(dst.as_ptr().add(i));
+            let s = vld1q_f32(src.as_ptr().add(i));
+            let gv = vld1q_f32(g.as_ptr().add(i));
+            vst1q_f32(dst.as_mut_ptr().add(i), vfmaq_f32(d, gv, s));
+            i += 4;
+        }
+    }
+}
+
 /// Accumulates `g * src[i]` into `dst[i]` across one voice frame.
 #[inline]
 pub fn mix_one_bin(
@@ -312,6 +401,11 @@ pub fn mix_one_bin(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        mix_one_bin_neon(dst, src, g);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     mix_one_bin_scalar(dst, src, g);
 }
 
@@ -330,6 +424,11 @@ pub fn mix_one_bin_ramp(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        mix_one_bin_ramp_neon(dst, src, g);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for ((d, &s), &gain) in dst.iter_mut().zip(src.iter()).zip(g.iter()) {
         *d += gain * s;
     }

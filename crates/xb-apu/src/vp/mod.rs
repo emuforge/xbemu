@@ -589,11 +589,11 @@ pub struct VoiceProcessor {
 
 /// Computes the default number of voice-mixing shares for this platform.
 fn default_worker_count() -> usize {
-    #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     {
         1
     }
-    #[cfg(any(target_os = "android", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     {
         let cpus = thread::available_parallelism().map_or(1, usize::from);
         if cpus <= 2 { 1 } else { 2 }
