@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 xb-core = { path = "../../crates/xb-core" }
 # GPL-3.0-or-later. What every emuforge lab shares, at one commit.
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d" }
 log = "0.4.29"
 # (MIT OR Apache-2.0) AND IJG. The pictures of scenes, as JPEG.
 jpeg-encoder = "0.7"

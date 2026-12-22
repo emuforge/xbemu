@@ -38,7 +38,7 @@ emuforge emulators alongside original Xbox hardware emulation. **State** is *don
 | NV2A Kelvin 3D: push-buffer decoder, fixed-function, programmable VSH (`xvs`), texture shaders and register combiners (`psh`) | done (pure Rust) |
 | NV2A Vulkan 1.1+ renderer: render scaling (1x to 4x), write-tracking barriers, ZRead/ZWrite, GPL/async shader pipeline cache | done (pure Rust) |
 | MCPX APU: 256-voice VP (ADPCM-XQ, 8-point Lagrange, SVF/ParaEQ/I3DL2, 3D HRTF) | done (pure Rust) |
-| MCPX DSP56300 Global Processor and Encode Processor + scatter-gather DMA + x86-64 JIT (GP) | done (pure Rust) |
+| MCPX DSP56300 Global Processor and Encode Processor + scatter-gather DMA + x86-64 and AArch64 JIT (GP) | done (pure Rust) |
 | DVD drive (XDVDFS) and hard disk partitions (`Partition0..9`, per-title cache `Partition3..5`) | done |
 | USB OpenHCI 1.0 controller, 4-port root hub, XID gamepad | done |
 | ACPI timer port (`0x8008`), MCPX GPIO field port (`0x80C0`), AC'97 codec interface | done |

@@ -3,6 +3,41 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.4
+
+Major AArch64 and Android performance improvements, zero-copy Vulkan-to-GLES presentation on
+Android, and NV2A texture and barrier correctness fixes.
+
+### Notable changes
+
+- **AArch64 CPU JIT (`xb-cpu-interp`):** Added single-instruction direct block-to-block chaining
+  with automatic unpatching on self-modifying code, page-table remaps, and trap-range changes;
+  shrunk the indirect-branch lookup table to 256 KiB to stay L2-resident; and added inline
+  zero-flag/condition evaluation (`JE`/`JNE`, `SETcc`, `ADD`/`INC`/`DEC`).
+- **AArch64 MCPX audio (`xb-apu`):** Added an AArch64 Motorola DSP56300 JIT recompiler for the
+  Global Processor (backed by `forge-jit-memory`), AArch64 NEON kernels for 8-point Lagrange
+  resampling and 3D HRTF filtering, inline voice processing on Android to eliminate per-frame
+  worker futex wakeups, hoisted HRTF lock acquisition, and bulk single-page ADPCM/PCM reads.
+- **Zero-copy Android presentation (`xb-gpu`, `xb-core`, `xbemu`, `forge-app`):** Added
+  `VK_ANDROID_external_memory_android_hardware_buffer` and `SYNC_FD` triple-buffered Vulkan
+  compute-to-`image2D` export imported directly into OpenGL ES as RGBA `HardwarePicture` frames,
+  eliminating CPU framebuffer readbacks and texture uploads on supported Android GPUs.
+- **NV2A GPU fixes and TBDR barriers (`xb-gpu`):** Fixed software-decoded texture sign handling
+  for bump/signed formats (`V8U8`, `Q8W8V8U8`, `V16U16`, `HILO16`), fixed missing inter-pass
+  Vulkan memory barriers on tile-based mobile GPUs, and narrowed layout transition barriers from
+  `ALL_COMMANDS` to layout-specific stage and access masks.
+- **Android app and `forge` updates:** Picked up `KEEP_SCREEN_ON` during gameplay, updated
+  landscape touch controls and stick-click buttons, integer scaling from launch, and Android
+  background-resume fixes from `forge`.
+
+### Documentation and attribution
+
+- [Using xbemu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Performance](performance.md) | [Architecture](architecture.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md)
+- Credits and GPL-3.0-or-later lineage: [Attribution](../ATTRIBUTION.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/)
+
 ## 0.1.3
 
 The same emulation as 0.1.2. A game streamed from an emuforge server is encoded where the GPU drew it.

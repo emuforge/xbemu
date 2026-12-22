@@ -63,10 +63,13 @@ native AArch64 machine code:
   implementations of MMX and the most frequent SSE forms, and double-precision hardware
   instructions for common x87 forms. Unhandled forms fall back seamlessly to the interpreter's
   handlers.
-- **Dispatcher and chaining:** Compiled blocks transition directly through an AArch64 dispatcher
-  and return to the Rust run loop whenever a kick is pending, `EIP` enters the trap range, a
-  write-tracking protection update needs acknowledgment, a guest store hits a decoded code line, or
-  the target block is uncompiled / has changed page-table entries.
+- **Dispatcher and chaining:** Compiled blocks transition directly via patched single-instruction
+  branches (`B rel26`) for direct exits (unpatched automatically on self-modifying code,
+  page-table remaps, or trap-range changes) and fall back to a 256 KiB L2-resident indirect lookup
+  table for computed targets. Hot flag checks (`JE`/`JNE`, `SETcc`, and `ADD`/`INC`/`DEC` host
+  condition codes) execute inline. Execution returns to the Rust run loop whenever a kick is
+  pending, `EIP` enters the trap range, a write-tracking protection update needs acknowledgment, a
+  guest store hits a decoded code line, or the target block is uncompiled.
 - **Executable memory:** Uses forge's shared `forge-jit-memory` crate: dual-mapped RW/RX memory on
   Linux and Android, `MAP_JIT` with cache invalidation on macOS. Hardened-runtime signed macOS
   builds require the `com.apple.security.cs.allow-jit` entitlement; without it, `InterpCpu` falls

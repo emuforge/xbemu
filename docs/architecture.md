@@ -29,7 +29,7 @@ other; when a lower crate needs a machine service, it defines a trait that `xb-c
 | L2 | `xb-kernel` | Host-side `xboxkrnl.exe`: export table, scheduler, sync objects, SEH, virtual/contiguous/pool memory, loader, crypto, wait-loop prover |
 | L2 | `xb-devices` | USB OpenHCI 1.0 controller, 4-port root hub, XID gamepad, ACPI/GPIO ports, AC'97 codec interface, nvnet link-down stub |
 | L2 | `xb-gpu` | Pure-Rust NV2A register front end, vblank/PTIMER timing, push-buffer/Kelvin decoder, shader compiler, and `ash` Vulkan 1.1+ renderer |
-| L2 | `xb-apu` | Pure-Rust MCPX APU: registers, 256-voice VP, Motorola DSP56300 GP/EP cores with x86-64 JIT, scatter-gather DMA |
+| L2 | `xb-apu` | Pure-Rust MCPX APU: registers, 256-voice VP, Motorola DSP56300 GP/EP cores with x86-64 and AArch64 GP JIT, scatter-gather DMA |
 | L3 | `xb-core` | Machine assembly (`Core`), process-lifetime GPU/RAM ownership, `GpuHost`/`ApuHost`/`Bus`/`Platform` wiring, savestates, restarts |
 | apps | `apps/xbemu` | Standalone app (`forge-app` wrapper, menu, controls, `--control`, `--core`, Android `NativeActivity`) |
 | apps | `apps/xbemu-core` | Dynamic `forge-c` shared library (`emuforge.h`) for multi-system front ends |
@@ -187,10 +187,11 @@ and [Kernel exports](hw/kernel-exports.md). Layout invariants every crate relies
 - `Core::step(&pads)` updates controller state and returns `CoreState` without ever waiting.
 - `Core::set_frame_waker` registers a callback invoked by `xb-gpu` whenever a new front frame is
   published.
-- `Core::shared_picture` (zero-copy Vulkan-to-OpenGL FD export when `Core::gpu_uuids` matches the
-  front end's GPU and driver) or `Core::read_picture` / `Core::read_picture_now` (host memory
-  readback) retrieves the post-processed picture after FXAA (if enabled) and the console's gamma
-  ramp pass. Window scaling and overlays belong to the front end.
+- `Core::shared_picture` (zero-copy Vulkan-to-OpenGL FD export on Unix when `Core::gpu_uuids`
+  matches the front end's GPU and driver), `Core::ahb_picture` (zero-copy Android `AHardwareBuffer`
+  Vulkan-to-GLES export with `SYNC_FD` fences), or `Core::read_picture` / `Core::read_picture_now`
+  (host memory readback) retrieves the post-processed picture after FXAA (if enabled) and the
+  console's gamma ramp pass. Window scaling and overlays belong to the front end.
 - `Core::set_running(false)` pauses `guest-cpu` first, waits until `Kernel::run` yields, and only
   then pauses NV2A vblank and `apu.frame`. Opening the `forge-app` menu uses this path so a guest
   waiting on the GPU cannot deadlock during pause.

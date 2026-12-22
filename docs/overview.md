@@ -27,8 +27,8 @@ processor and DSP56300 recompiler (`xb-apu`), is now pure Rust with no vendored 
 - **Pure-Rust NV2A GPU and MCPX APU.** The NV2A push-buffer decoder, GLSL-to-SPIR-V compiler,
   `ash`-based Vulkan renderer ([NV2A shaders](hw/nv2a-shaders.md),
   [NV2A Vulkan](hw/nv2a-vulkan.md)), voice processor, and Motorola DSP56300 interpreter and x86-64
-  JIT ([MCPX APU](hw/mcpx-apu.md)) are written in Rust, removing the vendored C/C++ build
-  dependencies.
+  / AArch64 GP JIT ([MCPX APU](hw/mcpx-apu.md)) are written in Rust, removing the vendored C/C++
+  build dependencies.
 - **Portable CPU backends and host optimizations.** An x86-64 translator with zero-base guest
   memory and fault-based kick polling on Linux x86-64 ([x86-64 translator](hw/cpu-x64.md)), a
   portable Rust interpreter with an AArch64 JIT for Apple silicon, Linux arm64, Android, and

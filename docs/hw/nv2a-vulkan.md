@@ -92,9 +92,13 @@ probes `GpuCaps` and `GpuQuirks` (overridable via `XBASED_HLE_CAPS` and `XBASED_
   one Vulkan compute pass over the newest front frame on the renderer's queue, applying optional
   FXAA 3.11 Quality (`forge-extra-aa`) followed by the console's 256-entry RGB gamma ramp, and
   outputs top-down 8-bit RGBA:
-  - **Zero-copy GPU sharing (`Core::shared_picture` on Unix):** Exports shared Vulkan buffers and
-    semaphores as opaque file descriptors imported directly by `forge-app`'s OpenGL context when
-    `Core::gpu_uuids` confirms matching device and driver.
+  - **Zero-copy GPU sharing (`Core::shared_picture` on Unix, `Core::ahb_picture` on Android):**
+    On Unix, exports shared Vulkan buffers and semaphores as opaque file descriptors imported
+    directly by `forge-app`'s OpenGL context when `Core::gpu_uuids` confirms matching device and
+    driver. On Android, exports triple-buffered `R8G8B8A8_UNORM` `AHardwareBuffer` images (written
+    directly via compute `image2D`) and `SYNC_FD` fences through
+    `VK_ANDROID_external_memory_android_hardware_buffer`, `VK_EXT_queue_family_foreign`, and
+    `VK_KHR_external_semaphore_fd` so `forge-app` samples them via `EGLImage` without CPU readback.
   - **Host memory readback (`Core::read_picture`, `Core::read_picture_now`):** Copies the compute
     pass output into host-mapped staging memory when GPU sharing is unavailable or in headless
     front ends (`xbemu-lab`).

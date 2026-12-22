@@ -4,14 +4,14 @@ The Xbox's audio processing unit (APU) sits inside the MCPX southbridge and is d
 DirectSound (statically linked into every title; there is no kernel audio API). `crates/xb-apu`
 emulates the entire device in pure Rust: register interface, 256-voice Voice Processor (VP),
 Global Processor (GP) and Encode Processor (EP) Motorola DSP56300 cores, scatter-gather DSP DMA,
-and an x86-64 JIT recompiler for the GP.
+and x86-64 and AArch64 JIT recompilers for the GP.
 
 Source map (`crates/xb-apu/src/`): `device.rs` (MMIO routing, IRQ evaluation, `apu.frame` thread,
 pacing, savestate section `APU `), `regs.rs` (register/voice/notifier bitfields), `shared.rs`
 (cross-thread shared state and RAM pointer wrapper), `vp/` (`mod.rs`, `adpcm.rs`, `resample.rs`,
 `svf.rs`, `hrtf.rs`), `gp_ep.rs` (GP/EP wrappers and stereo/5.1 folding), `dsp/` (`cpu.rs`,
-`emu.rs`, `dma.rs`, `regs.rs`, `rec.rs`, `x64.rs`), and `sink.rs` (`AudioSink`, `ring_sink`,
-`NullSink`).
+`emu.rs`, `dma.rs`, `regs.rs`, `rec.rs`, `rec_decode.rs`, `rec_a64.rs`, `x64.rs`, `a64.rs`), and
+`sink.rs` (`AudioSink`, `ring_sink`, `NullSink`).
 
 ## Bus interface and register windows
 
@@ -61,7 +61,8 @@ block (5.33 ms) pushed to the `AudioSink`.
    - Resamples to 48 kHz via 8-point Lagrange interpolation (`resample.rs`).
    - Applies DLS2 state-variable low-pass, ParaEQ, and I3DL2 filters (`svf.rs`), or 3D HRTF
      filtering (`hrtf.rs`, toggleable live via the `3D audio (HRTF)` setting). Uses AVX2/FMA
-     kernels on x86-64 hosts that support them.
+     kernels on x86-64 and NEON kernels on AArch64, with single-page bulk ADPCM/PCM reads and
+     inline Android voice processing to avoid per-frame worker futex overhead.
    - Mixes into up to 8 of 32 mixbins, writes updated voice state back to guest RAM, posts buffer
      or segment completion notifiers/interrupts, and traps idle voices to the front end.
 2. **Global Processor (`gp_ep.rs`, `dsp/`):** A Motorola DSP56300 core running DirectSound's or the
@@ -80,7 +81,7 @@ block (5.33 ms) pushed to the `AudioSink`.
 - **Full DSP mode (`Audio DSP = Full DSP`):** Runs both GP and EP to completion every frame and
   plays the EP's first output FIFO.
 
-## Motorola DSP56300 core, DMA, and x86-64 JIT (`src/dsp/`)
+## Motorola DSP56300 core, DMA, and JIT recompilers (`src/dsp/`)
 
 - **Interpreter (`cpu.rs`, `emu.rs`, `regs.rs`):** Full 56-bit fixed-point Data ALU arithmetic
   with saturation (`SR.SM`), parallel moves, linear/modulo/bit-reverse addressing, hardware
@@ -88,14 +89,16 @@ block (5.33 ms) pushed to the `AudioSink`.
 - **Scatter-gather DMA (`dma.rs`):** Transfers between DSP X/Y/P memories and guest RAM circular
   scratch buffers and output FIFOs using the page tables configured in `GPSADDR`/`GPFADDR` and
   `EPSADDR`/`EPFADDR`, with zero-copy fast paths when contiguous.
-- **x86-64 JIT recompiler (`rec.rs`, `x64.rs`):** Enabled by default on x86-64 via the
-  `dsp-recompiler` Cargo feature (`XBASED_DSP_REC=0` forces the interpreter). Emits native x86-64
-  machine code from a self-contained safe-Rust assembler (`x64.rs`) directly against `DspCore`,
-  caching 56-bit accumulators in `r12`/`r13`, eliminating dead CCR flags, chaining `LogicSr` mode
-  switches, compiling bit-branch instructions (`Aa`/`Qq`/`Ea`), and running `DO`/`JSR`/`RTS`
-  inline. **Used for GP only:** EP stays on the interpreter because titles commonly modify EP
-  P-RAM every frame. `cargo test -p xb-apu` verifies JIT output differentially against the
-  interpreter.
+- **x86-64 and AArch64 JIT recompilers (`rec.rs`, `rec_decode.rs`, `rec_a64.rs`, `x64.rs`, `a64.rs`):**
+  Enabled by default on x86-64 and AArch64 (`macos`, `linux`, `android`) via the `dsp-recompiler`
+  Cargo feature (`XBASED_DSP_REC=0` forces the interpreter). Emits native machine code from
+  self-contained pure-Rust assemblers (`x64.rs` and `a64.rs`, backed by `forge-jit-memory` on
+  AArch64) directly against `DspCore`, caching 56-bit accumulators in callee-saved registers,
+  eliminating dead CCR flags, chaining blocks and `LogicSr` mode switches, compiling bit-branch
+  instructions (`Aa`/`Qq`/`Ea`), and running `DO`/`JSR`/`RTS` inline. **Used for GP only:** EP
+  stays on the interpreter because titles commonly modify EP P-RAM every frame.
+  `cargo test -p xb-apu` verifies JIT output differentially against the interpreter across manual
+  instruction tests and 300-program randomized fuzzing.
 
 ## Frame thread pacing and DirectSound mailbox waits
 
