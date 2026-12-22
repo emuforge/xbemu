@@ -79,6 +79,7 @@
 //! `xb_mem::Ram`'s copies: no Rust reference to it exists.
 #![expect(unsafe_code, reason = "runs generated code, which calls back with raw pointers")]
 
+use std::collections::HashMap;
 use std::mem::offset_of;
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
@@ -86,6 +87,7 @@ use std::ptr::NonNull;
 use iced_x86::{Code as C, Mnemonic, OpKind, Register};
 use xb_cpu::Bus;
 
+use super::Compiled;
 use super::a64::Asm;
 use crate::cpu::{Flow, InterpCpu, Snap, Step, Stop};
 use crate::fast::{ADD, AND, CMP, Ea, NONE, OR, SUB, TEST, Uop, XOR, ea_of, is_jcc, small_alu};
@@ -110,23 +112,13 @@ const H_LOAD64: u32 = 5;
 const H_STORE64: u32 = 6;
 const H_FAPPLY: u32 = 7;
 
-/// Instructions of a block before its body: the prologue and the loads of
-/// the tables and the dispatcher's pointers ([`generate`]). The dispatcher
-/// enters a block here.
-const PROLOGUE: usize = 16;
-
 /// Registers holding [`State::chain`] for the dispatcher: the links, the
 /// kick flag and the generation counter.
 const LINKS: u32 = 25;
 const KICK: u32 = 26;
 const GENERATION: u32 = 27;
 
-/// A block's code past the prologue, which the dispatcher branches to.
-pub(crate) fn body(entry: usize) -> usize {
-    entry + 4 * PROLOGUE
-}
-
-const _: () = assert!(crate::cache::FAST == 1 << 16, "the dispatcher masks with 0xffff");
+const _: () = assert!(crate::cache::FAST == 1 << 13, "the dispatcher masks with 0x1fff");
 const _: () = assert!(size_of::<crate::cache::Link>() == 32, "the dispatcher indexes with lsl #5");
 
 /// Where generated code finds what it uses in the [`InterpCpu`].
@@ -155,11 +147,12 @@ struct Off {
     xmm: u32,
     mxcsr: u32,
     /// [`State::chain`], [`State::trap_lo`], [`State::trap_hi`],
-    /// [`State::cur`] and `Mem::seen`.
+    /// [`State::cur`], [`State::pending_link`] and `Mem::seen`.
     chain: u32,
     trap_lo: u32,
     trap_hi: u32,
     cur: u32,
+    pending_link: u32,
     seen: u32,
 }
 
@@ -190,6 +183,7 @@ impl Off {
             trap_lo: o(offset_of!(InterpCpu, jit.trap_lo)),
             trap_hi: o(offset_of!(InterpCpu, jit.trap_hi)),
             cur: o(offset_of!(InterpCpu, jit.cur)),
+            pending_link: o(offset_of!(InterpCpu, jit.pending_link)),
             seen: o(offset_of!(InterpCpu, mem.seen)),
         }
     }
@@ -216,11 +210,25 @@ impl Off {
             && [self.tmp, self.chain, self.trap_hi, self.seen]
                 .into_iter()
                 .all(|v| v.is_multiple_of(8) && v + 16 < 32768)
-            && [self.trap_lo, self.cur].into_iter().all(|v| v.is_multiple_of(4) && v < 16384)
+            && [self.trap_lo, self.cur, self.pending_link]
+                .into_iter()
+                .all(|v| v.is_multiple_of(4) && v < 16384)
             && [self.helpers, self.tables]
                 .into_iter()
                 .all(|v| v.is_multiple_of(8) && v + 64 < 32768)
     }
+}
+
+/// One patchable constant-target exit in generated code.
+struct ExitSite {
+    /// Address of the single `b` instruction in [`CodeMemory`].
+    patch_addr: usize,
+    /// Original `b slow_exit` word restored when the target is invalidated.
+    slow_word: u32,
+    /// Constant guest target EIP of this exit.
+    target_eip: u32,
+    /// Block index this site is currently patched to jump to, if any.
+    linked_to: Option<u32>,
 }
 
 /// The code generator's part of an [`InterpCpu`].
@@ -245,6 +253,8 @@ pub(crate) struct State {
     trap_hi: u64,
     /// The index of the block whose code is running.
     cur: u32,
+    /// 1-based exit site index left by an unpatched direct exit, or 0.
+    pending_link: u32,
     /// The dispatcher's address, when there is a code buffer.
     dispatch: usize,
     /// The addresses of the page table, the restriction per physical page,
@@ -253,6 +263,10 @@ pub(crate) struct State {
     tables: [usize; 4],
     /// Physical pages of RAM.
     pages: u32,
+    /// All patchable direct-exit sites in the current code buffer.
+    exits: Vec<ExitSite>,
+    /// Incoming patched exit site indices per target block index.
+    incoming: HashMap<u32, Vec<u32>>,
     /// Blocks run as host code, for the tests.
     runs: u64,
 }
@@ -302,9 +316,12 @@ impl State {
             trap_lo: 0,
             trap_hi: 0,
             cur: 0,
+            pending_link: 0,
             dispatch: 0,
             tables,
             pages,
+            exits: Vec::new(),
+            incoming: HashMap::new(),
             runs: 0,
         };
         state.place_dispatcher();
@@ -323,7 +340,10 @@ impl State {
 
     /// The trap range, as `InterpCpu::set_trap_range` sets it.
     pub(crate) fn set_trap(&mut self, trap: (u32, u64)) {
-        (self.trap_lo, self.trap_hi) = trap;
+        if (self.trap_lo, self.trap_hi) != trap {
+            self.unlink_all();
+            (self.trap_lo, self.trap_hi) = trap;
+        }
     }
 
     /// The block whose code ran last, for a status that stopped in it.
@@ -331,22 +351,143 @@ impl State {
         self.cur
     }
 
-    /// Compiles a block: `Continue(Some(entry))`, `Continue(None)` when
+    /// Compiles a block: `Continue(Some(compiled))`, `Continue(None)` when
     /// this CPU generates no code, or `Break` when the code buffer is full
     /// (the caller drops every block and calls [`State::reset`]).
-    pub(crate) fn compile(&mut self, ops: &[Uop]) -> ControlFlow<(), Option<usize>> {
+    pub(crate) fn compile<F: Fn(u32) -> Option<(u32, usize)>>(
+        &mut self,
+        block: u32,
+        start: u32,
+        ops: &[Uop],
+        resolve: F,
+    ) -> ControlFlow<(), Option<Compiled>> {
         let Some(buf) = &mut self.buf else {
             return ControlFlow::Continue(None);
         };
-        let code = generate(ops, &self.off, self.pages, buf.next() as usize, self.dispatch);
-        match buf.push_words(&code) {
-            Some(entry) => ControlFlow::Continue(Some(entry as usize)),
+        let base = buf.next() as usize;
+        let first_exit_id = self.exits.len() as u32;
+        let trap = (self.trap_lo, self.trap_hi);
+        let built = generate(
+            ops,
+            &self.off,
+            self.pages,
+            base,
+            self.dispatch,
+            block,
+            start,
+            ops.as_ptr() as usize,
+            first_exit_id,
+            trap,
+            resolve,
+        );
+        match buf.push_words(&built.code) {
+            Some(entry) => {
+                debug_assert_eq!(entry as usize, base);
+                for (k, site) in built.exits.into_iter().enumerate() {
+                    let exit_id = first_exit_id + k as u32;
+                    if let Some(target_bi) = site.linked_to {
+                        self.incoming.entry(target_bi).or_default().push(exit_id);
+                    }
+                    self.exits.push(site);
+                }
+                ControlFlow::Continue(Some(Compiled {
+                    entry: base,
+                    chain: base + 4 * built.chain_pos,
+                    body: base + 4 * built.body_pos,
+                }))
+            }
             None => ControlFlow::Break(()),
         }
     }
 
+    /// Returns the exit site left by the last unpatched direct exit, if any.
+    pub(crate) fn take_pending_link(&mut self) -> Option<u32> {
+        let id = self.pending_link;
+        self.pending_link = 0;
+        (id != 0).then(|| id - 1)
+    }
+
+    /// Patches direct exit `exit_id` to jump directly to `target_chain`.
+    pub(crate) fn link_exit(
+        &mut self,
+        exit_id: u32,
+        target_block: u32,
+        target_eip: u32,
+        target_chain: usize,
+    ) {
+        if target_eip >= self.trap_lo && u64::from(target_eip) < self.trap_hi {
+            return;
+        }
+        let Some(buf) = &mut self.buf else {
+            return;
+        };
+        let Some(site) = self.exits.get_mut(exit_id as usize) else {
+            return;
+        };
+        if site.target_eip != target_eip || site.linked_to.is_some() {
+            return;
+        }
+        let word = Asm::b_far_word(site.patch_addr, target_chain);
+        // SAFETY: generated code is not running while the run loop links
+        // exits, and `patch_addr` is a 4-byte-aligned `b` instruction in
+        // `buf`.
+        if unsafe { buf.patch_words(site.patch_addr as *const u8, &[word]) } {
+            site.linked_to = Some(target_block);
+            self.incoming.entry(target_block).or_default().push(exit_id);
+        }
+    }
+
+    /// Restores all direct exits patched to jump to `target_block`.
+    pub(crate) fn unlink_target(&mut self, target_block: u32) {
+        let Some(list) = self.incoming.remove(&target_block) else {
+            return;
+        };
+        let Some(buf) = &mut self.buf else {
+            return;
+        };
+        for exit_id in list {
+            if let Some(site) = self.exits.get_mut(exit_id as usize)
+                && site.linked_to == Some(target_block)
+            {
+                // SAFETY: generated code is not running while blocks are
+                // invalidated, and `slow_word` restores the original branch
+                // to the slow-exit stub.
+                unsafe { buf.patch_words(site.patch_addr as *const u8, &[site.slow_word]) };
+                site.linked_to = None;
+            }
+        }
+    }
+
+    /// Restores every active direct-chain link to its slow-exit stub.
+    fn unlink_all(&mut self) {
+        let Some(buf) = &mut self.buf else {
+            self.incoming.clear();
+            return;
+        };
+        for (target_block, list) in self.incoming.drain() {
+            for exit_id in list {
+                if let Some(site) = self.exits.get_mut(exit_id as usize)
+                    && site.linked_to == Some(target_block)
+                {
+                    // SAFETY: generated code is not running during trap-range
+                    // updates, and `slow_word` restores the original branch.
+                    unsafe { buf.patch_words(site.patch_addr as *const u8, &[site.slow_word]) };
+                    site.linked_to = None;
+                }
+            }
+        }
+    }
+
+    /// Block indices that currently have incoming direct-chain links.
+    pub(crate) fn linked_targets(&self) -> Vec<u32> {
+        self.incoming.keys().copied().collect()
+    }
+
     /// Forgets all generated code. No block may keep an entry.
     pub(crate) fn reset(&mut self) {
+        self.pending_link = 0;
+        self.exits.clear();
+        self.incoming.clear();
         if let Some(buf) = &mut self.buf {
             buf.reset();
             self.place_dispatcher();
@@ -382,6 +523,7 @@ pub(crate) fn run(
     };
     cpu.jit.bus = Some(bus);
     cpu.jit.cur = block;
+    cpu.jit.pending_link = 0;
     cpu.jit.runs += 1;
     // SAFETY: `entry` is an address `State::compile` returned for these
     // ops, in a buffer not reset since (the cache drops every entry when it
@@ -801,7 +943,7 @@ fn dispatcher(o: &Off) -> Vec<u32> {
     a.word(0xEB0B_015F); // cmp x10, x11
     out.push(a.b_cond(1)); // b.ne
     // The link for eip.
-    a.word(0x1200_3D2B); // and w11, w9, #0xffff
+    a.word(0x1200_312B); // and w11, w9, #0x1fff
     a.word(0x8B0B_172A); // add x10, x25, x11, lsl #5
     a.ldr_w(12, 10, 0);
     a.cmp_w(12, 9);
@@ -838,11 +980,43 @@ fn dispatcher(o: &Off) -> Vec<u32> {
     a.code
 }
 
+/// Result of generating one block's code.
+struct Built {
+    code: Vec<u32>,
+    /// Word offset of the direct-chain entry inside `code`.
+    chain_pos: usize,
+    /// Word offset of the block body (past the prologue and chain entry).
+    body_pos: usize,
+    /// Patchable direct-exit sites emitted by this block.
+    exits: Vec<ExitSite>,
+}
+
 /// Generates the code of a block for a machine with `pages` pages of RAM,
 /// to be placed at `base`, with the dispatcher at `dispatch`.
-fn generate(ops: &[Uop], o: &Off, pages: u32, base: usize, dispatch: usize) -> Vec<u32> {
-    let mut g =
-        Gen { a: Asm::default(), o, pages, exits: Vec::new(), operands: None, base, dispatch };
+#[expect(clippy::too_many_arguments, reason = "internal codegen entry")]
+fn generate<F: Fn(u32) -> Option<(u32, usize)>>(
+    ops: &[Uop],
+    o: &Off,
+    pages: u32,
+    base: usize,
+    dispatch: usize,
+    block: u32,
+    start: u32,
+    ops_ptr: usize,
+    first_exit_id: u32,
+    trap: (u32, u64),
+    resolve: F,
+) -> Built {
+    let mut g = Gen {
+        a: Asm::default(),
+        o,
+        pages,
+        exits: Vec::new(),
+        direct_exits: Vec::new(),
+        operands: None,
+        base,
+        dispatch,
+    };
     g.a.prologue();
     for k in 0..4 {
         g.a.ldr_x(PT + k, 19, o.tables + 8 * k);
@@ -850,21 +1024,80 @@ fn generate(ops: &[Uop], o: &Off, pages: u32, base: usize, dispatch: usize) -> V
     for (k, reg) in [LINKS, KICK, GENERATION].into_iter().enumerate() {
         g.a.ldr_x(reg, 19, o.chain + 8 * k as u32);
     }
-    debug_assert_eq!(g.a.pos(), PROLOGUE);
+    let to_body = g.a.b();
+
+    // Direct-chain entry: checks kick and write-tracking generation, updates
+    // `cur` and `x20`, and falls straight through into the block body.
+    let chain_pos = g.a.pos();
+    g.a.ldrb(10, KICK, 0);
+    let kick_leave = g.a.cbnz_w(10);
+    g.a.ldr_x(10, GENERATION, 0);
+    g.a.ldr_x(11, 19, o.seen);
+    g.a.word(0xEB0B_015F); // cmp x10, x11
+    let gen_leave = g.a.b_cond(1); // b.ne
+    g.a.mov_w_imm(10, block);
+    g.a.str_w(10, 19, o.cur);
+    g.a.mov_x_imm(20, ops_ptr as u64);
+
+    let body_pos = g.a.pos();
+    g.a.patch(to_body, body_pos);
     let mut open = true;
     for (i, u) in ops.iter().enumerate() {
         open = g.uop(i as u32, u);
     }
     if open && let Some(last) = ops.last() {
-        g.set_eip(last.next);
-        g.finish();
+        g.direct_exit(last.next);
     }
+
+    // Cold leave stub for `chain_entry` when kicked or generation changed.
+    let leave_pos = g.a.pos();
+    g.a.patch(kick_leave, leave_pos);
+    g.a.patch(gen_leave, leave_pos);
+    g.set_eip(start);
+    g.a.zero_x0();
+    let leave_to_exit = g.a.b();
+
+    // Cold slow-exit stubs for each constant-target direct exit.
+    let mut built_exits = Vec::with_capacity(g.direct_exits.len());
+    let direct_exits = std::mem::take(&mut g.direct_exits);
+    for (k, (patch_pos, target_eip)) in direct_exits.into_iter().enumerate() {
+        let slow_pos = g.a.pos();
+        let exit_id = first_exit_id + k as u32;
+        g.set_eip(target_eip);
+        g.a.mov_w_imm(10, exit_id + 1);
+        g.a.str_w(10, 19, o.pending_link);
+        g.a.zero_x0();
+        let to_epi = g.a.b();
+        g.exits.push(to_epi);
+
+        let patch_addr = base + 4 * patch_pos;
+        let slow_addr = base + 4 * slow_pos;
+        let slow_word = Asm::b_far_word(patch_addr, slow_addr);
+        let in_trap = target_eip >= trap.0 && u64::from(target_eip) < trap.1;
+        let resolved = if in_trap {
+            None
+        } else if target_eip == start {
+            Some((block, base + 4 * chain_pos))
+        } else {
+            resolve(target_eip)
+        };
+        let (init_word, linked_to) = match resolved {
+            Some((target_bi, target_chain)) => {
+                (Asm::b_far_word(patch_addr, target_chain), Some(target_bi))
+            }
+            None => (slow_word, None),
+        };
+        g.a.code[patch_pos] = init_word;
+        built_exits.push(ExitSite { patch_addr, slow_word, target_eip, linked_to });
+    }
+
     let exit = g.a.pos();
+    g.a.patch(leave_to_exit, exit);
     g.a.epilogue();
     for at in std::mem::take(&mut g.exits) {
         g.a.patch(at, exit);
     }
-    g.a.code
+    Built { code: g.a.code, chain_pos, body_pos, exits: built_exits }
 }
 
 /// An `Asm` load or store of a register at an offset (`ldrb`, `strh`, ...).
@@ -896,6 +1129,8 @@ struct Gen<'a> {
     pages: u32,
     /// Branches to the epilogue, patched when its place is known.
     exits: Vec<usize>,
+    /// Patchable direct-exit slots `(patch_pos, target_eip)`.
+    direct_exits: Vec<(usize, u32)>,
     /// The instruction whose operands are still in `w10`, `w11` and `w12`
     /// and how its flags were recorded: a conditional jump right after it
     /// can test them with host flags.
@@ -929,10 +1164,16 @@ impl Gen<'_> {
     }
 
     /// The block is over, `eip` is stored and `w9` holds it: on to the
-    /// dispatcher.
+    /// dispatcher (used for dynamic/indirect branch targets).
     fn finish(&mut self) {
         let here = self.base + 4 * self.a.pos();
         self.a.b_far(here, self.dispatch);
+    }
+
+    /// Emits a single patchable `b` slot targeting constant guest `target_eip`.
+    fn direct_exit(&mut self, target_eip: u32) {
+        let patch_pos = self.a.b();
+        self.direct_exits.push((patch_pos, target_eip));
     }
 
     fn call(&mut self, helper: u32) {
@@ -1472,16 +1713,16 @@ impl Gen<'_> {
         self.a.str_w(12, 19, self.o.res);
     }
 
-    /// For a conditional jump at `i` on condition `cc`, right after an
-    /// instruction whose operands are still in registers: sets the host
+    /// For a conditional jump or `SETcc` at `i` on condition `cc`, right after
+    /// an instruction whose operands are still in registers: sets the host
     /// flags from them and returns the host condition equal to `cc`.
     ///
     /// After `SUB`/`CMP`, a host `cmp a, b` has the guest's ZF, SF and OF in
     /// Z, N and V, and the guest's CF inverted in C, so each guest condition
-    /// but parity has a host one. After a logic operation the guest's CF
-    /// and OF are 0 and ZF and SF the result's: `cmp result, #0` (C = 1,
-    /// V = 0) gives the same table the same meaning. `ADD`'s carry is not
-    /// inverted, so its jumps use the helper.
+    /// but parity has a host one. After `ADD`, a host `cmn a, b` has Z, N, V
+    /// and uninverted C (so B/AE swap HS/LO). After a logic operation the
+    /// guest's CF and OF are 0 and ZF and SF the result's (`cmp res, #0`).
+    /// After `INC`/`DEC`, `cmp res, #0` gives ZF and SF (E/NE/S/NS).
     fn host_cond(&mut self, i: u32, cc: u8) -> Option<u32> {
         let (at, kind) = self.operands?;
         if at + 1 != i {
@@ -1489,7 +1730,7 @@ impl Gen<'_> {
         }
         // Guest conditions O NO B AE E NE BE A S NS P NP L GE LE G as host
         // VS VC LO HS EQ NE LS HI MI PL - - LT GE LE GT.
-        const HOST: [Option<u32>; 16] = [
+        const HOST_SUB: [Option<u32>; 16] = [
             Some(6),
             Some(7),
             Some(3),
@@ -1507,13 +1748,109 @@ impl Gen<'_> {
             Some(13),
             Some(12),
         ];
-        let cond = HOST[usize::from(cc & 15)]?;
+        // For `cmn` (ADD): C is exact x86 CF (not inverted), so B=HS(2), AE=LO(3);
+        // BE/A combine CF and ZF with uninverted C, so fall back for those two.
+        const HOST_ADD: [Option<u32>; 16] = [
+            Some(6),
+            Some(7),
+            Some(2),
+            Some(3),
+            Some(0),
+            Some(1),
+            None,
+            None,
+            Some(4),
+            Some(5),
+            None,
+            None,
+            Some(11),
+            Some(10),
+            Some(13),
+            Some(12),
+        ];
+        let c = usize::from(cc & 15);
         match kind {
-            Op::Sub => self.a.cmp_w(10, 11),
-            Op::Logic => self.a.cmp_w_imm(12, 0),
-            _ => return None,
+            Op::Sub => {
+                let cond = HOST_SUB[c]?;
+                self.a.cmp_w(10, 11);
+                Some(cond)
+            }
+            Op::Logic => {
+                let cond = HOST_SUB[c]?;
+                self.a.cmp_w_imm(12, 0);
+                Some(cond)
+            }
+            Op::Add => {
+                let cond = HOST_ADD[c]?;
+                self.a.cmn_w(10, 11);
+                Some(cond)
+            }
+            Op::Inc | Op::Dec => {
+                let cond = match c {
+                    4 => 0, // E -> EQ
+                    5 => 1, // NE -> NE
+                    8 => 4, // S -> MI
+                    9 => 5, // NS -> PL
+                    _ => return None,
+                };
+                self.a.cmp_w_imm(12, 0);
+                Some(cond)
+            }
+            _ => None,
         }
-        Some(cond)
+    }
+
+    /// Evaluates ZF into `w0` (1 if zero flag is set, 0 otherwise) without
+    /// calling `H_COND`.
+    fn eval_zf_into_w0(&mut self) {
+        self.a.ldrb(10, 19, self.o.op);
+        let lazy = self.a.cbnz_w(10);
+        // Op::Stored: ZF is bit 6 of `flags.bits`.
+        self.a.ldr_w(10, 19, self.o.bits);
+        self.a.word(0x5306_1940); // ubfx w0, w10, #6, #1
+        let done = self.a.b();
+        let lazy_pos = self.a.pos();
+        self.a.patch(lazy, lazy_pos);
+        // Lazy: ZF is `(res & (u32::MAX >> (32 - size))) == 0`.
+        self.a.ldr_w(10, 19, self.o.res);
+        self.a.ldr_w(11, 19, self.o.size);
+        self.a.mov_w_imm(12, 32);
+        self.a.sub_w(12, 12, 11);
+        self.a.word(0x1280_000D); // movn w13, #0 (0xffff_ffff)
+        self.a.word(0x1ACC_25AD); // lsr w13, w13, w12
+        self.a.word(0x6A0D_015F); // tst w10, w13
+        self.a.cset_w(0, 0); // cset w0, eq
+        let here = self.a.pos();
+        self.a.patch(done, here);
+    }
+
+    /// Loads CF (0 or 1) into `w0`, avoiding `H_CF` for Stored, Logic, Inc
+    /// and Dec.
+    fn load_cf_into_w0(&mut self) {
+        self.a.ldrb(13, 19, self.o.op);
+        let from_bits_0 = self.a.cbz_w(13);
+        self.a.cmp_w_imm(13, Op::Logic as u32);
+        let is_logic = self.a.b_cond(0); // b.eq
+        self.a.cmp_w_imm(13, Op::Inc as u32);
+        let from_bits_inc = self.a.b_cond(0); // b.eq
+        self.a.cmp_w_imm(13, Op::Dec as u32);
+        let from_bits_dec = self.a.b_cond(0); // b.eq
+        self.a.mov_x(0, 19);
+        self.call(H_CF);
+        let done_call = self.a.b();
+        let logic_pos = self.a.pos();
+        self.a.patch(is_logic, logic_pos);
+        self.a.mov_w_imm(0, 0);
+        let done_logic = self.a.b();
+        let bits_pos = self.a.pos();
+        self.a.patch(from_bits_0, bits_pos);
+        self.a.patch(from_bits_inc, bits_pos);
+        self.a.patch(from_bits_dec, bits_pos);
+        self.a.ldr_w(0, 19, self.o.bits);
+        self.a.word(0x1200_0000); // and w0, w0, #1
+        let here = self.a.pos();
+        self.a.patch(done_call, here);
+        self.a.patch(done_logic, here);
     }
 
     /// `x15` = the host address of the 32-bit operand at `ea` when it can
@@ -1559,8 +1896,7 @@ impl Gen<'_> {
     /// `INC`/`DEC` of a doubleword in memory, as [`Gen::incdec`] does it
     /// for a register.
     fn incdec_mem(&mut self, i: u32, u: &Uop, inc: bool) {
-        self.a.mov_x(0, 19);
-        self.call(H_CF);
+        self.load_cf_into_w0();
         self.a.word(0x2A00_03E3); // mov w3, w0
         let mut slow = Vec::new();
         self.rmw_addr(&u.ea, &mut slow);
@@ -1745,12 +2081,11 @@ impl Gen<'_> {
         true
     }
 
-    /// `INC`/`DEC` of a register: the carry is kept (the helper reads it
-    /// from the flags as they are, before anything changes them), the rest
-    /// recorded as `Flags::lazy` records them.
-    fn incdec(&mut self, r: u8, inc: bool) {
-        self.a.mov_x(0, 19);
-        self.call(H_CF);
+    /// `INC`/`DEC` of a register: the carry is kept (read from the flags as
+    /// they are, before anything changes them), the rest recorded as
+    /// `Flags::lazy` records them.
+    fn incdec(&mut self, i: u32, r: u8, inc: bool) {
+        self.load_cf_into_w0();
         self.a.ldr_w(14, 19, self.o.bits);
         self.a.mov_w_imm(15, !ARITH);
         self.a.and_w(14, 14, 15);
@@ -1763,7 +2098,8 @@ impl Gen<'_> {
             self.a.sub_w_imm(12, 10, 1);
         }
         self.a.str_w(12, 19, self.gpr(r));
-        self.a.mov_w_imm(13, if inc { Op::Inc } else { Op::Dec } as u32);
+        let kind = if inc { Op::Inc } else { Op::Dec };
+        self.a.mov_w_imm(13, kind as u32);
         self.a.strb(13, 19, self.o.op);
         self.a.mov_w_imm(13, 32);
         self.a.str_w(13, 19, self.o.size);
@@ -1771,6 +2107,7 @@ impl Gen<'_> {
         self.a.str_w(10, 19, self.o.a);
         self.a.str_w(11, 19, self.o.b);
         self.a.str_w(12, 19, self.o.res);
+        self.operands = Some((i, kind));
     }
 
     /// `w0` = the zero-extended byte or word operand `rm` of instruction
@@ -2468,9 +2805,19 @@ impl Gen<'_> {
                 if n > 7 {
                     return false;
                 }
-                self.a.mov_x(0, 19);
-                self.a.mov_w_imm(1, ins.condition_code() as u32 - 1);
-                self.call(H_COND);
+                let cc = (ins.condition_code() as u32 - 1) as u8;
+                if let Some(cond) = self.host_cond(i, cc) {
+                    self.a.cset_w(0, cond);
+                } else if cc == 4 || cc == 5 {
+                    self.eval_zf_into_w0();
+                    if cc == 5 {
+                        self.a.word(0x5200_0000); // eor w0, w0, #1
+                    }
+                } else {
+                    self.a.mov_x(0, 19);
+                    self.a.mov_w_imm(1, u32::from(cc));
+                    self.call(H_COND);
+                }
                 self.a.strb(0, 19, self.gpr8(n as u8));
             }
             _ => return false,
@@ -2748,7 +3095,7 @@ impl Gen<'_> {
                 self.lazy(kind, 8);
             }
             C::Inc_r32 | C::Inc_rm32 | C::Dec_r32 | C::Dec_rm32 if !mem => {
-                self.incdec(u.rm, matches!(code, C::Inc_r32 | C::Inc_rm32));
+                self.incdec(i, u.rm, matches!(code, C::Inc_r32 | C::Inc_rm32));
             }
             C::Inc_rm32 | C::Dec_rm32 => self.incdec_mem(i, u, code == C::Inc_rm32),
             C::Shl_rm32_imm8
@@ -2855,19 +3202,21 @@ impl Gen<'_> {
                 self.a.str_w(0, 19, self.gpr(u.r));
             }
             C::Jmp_rel8_32 | C::Jmp_rel32_32 => {
-                self.set_eip(u.imm);
-                self.finish();
+                self.direct_exit(u.imm);
                 return false;
             }
             C::Call_rel32_32 => {
                 self.a.mov_w_imm(2, u.next);
                 self.push(i);
                 // A push that changed code goes back to the run loop, which
-                // drops the blocks it changed, rather than on to the
-                // dispatcher.
+                // drops the blocks it changed, rather than chaining directly.
+                let ok = self.a.cbz_x(0);
                 self.set_eip(u.imm);
-                self.exit_if_status();
-                self.finish();
+                let exit = self.a.b();
+                self.exits.push(exit);
+                let here = self.a.pos();
+                self.a.patch(ok, here);
+                self.direct_exit(u.imm);
                 return false;
             }
             C::Retnd | C::Retnd_imm16 => {
@@ -2884,28 +3233,22 @@ impl Gen<'_> {
                 return false;
             }
             _ if is_jcc(u.ins.mnemonic()) && u.ins.op0_kind() == OpKind::NearBranch32 => {
-                if let Some(cond) = self.host_cond(i, u.r) {
-                    // The flags of the instruction before, from its
-                    // operands (constants do not disturb host flags).
-                    self.a.mov_w_imm(9, u.imm);
-                    let taken = self.a.b_cond(cond);
-                    self.a.mov_w_imm(9, u.next);
-                    let here = self.a.pos();
-                    self.a.patch(taken, here);
-                    self.a.str_w(9, 19, self.o.eip);
-                    self.finish();
-                    return false;
-                }
-                self.a.mov_x(0, 19);
-                self.a.mov_w_imm(1, u32::from(u.r));
-                self.call(H_COND);
-                self.a.mov_w_imm(9, u.next);
-                let not_taken = self.a.cbz_w(0);
-                self.a.mov_w_imm(9, u.imm);
+                let taken = if let Some(cond) = self.host_cond(i, u.r) {
+                    // The flags of the instruction before, from its operands.
+                    self.a.b_cond(cond)
+                } else if u.r == 4 || u.r == 5 {
+                    self.eval_zf_into_w0();
+                    if u.r == 4 { self.a.cbnz_w(0) } else { self.a.cbz_w(0) }
+                } else {
+                    self.a.mov_x(0, 19);
+                    self.a.mov_w_imm(1, u32::from(u.r));
+                    self.call(H_COND);
+                    self.a.cbnz_w(0)
+                };
+                self.direct_exit(u.next);
                 let here = self.a.pos();
-                self.a.patch(not_taken, here);
-                self.a.str_w(9, 19, self.o.eip);
-                self.finish();
+                self.a.patch(taken, here);
+                self.direct_exit(u.imm);
                 return false;
             }
             _ => self.handler(i),

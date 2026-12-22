@@ -221,32 +221,43 @@ impl Mem {
 
     // ---- the page table (Mapper) ----
 
-    pub(crate) fn map(&mut self, va: u32, pa: u32, len: u32, access: Access) {
+    pub(crate) fn map(&mut self, va: u32, pa: u32, len: u32, access: Access) -> bool {
         let bits = match access {
             Access::None => PRESENT,
             Access::Read => PRESENT | READ,
             Access::ReadWrite => PRESENT | READ | WRITE,
         };
-        self.set(va, pa, len, bits);
+        self.set(va, pa, len, bits)
     }
 
-    pub(crate) fn map_mmio(&mut self, va: u32, pa: u32, len: u32) {
-        self.set(va, pa, len, PRESENT | READ | WRITE | MMIO);
+    pub(crate) fn map_mmio(&mut self, va: u32, pa: u32, len: u32) -> bool {
+        self.set(va, pa, len, PRESENT | READ | WRITE | MMIO)
     }
 
-    pub(crate) fn unmap(&mut self, va: u32, len: u32) {
+    pub(crate) fn unmap(&mut self, va: u32, len: u32) -> bool {
         let first = (va / PAGE) as usize;
+        let mut changed = false;
         for e in self.pt.iter_mut().skip(first).take(len.div_ceil(PAGE) as usize) {
-            *e = 0;
+            if *e != 0 {
+                *e = 0;
+                changed = true;
+            }
         }
+        changed
     }
 
-    fn set(&mut self, va: u32, pa: u32, len: u32, bits: u32) {
+    fn set(&mut self, va: u32, pa: u32, len: u32, bits: u32) -> bool {
         let first = (va / PAGE) as usize;
         let n = (len.div_ceil(PAGE) as usize).min(PAGES - first);
+        let mut changed = false;
         for i in 0..n {
-            self.pt[first + i] = pa.wrapping_add((i as u32) * PAGE) & !(PAGE - 1) | bits;
+            let val = pa.wrapping_add((i as u32) * PAGE) & !(PAGE - 1) | bits;
+            if self.pt[first + i] != val {
+                self.pt[first + i] = val;
+                changed = true;
+            }
         }
+        changed
     }
 
     /// The page-table entry of `va`.

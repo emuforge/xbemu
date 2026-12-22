@@ -216,12 +216,23 @@ impl InterpCpu {
     /// Drops the blocks on pages guest stores changed.
     fn flush_smc(&mut self) {
         while let Some(p) = self.mem.smc.pop() {
-            self.cache.invalidate_page(p, &mut self.mem);
+            self.cache.invalidate_page(p, &mut self.mem, &mut self.jit);
+        }
+    }
+
+    /// Unpatches direct-chain links whose target block is no longer current
+    /// after a page-table change.
+    fn unlink_stale_targets(&mut self) {
+        for bi in self.jit.linked_targets() {
+            if !self.cache.current(bi, &self.mem) {
+                self.jit.unlink_target(bi);
+            }
         }
     }
 
     fn exec(&mut self, bus: &mut dyn Bus) -> Exit {
         self.mem.enter();
+        let _ = self.jit.take_pending_link();
         let exit = loop {
             if self.kick.load(Ordering::Relaxed) && self.kick.swap(false, Ordering::AcqRel) {
                 break Exit::Kicked;
@@ -230,9 +241,10 @@ impl InterpCpu {
             if eip >= self.trap.0 && u64::from(eip) < self.trap.1 {
                 break Exit::Trap;
             }
-            let bi = match self.cache.lookup(eip, &self.mem) {
+            let pending_link = self.jit.take_pending_link();
+            let bi = match self.cache.lookup(eip, &self.mem, &mut self.jit) {
                 Some(b) => b,
-                None => match self.cache.decode(eip, &mut self.mem, self.trap) {
+                None => match self.cache.decode(eip, &mut self.mem, self.trap, &mut self.jit) {
                     Ok(b) => b,
                     Err(DecodeError::Fault(f)) => match self.page_fault(f, bus) {
                         Some(e) => break e,
@@ -252,28 +264,36 @@ impl InterpCpu {
             // A block boundary: `protect` waits at most for this block
             // (string instructions acknowledge as they go).
             self.mem.poll();
-            let mut entry = self.cache.entry(bi);
-            if entry.is_none() && self.cache.became_hot(bi) {
-                match self.jit.compile(&ops) {
-                    ControlFlow::Continue(Some(e)) => {
-                        self.cache.set_entry(bi, e);
-                        entry = Some(e);
+            let mut compiled = self.cache.entry(bi);
+            if compiled.is_none() && self.cache.became_hot(bi) {
+                let start = self.cache.start(bi);
+                let cache = &self.cache;
+                let mem = &self.mem;
+                match self
+                    .jit
+                    .compile(bi, start, &ops, |target| cache.compiled_chain_at(target, mem))
+                {
+                    ControlFlow::Continue(Some(c)) => {
+                        self.cache.set_entry(bi, c);
+                        compiled = Some(c);
                     }
                     ControlFlow::Continue(None) => {}
                     ControlFlow::Break(()) => {
                         // No room for more host code: every block goes, and
                         // with them every address into the code.
                         self.cache.put_ops(bi, ops);
-                        self.cache.clear(&mut self.mem);
-                        self.jit.reset();
+                        self.cache.clear(&mut self.mem, &mut self.jit);
                         continue;
                     }
                 }
             }
-            let leave = match entry {
-                Some(entry) => {
-                    self.cache.link(bi, jit::body(entry), ops.as_ptr());
-                    self.run_native(entry, &ops, bi, bus)
+            let leave = match compiled {
+                Some(c) => {
+                    if let Some(exit_id) = pending_link {
+                        self.jit.link_exit(exit_id, bi, eip, c.chain);
+                    }
+                    self.cache.link(bi, c.body, ops.as_ptr());
+                    self.run_native(c.entry, &ops, bi, bus)
                 }
                 None => self.run_ops(&ops, bi, bus),
             };
@@ -593,15 +613,21 @@ impl InterpCpu {
 
 impl Mapper for InterpCpu {
     fn map(&mut self, va: u32, pa: u32, len: u32, access: Access) {
-        self.mem.map(va, pa, len, access);
+        if self.mem.map(va, pa, len, access) {
+            self.unlink_stale_targets();
+        }
     }
 
     fn map_mmio(&mut self, va: u32, pa: u32, len: u32) {
-        self.mem.map_mmio(va, pa, len);
+        if self.mem.map_mmio(va, pa, len) {
+            self.unlink_stale_targets();
+        }
     }
 
     fn unmap(&mut self, va: u32, len: u32) {
-        self.mem.unmap(va, len);
+        if self.mem.unmap(va, len) {
+            self.unlink_stale_targets();
+        }
     }
 }
 
@@ -654,7 +680,7 @@ impl Cpu for InterpCpu {
         let first = pa / 0x1000;
         let last = pa.saturating_add(len - 1) / 0x1000;
         for p in first..=last {
-            self.cache.invalidate_page(p, &mut self.mem);
+            self.cache.invalidate_page(p, &mut self.mem, &mut self.jit);
         }
     }
 }

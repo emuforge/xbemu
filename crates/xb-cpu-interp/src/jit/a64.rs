@@ -81,6 +81,23 @@ impl Asm {
         }
     }
 
+    /// Loads a 64-bit constant into `xD` (one to four instructions).
+    pub(super) fn mov_x_imm(&mut self, d: u32, imm: u64) {
+        if imm == 0 {
+            self.emit(0xD280_0000 | d);
+            return;
+        }
+        let mut first = true;
+        for shift in 0..4u32 {
+            let chunk = ((imm >> (16 * shift)) & 0xFFFF) as u32;
+            if chunk != 0 {
+                let op = if first { 0xD280_0000 } else { 0xF280_0000 };
+                self.emit(op | shift << 21 | chunk << 5 | d);
+                first = false;
+            }
+        }
+    }
+
     /// `movz x0, #0`.
     pub(super) fn zero_x0(&mut self) {
         self.emit(0xD280_0000);
@@ -162,6 +179,11 @@ impl Asm {
     /// `cmp wN, wM`.
     pub(super) fn cmp_w(&mut self, n: u32, m: u32) {
         self.emit(0x6B00_001F | m << 16 | n << 5);
+    }
+
+    /// `cmn wN, wM` (`adds wzr, wN, wM`).
+    pub(super) fn cmn_w(&mut self, n: u32, m: u32) {
+        self.emit(0x2B00_001F | m << 16 | n << 5);
     }
 
     /// `ldr wT, [xN, xM, lsl #2]`.
@@ -354,12 +376,18 @@ impl Asm {
         self.emit(0x1400_0000)
     }
 
+    /// The word for `b target` sitting at address `here`; the two are within
+    /// 128 MiB.
+    pub(super) fn b_far_word(here: usize, target: usize) -> u32 {
+        let delta = (target as i64 - here as i64) / 4;
+        debug_assert!((-(1 << 25)..1 << 25).contains(&delta));
+        0x1400_0000 | (delta as u32 & 0x03FF_FFFF)
+    }
+
     /// `b target`, for an instruction that will sit at address `here`;
     /// the two are within 128 MiB.
     pub(super) fn b_far(&mut self, here: usize, target: usize) {
-        let delta = (target as i64 - here as i64) / 4;
-        debug_assert!((-(1 << 25)..1 << 25).contains(&delta));
-        self.emit(0x1400_0000 | (delta as u32 & 0x03FF_FFFF));
+        self.emit(Self::b_far_word(here, target));
     }
 
     /// `cbz xT, <later>`.
@@ -456,6 +484,11 @@ mod tests {
         assert_eq!(one(|a| a.lsr12(12, 11)), [0x530C_7D6C]); // lsr w12, w11, #12
         assert_eq!(one(|a| a.cmp_w_imm(9, 0xFFC)), [0x713F_F13F]); // cmp w9, #0xffc
         assert_eq!(one(|a| a.cmp_w(12, 13)), [0x6B0D_019F]); // cmp w12, w13
+        assert_eq!(one(|a| a.cmn_w(10, 11)), [0x2B0B_015F]); // cmn w10, w11
+        assert_eq!(
+            one(|a| a.mov_x_imm(20, 0xDEF0_9ABC_5678_1234)),
+            [0xD282_4694, 0xF2AA_CF14, 0xF2D3_5794, 0xF2FB_DE14]
+        );
         assert_eq!(one(|a| a.ldr_w_idx4(11, 21, 10)), [0xB86A_7AAB]); // ldr w11, [x21, x10, lsl #2]
         assert_eq!(one(|a| a.ldr_w_idx(0, 23, 12)), [0xB86C_6AE0]); // ldr w0, [x23, x12]
         assert_eq!(one(|a| a.str_w_idx(2, 23, 12)), [0xB82C_6AE2]); // str w2, [x23, x12]

@@ -24,6 +24,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use iced_x86::{Decoder, DecoderError, DecoderOptions, FlowControl};
 
+use crate::jit::{self, Compiled};
 use crate::mem::{Mem, PageFault};
 
 /// Fast multiplicative hasher for `u32` guest addresses and page indices.
@@ -55,7 +56,9 @@ const MAX_LEN: usize = 64;
 const MAX_BLOCKS: usize = 1 << 17;
 /// Entries in the direct-mapped lookup in front of the map, and in the
 /// table of [`Link`]s; generated code masks addresses with `FAST - 1`.
-pub(crate) const FAST: usize = 1 << 16;
+/// Direct branches chain block-to-block without touching [`Link`]s, so 8K
+/// entries (256 KiB) stay resident in L2 cache for indirect branches.
+pub(crate) const FAST: usize = 1 << 13;
 /// Runs after which a block is worth compiling to host code.
 const HOT_AFTER: u32 = 3;
 /// Times a page's blocks may be dropped before its code is no longer
@@ -79,7 +82,7 @@ pub(crate) struct Block {
     /// Times the block has run.
     runs: u32,
     /// Its host code (`jit`), once compiled.
-    entry: Option<usize>,
+    entry: Option<Compiled>,
 }
 
 /// Why no block could be made.
@@ -174,12 +177,29 @@ impl Cache {
     }
 
     /// Block `i`'s host code, if it has been compiled.
-    pub(crate) fn entry(&self, i: u32) -> Option<usize> {
+    pub(crate) fn entry(&self, i: u32) -> Option<Compiled> {
         self.blocks[i as usize].entry
     }
 
-    pub(crate) fn set_entry(&mut self, i: u32, entry: usize) {
+    pub(crate) fn set_entry(&mut self, i: u32, entry: Compiled) {
         self.blocks[i as usize].entry = Some(entry);
+    }
+
+    /// The guest start address of block `i`.
+    pub(crate) fn start(&self, i: u32) -> u32 {
+        self.blocks[i as usize].start
+    }
+
+    /// If a valid, current, compiled block starts at `eip`, returns its
+    /// block index and direct-chain entry address.
+    pub(crate) fn compiled_chain_at(&self, eip: u32, mem: &Mem) -> Option<(u32, usize)> {
+        let slot = (eip as usize) & (FAST - 1);
+        let (s, i1) = self.fast[slot];
+        let bi = if s == eip && i1 != 0 { i1 - 1 } else { *self.by_start.get(&eip)? };
+        if !self.current(bi, mem) {
+            return None;
+        }
+        Some((bi, self.blocks[bi as usize].entry?.chain))
     }
 
     /// Counts a run of block `i`; true when it has now run often enough to
@@ -210,8 +230,10 @@ impl Cache {
         self.blocks[i as usize].valid
     }
 
-    fn current(&self, i: u32, mem: &Mem) -> bool {
-        let b = &self.blocks[i as usize];
+    pub(crate) fn current(&self, i: u32, mem: &Mem) -> bool {
+        let Some(b) = self.blocks.get(i as usize) else {
+            return false;
+        };
         b.valid
             && mem.entry(b.start) == b.pte[0]
             && (b.pte[1] == 0 || mem.entry(b.end_page()) == b.pte[1])
@@ -219,7 +241,7 @@ impl Cache {
 
     /// The valid block starting at `eip`.
     #[inline]
-    pub(crate) fn lookup(&mut self, eip: u32, mem: &Mem) -> Option<u32> {
+    pub(crate) fn lookup(&mut self, eip: u32, mem: &Mem, jit: &mut jit::State) -> Option<u32> {
         let slot = (eip as usize) & (FAST - 1);
         let (s, i1) = self.fast[slot];
         if s == eip && i1 != 0 && self.current(i1 - 1, mem) {
@@ -230,7 +252,7 @@ impl Cache {
             self.fast[slot] = (eip, i + 1);
             Some(i)
         } else {
-            self.drop_block(i, mem);
+            self.drop_block(i, mem, jit);
             None
         }
     }
@@ -241,9 +263,10 @@ impl Cache {
         eip: u32,
         mem: &mut Mem,
         trap: (u32, u64),
+        jit: &mut jit::State,
     ) -> Result<u32, DecodeError> {
         if self.blocks.len() >= MAX_BLOCKS {
-            self.clear(mem);
+            self.clear(mem, jit);
         }
         let mut bytes = match mem.fetch_page(eip) {
             Ok(Some(b)) => b,
@@ -323,14 +346,16 @@ impl Cache {
         }
         if let Some(old) = self.by_start.insert(eip, idx) {
             self.unlink(old);
+            jit.unlink_target(old);
             self.blocks[old as usize].valid = false;
         }
         self.fast[(eip as usize) & (FAST - 1)] = (eip, idx + 1);
         Ok(idx)
     }
 
-    fn drop_block(&mut self, i: u32, _mem: &Mem) {
+    fn drop_block(&mut self, i: u32, _mem: &Mem, jit: &mut jit::State) {
         self.unlink(i);
+        jit.unlink_target(i);
         let b = &mut self.blocks[i as usize];
         b.valid = false;
         b.entry = None;
@@ -342,21 +367,21 @@ impl Cache {
     }
 
     /// Drops every block holding bytes of physical page `page`.
-    pub(crate) fn invalidate_page(&mut self, page: u32, mem: &mut Mem) {
+    pub(crate) fn invalidate_page(&mut self, page: u32, mem: &mut Mem, jit: &mut jit::State) {
         if let Some(list) = self.by_page.remove(&page) {
             if !list.is_empty() {
                 let n = self.churn.entry(page).or_default();
                 *n = n.saturating_add(1);
             }
             for i in list {
-                self.drop_block(i, mem);
+                self.drop_block(i, mem, jit);
             }
         }
         mem.clear_code(page);
     }
 
     /// Drops everything.
-    pub(crate) fn clear(&mut self, mem: &mut Mem) {
+    pub(crate) fn clear(&mut self, mem: &mut Mem, jit: &mut jit::State) {
         for &p in self.by_page.keys() {
             mem.clear_code(p);
         }
@@ -365,6 +390,7 @@ impl Cache {
         self.by_page.clear();
         self.fast.fill((0, 0));
         self.links.fill(Link::default());
+        jit.reset();
     }
 }
 

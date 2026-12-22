@@ -486,4 +486,84 @@ mod compiled {
             None => println!("note: this host has no code generator; both runs were interpreted"),
         }
     }
+
+    /// Direct block chaining must unpatch cleanly when a target block is
+    /// modified (SMC), remapped via `Mapper::map`, or placed inside a new
+    /// trap range.
+    #[test]
+    fn direct_chaining_unpatches_on_smc_remap_and_trap_change() {
+        let ram = Ram::new(8 << 20).unwrap();
+        let mut cpu = InterpCpu::new(ram.clone());
+        cpu.cache.hot_after = 1;
+        cpu.map(CODE, CODE, 0x3000, Access::ReadWrite);
+        cpu.set_trap_range(CODE + 0x3000, 0x1000);
+
+        // Page 0 (CODE + 0x0000): loop `dec ecx; jnz +0` calling/jumping to
+        // page 1 (CODE + 0x1000), which adds 1 to eax and jumps back to loop.
+        // At CODE + 0x0000:
+        //   jmp CODE + 0x1000       (E9 FB 0F 00 00) -> next = CODE + 5
+        // At CODE + 0x0005:
+        //   dec ecx                 (49)
+        //   jnz CODE + 0x0000       (75 F8) -> 0x0008 - 8 = 0x0000
+        //   jmp CODE + 0x3000       (E9 F3 2F 00 00) -> trap!
+        let mut p0 = vec![0x90u8; 0x1000];
+        p0[0] = 0xE9;
+        p0[1..5].copy_from_slice(&(0x1000i32 - 5).to_le_bytes());
+        p0[5] = 0x49; // dec ecx
+        p0[6] = 0x75; // jnz rel8
+        p0[7] = (-8i8) as u8;
+        p0[8] = 0xE9;
+        p0[9..13].copy_from_slice(&(0x3000i32 - 13).to_le_bytes());
+        ram.write(CODE, &p0);
+
+        // Page 1 (PA = CODE + 0x1000): `add eax, 1; jmp CODE + 0x0005`
+        let mut p1 = vec![0x90u8; 0x1000];
+        p1[0..3].copy_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        p1[3] = 0xE9;
+        p1[4..8].copy_from_slice(&(5i32 - 0x1008).to_le_bytes());
+        ram.write(CODE + 0x1000, &p1);
+
+        // Page 2 (PA = CODE + 0x2000): `add eax, 10; jmp CODE + 0x0005`
+        let mut p2 = vec![0x90u8; 0x1000];
+        p2[0..3].copy_from_slice(&[0x83, 0xC0, 0x0A]); // add eax, 10
+        p2[3] = 0xE9;
+        p2[4..8].copy_from_slice(&(5i32 - 0x1008).to_le_bytes());
+        ram.write(CODE + 0x2000, &p2);
+
+        let mut ctx = Context::default();
+        ctx.regs.eip = CODE;
+        ctx.regs.gpr[0] = 0; // EAX
+        ctx.regs.gpr[1] = 10; // ECX
+        let exit = cpu.run(&mut ctx, &mut xb_cpu_x64::testing::NoBus, RunFlags::default());
+        assert_eq!(exit, Exit::Trap);
+        assert_eq!(ctx.regs.gpr[0], 10);
+
+        // 1. Page-table remap: map VA CODE + 0x1000 -> PA CODE + 0x2000 (+10).
+        cpu.map(CODE + 0x1000, CODE + 0x2000, 0x1000, Access::ReadWrite);
+        ctx.regs.eip = CODE;
+        ctx.regs.gpr[0] = 0;
+        ctx.regs.gpr[1] = 10;
+        let exit = cpu.run(&mut ctx, &mut xb_cpu_x64::testing::NoBus, RunFlags::default());
+        assert_eq!(exit, Exit::Trap);
+        assert_eq!(ctx.regs.gpr[0], 100, "direct chain must unlink after Mapper::map");
+
+        // 2. Host code invalidation (SMC / invalidate_code): patch `add eax, 10` -> `add eax, 3`.
+        ram.write(CODE + 0x2000 + 2, &[3]);
+        cpu.invalidate_code(CODE + 0x2000, 4);
+        ctx.regs.eip = CODE;
+        ctx.regs.gpr[0] = 0;
+        ctx.regs.gpr[1] = 10;
+        let exit = cpu.run(&mut ctx, &mut xb_cpu_x64::testing::NoBus, RunFlags::default());
+        assert_eq!(exit, Exit::Trap);
+        assert_eq!(ctx.regs.gpr[0], 30, "direct chain must unlink after invalidate_code");
+
+        // 3. Trap-range update covering CODE + 0x1000 must break the direct link.
+        cpu.set_trap_range(CODE + 0x1000, 0x1000);
+        ctx.regs.eip = CODE;
+        ctx.regs.gpr[0] = 0;
+        ctx.regs.gpr[1] = 10;
+        let exit = cpu.run(&mut ctx, &mut xb_cpu_x64::testing::NoBus, RunFlags::default());
+        assert_eq!(exit, Exit::Trap);
+        assert_eq!(ctx.regs.eip, CODE + 0x1000, "direct chain must unlink after set_trap_range");
+    }
 }

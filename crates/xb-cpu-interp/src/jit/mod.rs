@@ -22,11 +22,24 @@ mod a64;
 ))]
 mod native;
 
+/// Entry points of a compiled block.
+#[derive(Clone, Copy)]
+pub(crate) struct Compiled {
+    /// Rust entry (runs the prologue, then jumps to `body`).
+    pub(crate) entry: usize,
+    /// Direct-chain entry (checks kick and write-tracking generation, sets
+    /// `cur` and `ops`, then falls through into `body`).
+    pub(crate) chain: usize,
+    /// Dispatcher entry (runs the block body directly after the dispatcher
+    /// has already checked kick/generation and set `cur`/`ops`).
+    pub(crate) body: usize,
+}
+
 #[cfg(all(
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "android")
 ))]
-pub(crate) use native::{State, body, run};
+pub(crate) use native::{State, run};
 
 #[cfg(not(all(
     target_arch = "aarch64",
@@ -39,6 +52,7 @@ mod none {
 
     use xb_cpu::Bus;
 
+    use super::Compiled;
     use crate::cpu::{InterpCpu, Step};
     use crate::fast::Uop;
 
@@ -58,8 +72,33 @@ mod none {
         }
 
         /// Never compiles: `Continue(None)`.
-        pub(crate) fn compile(&mut self, _ops: &[Uop]) -> ControlFlow<(), Option<usize>> {
+        pub(crate) fn compile<F: Fn(u32) -> Option<(u32, usize)>>(
+            &mut self,
+            _block: u32,
+            _start: u32,
+            _ops: &[Uop],
+            _resolve: F,
+        ) -> ControlFlow<(), Option<Compiled>> {
             ControlFlow::Continue(None)
+        }
+
+        pub(crate) fn take_pending_link(&mut self) -> Option<u32> {
+            None
+        }
+
+        pub(crate) fn link_exit(
+            &mut self,
+            _exit_id: u32,
+            _target_block: u32,
+            _target_eip: u32,
+            _target_chain: usize,
+        ) {
+        }
+
+        pub(crate) fn unlink_target(&mut self, _target_block: u32) {}
+
+        pub(crate) fn linked_targets(&self) -> Vec<u32> {
+            Vec::new()
         }
 
         pub(crate) fn reset(&mut self) {}
@@ -85,18 +124,13 @@ mod none {
     ) -> u64 {
         0
     }
-
-    /// Never called: no block has an entry.
-    pub(crate) fn body(entry: usize) -> usize {
-        entry
-    }
 }
 
 #[cfg(not(all(
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "android")
 )))]
-pub(crate) use none::{State, body, run};
+pub(crate) use none::{State, run};
 
 /// The status generated code returns in its high half when instruction
 /// `status as u32` stopped with a result the run loop must act on
