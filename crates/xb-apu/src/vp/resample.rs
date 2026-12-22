@@ -58,6 +58,7 @@ pub const LAGRANGE_ROWS: [[f32; LAGRANGE_TAPS]; LAGRANGE_PHASES + 1] = build_lag
 /// Computes the 8 interpolated Lagrange weights for a 0.16 fixed-point fractional
 /// sample position `frac`.
 #[cfg(any(not(target_arch = "aarch64"), test))]
+#[allow(dead_code)]
 #[inline]
 #[must_use]
 pub fn lagrange_weights(frac: u16) -> [f32; LAGRANGE_TAPS] {
@@ -279,6 +280,7 @@ pub fn src_float_to_short_array(input: &[f32], output: &mut [i16]) {
 
 /// Accumulates `g * src[i]` into `dst[i]` across one voice frame using scalar arithmetic.
 #[cfg(any(not(target_arch = "aarch64"), test))]
+#[allow(dead_code)]
 #[inline]
 pub fn mix_one_bin_scalar(
     dst: &mut [f32; NUM_SAMPLES_PER_FRAME],

@@ -14,10 +14,13 @@ workspace = true
 
 [features]
 default = ["dsp-recompiler"]
-# The GP DSP's program compiled to host code (x86-64 hosts only; elsewhere, and
-# without this feature, the DSP interpreter runs it).
+# The GP DSP's program compiled to host code (x86-64 and AArch64 hosts; elsewhere,
+# and without this feature, the DSP interpreter runs it).
 dsp-recompiler = []
 
 [dependencies]
 log = "0.4.35"
 xb-types = { path = "../xb-types" }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))'.dependencies]
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26" }

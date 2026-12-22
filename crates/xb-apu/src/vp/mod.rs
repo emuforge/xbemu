@@ -1023,8 +1023,17 @@ impl VoiceProcessor {
             ([[0.0; 2]; NUM_SAMPLES_PER_FRAME], [[0.0; 6]; NUM_SAMPLES_PER_FRAME])
         } else if mon != MonitorPoint::Vp && (nbatch < VOICES_INLINE || self.num_workers <= 1) {
             let mut touched = 0u32;
+            let hrtf = self.hrtf.read().unwrap();
             for item in &batch_queue[..nbatch] {
-                self.voice_process_into(table_base, 0, mixbins, &mut touched, None, item.voice);
+                self.voice_process_into(
+                    table_base,
+                    0,
+                    mixbins,
+                    &mut touched,
+                    None,
+                    item.voice,
+                    &hrtf.entries,
+                );
                 self.voices[usize::from(item.voice)].spin.unlock();
             }
             ([[0.0; 2]; NUM_SAMPLES_PER_FRAME], [[0.0; 6]; NUM_SAMPLES_PER_FRAME])
@@ -2217,7 +2226,10 @@ impl VoiceProcessor {
         out_start: usize,
         num_samples_requested: usize,
     ) -> Option<usize> {
-        let fmt = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFF_FFFF);
+        let (voice_base, _) = self.voice_addr(table_base, v, 0);
+        let vword = |offset: u32| self.shared.ram_ld32(voice_base + u64::from(offset));
+
+        let fmt = vword(NV_PAVS_VOICE_CFG_FMT);
         let stereo = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
         let channels: usize = if stereo { 2 } else { 1 };
         let mut sample_size = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE);
@@ -2225,47 +2237,25 @@ impl VoiceProcessor {
         let mut container_size_index = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE) as usize;
         let mut container_size = CONTAINER_SIZES[container_size_index];
         let stream = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
-        let paused = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_STATE,
-            NV_PAVS_VOICE_PAR_STATE_PAUSED,
-        ) != 0;
+        let state_word = vword(NV_PAVS_VOICE_PAR_STATE);
+        let paused = get_mask(state_word, NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
         let is_loop = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_LOOP) != 0;
-        let mut ebo = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_NEXT,
-            NV_PAVS_VOICE_PAR_NEXT_EBO,
-        );
-        let mut cbo = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_OFFSET,
-            NV_PAVS_VOICE_PAR_OFFSET_CBO,
-        );
-        let lbo = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_CUR_PSH_SAMPLE,
-            NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO,
-        );
-        let ba = self.voice_get_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_CUR_PSL_START,
-            NV_PAVS_VOICE_CUR_PSL_START_BA,
-        );
+        let mut ebo = get_mask(vword(NV_PAVS_VOICE_PAR_NEXT), NV_PAVS_VOICE_PAR_NEXT_EBO);
+        let mut cbo = get_mask(vword(NV_PAVS_VOICE_PAR_OFFSET), NV_PAVS_VOICE_PAR_OFFSET_CBO);
+        let lbo = get_mask(vword(NV_PAVS_VOICE_CUR_PSH_SAMPLE), NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO);
+        let ba = get_mask(vword(NV_PAVS_VOICE_CUR_PSL_START), NV_PAVS_VOICE_CUR_PSL_START_BA);
         let samples_per_block = 1 + get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK) as usize;
         let persist = get_mask(fmt, NV_PAVS_VOICE_CFG_FMT_PERSIST) != 0;
 
-        self.voice_set_mask_nolock(
-            table_base,
-            v,
-            NV_PAVS_VOICE_PAR_STATE,
-            NV_PAVS_VOICE_PAR_STATE_NEW_VOICE,
-            0,
-        );
+        if get_mask(state_word, NV_PAVS_VOICE_PAR_STATE_NEW_VOICE) != 0 {
+            self.voice_set_mask_nolock(
+                table_base,
+                v,
+                NV_PAVS_VOICE_PAR_STATE,
+                NV_PAVS_VOICE_PAR_STATE_NEW_VOICE,
+                0,
+            );
+        }
 
         if paused {
             return None;
@@ -2376,12 +2366,19 @@ impl VoiceProcessor {
                         self.shared.vp_ram_read_slice(addr, &mut adpcm_block[..block_size]);
                     } else {
                         linear_addr = linear_addr.wrapping_add(ba);
-                        for word_index in 0..(9 * samples_per_block) {
+                        if (linear_addr % APU_PAGE_SIZE) as usize + block_size
+                            <= APU_PAGE_SIZE as usize
+                        {
                             let addr = self.get_data_ptr(sge_base, linear_addr);
-                            let word = self.shared.vp_ram_ld32(addr);
-                            adpcm_block[word_index * 4..word_index * 4 + 4]
-                                .copy_from_slice(&word.to_le_bytes());
-                            linear_addr = linear_addr.wrapping_add(4);
+                            self.shared.vp_ram_read_slice(addr, &mut adpcm_block[..block_size]);
+                        } else {
+                            for word_index in 0..(9 * samples_per_block) {
+                                let addr = self.get_data_ptr(sge_base, linear_addr);
+                                let word = self.shared.vp_ram_ld32(addr);
+                                adpcm_block[word_index * 4..word_index * 4 + 4]
+                                    .copy_from_slice(&word.to_le_bytes());
+                                linear_addr = linear_addr.wrapping_add(4);
+                            }
                         }
                     }
 
@@ -2405,6 +2402,79 @@ impl VoiceProcessor {
                     l
                 };
             } else {
+                let sample_bytes = container_size * channels;
+                let avail = (ebo - cbo + 1) as usize;
+                let todo = (num_samples_requested - sample_count).min(avail);
+                let (bulk_addr, bulk_n) = if block_size > 0
+                    && block_size == sample_bytes
+                    && block_size <= 8
+                    && todo > 1
+                {
+                    if stream {
+                        (segment_offset + u64::from(cbo) * (block_size as u64), todo)
+                    } else {
+                        let linear_addr = ba.wrapping_add(cbo.wrapping_mul(block_size as u32));
+                        let page_idx = linear_addr / APU_PAGE_SIZE;
+                        if page_idx != pcm_page {
+                            pcm_page = page_idx;
+                            pcm_page_base = self.get_data_ptr(sge_base, pcm_page * APU_PAGE_SIZE);
+                        }
+                        let page_off = (linear_addr % APU_PAGE_SIZE) as usize;
+                        let fit = (APU_PAGE_SIZE as usize - page_off) / block_size;
+                        (pcm_page_base + page_off as u64, todo.min(fit))
+                    }
+                } else {
+                    (0, 0)
+                };
+
+                if bulk_n > 1 {
+                    let mut raw_buf = [0u8; NUM_SAMPLES_PER_FRAME * 8];
+                    let total_bytes = bulk_n * block_size;
+                    self.shared.vp_ram_read_slice(bulk_addr, &mut raw_buf[..total_bytes]);
+                    for k in 0..bulk_n {
+                        let base = k * block_size;
+                        let dst_idx = (out_start + sample_count + k) * 2;
+                        for ch in 0..channels {
+                            let off = base + ch * container_size;
+                            let fval = match sample_size {
+                                NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8 => {
+                                    uint8_to_float(raw_buf[off])
+                                }
+                                NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 => {
+                                    int16_to_float(i16::from_le_bytes([
+                                        raw_buf[off],
+                                        raw_buf[off + 1],
+                                    ]))
+                                }
+                                NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24 => {
+                                    int24_to_float(i32::from_le_bytes([
+                                        raw_buf[off],
+                                        raw_buf[off + 1],
+                                        raw_buf[off + 2],
+                                        raw_buf[off + 3],
+                                    ]))
+                                }
+                                NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32 => {
+                                    int32_to_float(i32::from_le_bytes([
+                                        raw_buf[off],
+                                        raw_buf[off + 1],
+                                        raw_buf[off + 2],
+                                        raw_buf[off + 3],
+                                    ]))
+                                }
+                                _ => 0.0,
+                            };
+                            vf.resample_buf[dst_idx + ch] = fval;
+                        }
+                        if !stereo {
+                            vf.resample_buf[dst_idx + 1] = vf.resample_buf[dst_idx];
+                        }
+                    }
+                    sample_count += bulk_n;
+                    cbo += bulk_n as u32;
+                    continue;
+                }
+
                 let addr = if stream {
                     segment_offset + u64::from(cbo) * (block_size as u64)
                 } else {
@@ -2418,7 +2488,7 @@ impl VoiceProcessor {
                 };
 
                 let mut raw = [0u8; 12];
-                let read_len = (container_size * channels).min(raw.len());
+                let read_len = sample_bytes.min(raw.len());
                 self.shared.vp_ram_read_slice(addr, &mut raw[..read_len]);
 
                 for ch in 0..channels {
@@ -2587,6 +2657,7 @@ impl VoiceProcessor {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal voice processing hot path")]
     fn voice_process_into(
         &self,
         table_base: Option<u32>,
@@ -2595,6 +2666,7 @@ impl VoiceProcessor {
         touched_bins: &mut u32,
         vp_out: Option<VpOut<'_>>,
         v: u16,
+        hrtf_entries: &[HrtfEntry; HRTF_ENTRY_COUNT],
     ) {
         let idx = usize::from(v);
         let three_d = idx < MCPX_HW_MAX_3D_VOICES;
@@ -2789,9 +2861,8 @@ impl VoiceProcessor {
         // Spatial HRTF filtering or HRTF-off autocorrelation power-gain compensation.
         let mut ears = [[0.0_f32; 2]; NUM_SAMPLES_PER_FRAME];
         if spatial {
-            let hrtf = self.hrtf.read().unwrap();
             let handle = usize::from(hrtf_handle);
-            if let Some(entry) = hrtf.entries.get(handle) {
+            if let Some(entry) = hrtf_entries.get(handle) {
                 if self.shared.hrtf_enabled.load(Ordering::Relaxed) {
                     vf.hrtf.set_target_entry(entry);
                     vf.hrtf.process(&samples, &mut ears);
@@ -3037,6 +3108,7 @@ impl VoiceProcessor {
         }
         scratch.touched_bins = 0;
 
+        let hrtf = self.hrtf.read().unwrap();
         for item in queue {
             let vp_out =
                 if mon_vp { Some((&mut scratch.sample_buf, &mut scratch.sample6)) } else { None };
@@ -3047,6 +3119,7 @@ impl VoiceProcessor {
                 &mut scratch.touched_bins,
                 vp_out,
                 item.voice,
+                &hrtf.entries,
             );
         }
     }

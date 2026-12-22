@@ -5,10 +5,44 @@
 //! addressing, hardware `DO`/`REP` loops, core interrupt pipeline, peripheral registers, and
 //! scatter-gather DMA transfers to guest scratch RAM and FIFOs.
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android"),
+    feature = "dsp-recompiler"
+))]
+mod a64;
 pub mod cpu;
 pub mod dma;
 pub mod emu;
 pub mod rec;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android"),
+    feature = "dsp-recompiler"
+))]
+mod rec_a64;
+#[cfg(all(
+    feature = "dsp-recompiler",
+    any(
+        all(target_arch = "x86_64", any(unix, windows)),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux", target_os = "android")
+        )
+    )
+))]
+mod rec_decode;
+#[cfg(all(
+    feature = "dsp-recompiler",
+    any(
+        all(target_arch = "x86_64", any(unix, windows)),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux", target_os = "android")
+        )
+    )
+))]
+mod rec_test;
 pub mod regs;
 #[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
 mod x64;
@@ -116,7 +150,16 @@ impl DspPeriph for PeriphCtx<'_> {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+    #[cfg(all(
+        feature = "dsp-recompiler",
+        any(
+            all(target_arch = "x86_64", any(unix, windows)),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            )
+        )
+    ))]
     fn dma_running(&self) -> bool {
         (self.dma.control & DMA_CONTROL_RUNNING) != 0
     }

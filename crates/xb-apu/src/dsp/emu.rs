@@ -3070,7 +3070,16 @@ impl MatchFilter {
 type NonParHandler = fn(&mut DspCore, &mut dyn DspPeriph);
 
 struct OpcodeEntry {
-    #[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+    #[cfg(all(
+        feature = "dsp-recompiler",
+        any(
+            all(target_arch = "x86_64", any(unix, windows)),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            )
+        )
+    ))]
     template: &'static str,
     name: &'static str,
     mask: u32,
@@ -3102,7 +3111,16 @@ const fn make_entry(
         j += 1;
     }
     OpcodeEntry {
-        #[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+        #[cfg(all(
+            feature = "dsp-recompiler",
+            any(
+                all(target_arch = "x86_64", any(unix, windows)),
+                all(
+                    target_arch = "aarch64",
+                    any(target_os = "macos", target_os = "linux", target_os = "android")
+                )
+            )
+        ))]
         template,
         name,
         mask,
@@ -3781,14 +3799,32 @@ pub fn execute_nonparallel(dsp: &mut DspCore, op_idx: u16, periph: &mut dyn DspP
 }
 
 /// Number of entries in the non-parallel opcode table (for JIT recompiler introspection).
-#[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+#[cfg(all(
+    feature = "dsp-recompiler",
+    any(
+        all(target_arch = "x86_64", any(unix, windows)),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux", target_os = "android")
+        )
+    )
+))]
 #[must_use]
 pub const fn opcode_count() -> usize {
     NONPARALLEL_OPCODES.len()
 }
 
 /// Returns the 24-bit pattern string for non-parallel opcode index `index`.
-#[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+#[cfg(all(
+    feature = "dsp-recompiler",
+    any(
+        all(target_arch = "x86_64", any(unix, windows)),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux", target_os = "android")
+        )
+    )
+))]
 #[must_use]
 pub fn opcode_template(index: usize) -> Option<&'static str> {
     NONPARALLEL_OPCODES.get(index).map(|e| e.template)

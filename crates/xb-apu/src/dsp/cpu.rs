@@ -35,7 +35,16 @@ pub trait DspPeriph {
     fn write_peripheral(&mut self, core: &mut DspCore, address: u32, value: u32);
 
     /// Returns true while a scatter-gather DMA transfer is active.
-    #[cfg(all(target_arch = "x86_64", any(unix, windows), feature = "dsp-recompiler"))]
+    #[cfg(all(
+        feature = "dsp-recompiler",
+        any(
+            all(target_arch = "x86_64", any(unix, windows)),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            )
+        )
+    ))]
     fn dma_running(&self) -> bool {
         false
     }
