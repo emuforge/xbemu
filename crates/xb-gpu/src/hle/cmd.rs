@@ -583,6 +583,9 @@ pub struct HleCmdTex {
     pub id: u32,
     /// Xbox `X_D3DFORMAT` format code of the staged texels.
     pub xfmt: u32,
+    /// Original guest Xbox `X_D3DFORMAT` format code before software decoding
+    /// or expansion (`0` means identical to `xfmt`).
+    pub src_xfmt: u32,
     /// Width in texels.
     pub w: u32,
     /// Height in texels.

@@ -587,8 +587,8 @@ vec4 samps(uint s, vec2 uv, vec4 f, bvec4 m, bool pt) {{\n\
     return mix(f, sgn4(f), m);\n\
   if (nl > 1) {{\n\
     float lx = textureQueryLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv).x;\n\
-    int l0 = min(int(floor(lx)), nl - 1);\n\
-    float lf = lx - float(l0);\n\
+    int l0 = clamp(int(floor(lx)), 0, nl - 1);\n\
+    float lf = clamp(lx - float(l0), 0.0, 1.0);\n\
     vec4 v = sbilod(ti, si, uv, l0);\n\
     if (lf > 0.0 && l0 + 1 < nl) v = mix(v, sbilod(ti, si, uv, l0 + 1), lf);\n\
     return mix(f, v, m);\n\

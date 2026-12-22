@@ -137,7 +137,6 @@ fn wait_line_brief(head: &AtomicU32, seen: u32, ext_wake: &AtomicBool, closed: &
                 std::arch::asm!("wfe", options(nostack, preserves_flags));
             }
         }
-        return;
     }
 
     #[cfg(not(target_arch = "aarch64"))]

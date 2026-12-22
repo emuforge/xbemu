@@ -472,8 +472,11 @@ impl SurfDesc {
 pub struct TexDesc {
     /// Front-end texture object ID.
     pub id: u32,
-    /// Xbox `X_D3DFORMAT` code.
+    /// Xbox `X_D3DFORMAT` code of the staged texels.
     pub xfmt: u32,
+    /// Original guest Xbox `X_D3DFORMAT` code before software decoding or
+    /// expansion (`0` means identical to `xfmt`).
+    pub src_xfmt: u32,
     /// Width in texels.
     pub w: u32,
     /// Height in texels.
@@ -601,8 +604,11 @@ impl VkSurf {
 pub struct VkTex {
     /// Front-end texture object ID.
     pub id: u32,
-    /// Xbox `X_D3DFORMAT` code.
+    /// Xbox `X_D3DFORMAT` code of the uploaded Vulkan image.
     pub xfmt: u32,
+    /// Original guest Xbox `X_D3DFORMAT` code before software decoding or
+    /// expansion.
+    pub src_xfmt: u32,
     /// Vulkan image format.
     pub vk_fmt: vk::Format,
     /// Sampled component swizzle.
@@ -705,6 +711,106 @@ pub struct ImageSubRange {
     pub layer_count: u32,
 }
 
+#[inline]
+const fn layout_stage_access(
+    layout: vk::ImageLayout,
+    aspect: vk::ImageAspectFlags,
+    is_dst: bool,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    let is_color = aspect.contains(vk::ImageAspectFlags::COLOR);
+    match layout {
+        vk::ImageLayout::UNDEFINED if !is_dst => {
+            (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+        }
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            if is_dst {
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw(),
+                )
+            } else {
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+            },
+        ),
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            vk::PipelineStageFlags2::from_raw(
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw(),
+            ),
+            if is_dst {
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
+                )
+            } else {
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+            },
+        ),
+        vk::ImageLayout::RENDERING_LOCAL_READ_KHR => {
+            if is_color {
+                (
+                    vk::PipelineStageFlags2::from_raw(
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT.as_raw()
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+                    ),
+                    if is_dst {
+                        vk::AccessFlags2::from_raw(
+                            vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw(),
+                        )
+                    } else {
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                    },
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::from_raw(
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw()
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+                    ),
+                    if is_dst {
+                        vk::AccessFlags2::from_raw(
+                            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw(),
+                        )
+                    } else {
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    },
+                )
+            }
+        }
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags2::from_raw(
+                vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
+            ),
+            if is_dst { vk::AccessFlags2::SHADER_SAMPLED_READ } else { vk::AccessFlags2::NONE },
+        ),
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags2::TRANSFER,
+            if is_dst { vk::AccessFlags2::TRANSFER_READ } else { vk::AccessFlags2::NONE },
+        ),
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+            (vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE)
+        }
+        _ => (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            if is_dst {
+                vk::AccessFlags2::from_raw(
+                    vk::AccessFlags2::MEMORY_READ.as_raw()
+                        | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+                )
+            } else {
+                vk::AccessFlags2::MEMORY_WRITE
+            },
+        ),
+    }
+}
+
 /// Records an image layout transition barrier for `range` using
 /// [`CompatRender::pipeline_barrier2`].
 ///
@@ -721,11 +827,13 @@ pub unsafe fn cmd_transition_subrange(
     to: vk::ImageLayout,
     range: ImageSubRange,
 ) {
+    let (src_stage, src_access) = layout_stage_access(from, range.aspect, false);
+    let (dst_stage, dst_access) = layout_stage_access(to, range.aspect, true);
     let barrier = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
         .old_layout(from)
         .new_layout(to)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -1326,13 +1434,7 @@ impl SurfPool {
 
             let sub_level = if parent != 0 { level } else { 0 };
             let sub_face = if parent != 0 { face } else { 0 };
-            let is_write = matches!(
-                to,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                    | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    | vk::ImageLayout::TRANSFER_DST_OPTIMAL
-            );
-            if is_write {
+            if needs_same_layout_barrier(to) {
                 // SAFETY: Subresource barrier in GENERAL layout.
                 unsafe {
                     cmd_transition_subrange(
@@ -1392,9 +1494,11 @@ impl SurfPool {
             if let Some(s) = self.surfs.get_mut(&id) {
                 s.layout = to;
             }
-        } else if to == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
-            // Write-after-write barrier when two transfers target the same image.
-            // SAFETY: Valid `img` in `TRANSFER_DST_OPTIMAL`.
+        } else if needs_same_layout_barrier(to) {
+            // Back-to-back render passes or transfers targeting the same image
+            // have no implicit Vulkan dependency; emit a barrier so tile-based
+            // GPUs flush prior attachment/transfer writes before LOAD or write.
+            // SAFETY: Valid `img` in layout `to`.
             unsafe {
                 cmd_transition_image(dev, compat, cmd, img, aspect, to, to);
             }
@@ -1750,6 +1854,7 @@ impl SurfPool {
         let h = desc.h.max(1);
         let d = if is_volume { desc.d } else { 1 };
 
+        let src_xfmt = if desc.src_xfmt != 0 { desc.src_xfmt } else { desc.xfmt };
         let reuse = self.texs.get(&desc.id).is_some_and(|t| {
             t.xfmt == desc.xfmt
                 && t.w == w
@@ -1759,6 +1864,11 @@ impl SurfPool {
                 && t.faces == faces
         });
         if reuse {
+            let t = self.texs.get_mut(&desc.id).expect("texture present");
+            if t.src_xfmt != src_xfmt {
+                t.src_xfmt = src_xfmt;
+                self.meta_gen = self.meta_gen.wrapping_add(1);
+            }
             return Ok(self.texs.get(&desc.id).expect("texture present"));
         }
 
@@ -1885,6 +1995,7 @@ impl SurfPool {
         let tex = VkTex {
             id: desc.id,
             xfmt: desc.xfmt,
+            src_xfmt,
             vk_fmt: fmt_info.format,
             swizzle: fmt_info.swizzle,
             w,
@@ -2901,9 +3012,46 @@ unsafe fn destroy_tex_now(dev: &VkDevice, t: &VkTex) {
     }
 }
 
+#[inline]
+const fn needs_same_layout_barrier(layout: vk::ImageLayout) -> bool {
+    matches!(
+        layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            | vk::ImageLayout::RENDERING_LOCAL_READ_KHR
+            | vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_layout_barrier_covers_attachments_local_read_and_transfer_dst() {
+        assert!(needs_same_layout_barrier(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
+        assert!(needs_same_layout_barrier(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(needs_same_layout_barrier(vk::ImageLayout::RENDERING_LOCAL_READ_KHR));
+        assert!(needs_same_layout_barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+        assert!(!needs_same_layout_barrier(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+        assert!(!needs_same_layout_barrier(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
+
+        let (src_s, src_a) = layout_stage_access(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageAspectFlags::COLOR,
+            false,
+        );
+        let (dst_s, dst_a) = layout_stage_access(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageAspectFlags::COLOR,
+            true,
+        );
+        assert_eq!(src_s, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(src_a, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+        assert_eq!(dst_s, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+        assert!(dst_a.contains(vk::AccessFlags2::COLOR_ATTACHMENT_READ));
+        assert!(dst_a.contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
+    }
 
     #[test]
     fn vk_format_table_respects_caps_and_render_target_vs_texture_rules() {

@@ -1749,11 +1749,12 @@ fn init_device_on_instance(
     let drv_crash = DrvCrashTracker::new(config.crash_dir, fp);
     log::debug!(
         target: "gpu",
-        "vk: {} ({:?}, {}) quirks={} vids={} lva={} eds1={} eds2={} bindless={} host_ptr={}",
+        "vk: {} ({:?}, {}) quirks={} bc={} vids={} lva={} eds1={} eds2={} bindless={} host_ptr={}",
         probed.driver_identity.driver_name,
         probed.driver_identity.driver_id,
         probed.driver_identity.driver_info,
         quirks.format_names(),
+        probed.caps.bc,
         probed.caps.vids,
         probed.caps.legacy_vattr,
         probed.caps.eds1,

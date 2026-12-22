@@ -2212,6 +2212,7 @@ impl RenderWorker {
         let desc = TexDesc {
             id: c.id,
             xfmt: c.xfmt,
+            src_xfmt: c.src_xfmt,
             w: c.w.max(1),
             h: c.h.max(1),
             d: cd,

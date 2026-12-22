@@ -3454,6 +3454,12 @@ impl DrawEngine {
         ds: Option<(vk::ImageView, vk::ImageLayout)>,
         zbar: bool,
     ) {
+        // Flush any queued batched draws before the by-region dependency so
+        // their attachment writes are ordered before `subpassLoad` reads.
+        // SAFETY: `cmd` is recording inside an active render pass on `self.dev`.
+        unsafe {
+            let _ = self.batcher.flush(&self.dev, cmd);
+        }
         let mut mbar = [vk::MemoryBarrier2::default(); 2];
         let mut nb = 0usize;
         if rt.is_some() {
@@ -3520,7 +3526,6 @@ impl DrawEngine {
             }
             // SAFETY: `pipe_layout` includes `set2_layout` with `PUSH_DESCRIPTOR_KHR`.
             unsafe {
-                let _ = self.batcher.flush(&self.dev, cmd);
                 pd.cmd_push_descriptor_set(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -3570,7 +3575,6 @@ impl DrawEngine {
             };
             // SAFETY: Valid pooled descriptor set for the active frame slot.
             unsafe {
-                let _ = self.batcher.flush(&self.dev, cmd);
                 self.dev.device().cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -5550,12 +5554,10 @@ impl DrawEngine {
                 let cs = (tss[TSS_COLORSIGN] >> 28) & 0xF;
                 if cs != 0 && tid != 0 {
                     if let Some(t) = surf_pool.get_tex(tid) {
-                        let (xor_mask, eff) = crate::tex::tex_sign_xor(t.xfmt, cs);
-                        if xor_mask != 0 {
-                            psh_key.dot_map |= eff << (16 + 4 * s);
+                        let (eff, flipped) = stage_color_sign(t.src_xfmt, cs);
+                        psh_key.dot_map |= eff << (16 + 4 * s);
+                        if flipped {
                             psh_key.input_tex |= 1u32 << s;
-                        } else {
-                            psh_key.dot_map |= cs << (16 + 4 * s);
                         }
                     } else {
                         psh_key.dot_map |= cs << (16 + 4 * s);
@@ -5573,7 +5575,7 @@ impl DrawEngine {
                 if ko != 0 && tid != 0 {
                     let xf = surf_pool
                         .get_tex(tid)
-                        .map(|t| t.xfmt)
+                        .map(|t| t.src_xfmt)
                         .or_else(|| surf_pool.get_surf(tid).map(|sf| sf.desc.xfmt))
                         .unwrap_or(0);
                     let noalpha = matches!(
@@ -6108,6 +6110,7 @@ impl DrawEngine {
                     | (u32::from(t.is_volume) << 8)
                     | (u32::from(t.faces == 6) << 9)
                     | (1u32 << 10)
+                    | ((t.src_xfmt & 0xFF) << 11)
             };
             let sl = if let Some(&existing) = self.tex_slots.get(&tid) {
                 existing
@@ -7173,6 +7176,11 @@ fn f32_to_f16(v: f32) -> u16 {
     base.wrapping_add(((mant >> 12) & 1) as u16)
 }
 
+fn stage_color_sign(src_xfmt: u32, cs: u32) -> (u32, bool) {
+    let (xor_mask, eff) = crate::tex::tex_sign_xor(src_xfmt, cs);
+    if xor_mask != 0 { (eff, true) } else { (cs, false) }
+}
+
 fn pack_half2(a: f32, b: f32) -> u32 {
     u32::from(f32_to_f16(a)) | (u32::from(f32_to_f16(b)) << 16)
 }
@@ -7558,5 +7566,21 @@ mod tests {
             vk::Format::R16G16_SSCALED
         );
         assert_eq!(nv2a_vattr_vk_format((2 << 4) | VAT_S32K, &caps_min), vk::Format::R16G16_SINT);
+    }
+
+    #[test]
+    fn stage_color_sign_uses_original_guest_format_for_pre_flip_flag() {
+        use crate::tex::{XFMT_A4R4G4B4, XFMT_A8R8G8B8, XFMT_DXT5, XFMT_P8, XFMT_R6G5B5};
+
+        // Software-decoded DXT, P8, and A4R4G4B4 texels are never XORed by 0x80
+        // even when staged as A8R8G8B8, so `flipped` must remain false.
+        assert_eq!(stage_color_sign(XFMT_DXT5, 0b1110), (0b1110, false));
+        assert_eq!(stage_color_sign(XFMT_P8, 0b1111), (0b1111, false));
+        assert_eq!(stage_color_sign(XFMT_A4R4G4B4, 0b1110), (0b1110, false));
+
+        // Pre-flipped formats set `flipped` and mask effective channels accurately.
+        assert_eq!(stage_color_sign(XFMT_A8R8G8B8, 0b1110), (0b1110, true));
+        // R6G5B5 has no alpha channel, so requesting signed alpha must not flip bit 0.
+        assert_eq!(stage_color_sign(XFMT_R6G5B5, 0b1111), (0b1110, true));
     }
 }

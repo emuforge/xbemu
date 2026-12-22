@@ -917,6 +917,7 @@ impl PbRes {
         let _ = io.fe.reserve(HleCmd::Tex(HleCmdTex {
             id,
             xfmt: XFMT_LIN_A8R8G8B8,
+            src_xfmt: desc.fmt,
             w: desc.w,
             h: desc.h,
             d: 1,
@@ -1134,6 +1135,7 @@ impl PbRes {
         let _ = io.fe.reserve(HleCmd::Tex(HleCmdTex {
             id,
             xfmt: oxfmt,
+            src_xfmt: desc.fmt,
             w: desc.w,
             h: desc.h,
             d: depth,
@@ -1500,5 +1502,30 @@ mod tests {
         PbRes::rb_land(&mut rb, fb, 256, 1, &host);
         assert_eq!(rb.fb, fb);
         assert_eq!(rb.fb_len, 256);
+
+        // Software-decoded DXT on devices without hardware BC preserves `src_xfmt`
+        // so the backend does not misidentify unflipped DXT texels as pre-flipped A8R8G8B8.
+        let mut dxt_desc = ResDesc::new(ResKind::Texture);
+        dxt_desc.fmt = XFMT_DXT5;
+        dxt_desc.w = 4;
+        dxt_desc.h = 4;
+        dxt_desc.levels = 1;
+        let dxt_ri = res_info(&dxt_desc).expect("dxt res_info");
+        let dxt_h5 = [dxt_ri.common, 0x2000, 0, dxt_ri.format, dxt_ri.size];
+        let no_bc_host = MockResHost {
+            completed: AtomicU64::new(0),
+            caps: PbResCaps { bc: false, x4444: false, zero_copy: false, has_landing_buf: false },
+        };
+        let dxt_bytes = {
+            let mut io = PbResIo { arena: &mut arena, fe: &mut prod, mem: &mem, host: &no_bc_host };
+            pbres.tex_define(43, dxt_h5, &[], &mut io).expect("dxt tex_define")
+        };
+        assert_eq!(dxt_bytes, 16);
+        prod.commit();
+        let HleCmd::Tex(dxt_tex) = cons.pop().expect("dxt tex cmd") else {
+            panic!("expected HleCmd::Tex");
+        };
+        assert_eq!(dxt_tex.xfmt, XFMT_A8R8G8B8);
+        assert_eq!(dxt_tex.src_xfmt, XFMT_DXT5);
     }
 }
