@@ -619,7 +619,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "forge-disc",
- "forge-menu 0.1.0",
+ "forge-menu",
  "forge-pulse",
  "forge-state",
  "forge-zip",
@@ -652,11 +652,10 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=9a49aa96e80d63b17812534e32d61b8567406c26#9a49aa96e80d63b17812534e32d61b8567406c26"
 dependencies = [
  "forge-app",
  "forge-disc",
- "forge-menu 0.1.0 (git+https://github.com/emuforge/forge?rev=9a49aa96e80d63b17812534e32d61b8567406c26)",
+ "forge-menu",
  "libloading",
  "log",
  "serde",
@@ -687,7 +686,6 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=9a49aa96e80d63b17812534e32d61b8567406c26#9a49aa96e80d63b17812534e32d61b8567406c26"
 dependencies = [
  "serde",
  "serde_json",
@@ -697,11 +695,6 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-
-[[package]]
-name = "forge-menu"
-version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=9a49aa96e80d63b17812534e32d61b8567406c26#9a49aa96e80d63b17812534e32d61b8567406c26"
 
 [[package]]
 name = "forge-pulse"

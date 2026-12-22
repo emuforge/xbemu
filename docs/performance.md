@@ -12,16 +12,16 @@ optimization below is part of the standard pure-Rust build and preserves guest-v
 | `xb-cpu-x64` | Inline scaled hardware `RDTSC` | Reads host invariant TSC and scales inline without spilling XMM registers or exiting to Rust, matching `GuestClock` frequency |
 | `xb-cpu-x64` | Deferred x87/SSE `FXSAVE` / `FXRSTOR` and skipped redundant `WRGSBASE` / `LDMXCSR` | Host FPU/SSE state stays live across exits that stay on the same guest thread; `FXSAVE`/`FXRSTOR` runs only on thread switch or savestate |
 | `xb-cpu-x64` | Direct MMIO site caching and shadow call stack | Repeated accesses from a known MMIO instruction bypass host signal faults; shadow stack validates the guest return address before returning |
-| `xb-cpu-interp` | Hot-block AArch64 JIT (NEON MMX/SSE, common x87, block chaining) | Every compiled instruction matches the portable interpreter's semantics (including x87 NaN selection rules) and falls back to Rust handlers for unhandled forms |
+| `xb-cpu-interp` | Hot-block AArch64 JIT (NEON MMX/SSE, common x87, direct block chaining, inline `JE`/`JNE`/`INC`/`DEC` flag paths) | Every compiled instruction matches the portable interpreter's semantics (including x87 NaN selection rules); direct block links unpatch automatically on SMC, page-table remaps, or trap-range updates |
 | `xb-kernel` | Guest-code fast paths for 20 hot exports (`src/fast.rs`) | Critical sections, IRQL changes, and interlocked ops run in guest x86 code for the uncontended case and jump to `TRAP_VA + ordinal` on contention or pending DPCs |
 | `xb-kernel` | Inductive wait-loop prover (`src/spin.rs`) with proof caching and clock-cache induction | Proves symbolically/by bounded interpretation that a spin loop cannot alter visible state until an interrupt, another thread, or a clock deadline; materializes write-only clock stores on wakeup |
 | `xb-kernel` | Adaptive clock ticks and `O(1)` export table lookup | `xb-clock` sleeps longer when the guest is idle or in a proven wait; export dispatch indexes directly by ordinal instead of searching |
 | `xb-mem` | Lock-free PTE reads, coalesced sequential write faults, batched `set_dirty` | Reduces mutex contention and page-fault syscalls when a guest writes consecutive pages, while still calling `first_write` before any clean page opens |
 | `xb-gpu` | Command-ring pipeline lookahead and uber-shader GPL prewarming | Inspects queued `HleCmd` draws ahead of execution to kick async pipeline compiles early; prewarms uber SPIR-V and GPL libraries at startup so draws never stall waiting on shader compiles |
 | `xb-gpu` | Direct index uploads, cached texture stages/vertex declarations, reused prefetch/staging buffers, AVX2 YUV and specialized unswizzle | Removes redundant per-draw allocations, hashing, and conversions without altering rendered pixels or memory layouts |
-| `xb-gpu` | Zero-copy guest RAM import (`VK_EXT_external_memory_host`) on supported iGPUs and cross-API FD sharing | Eliminates host-to-GPU buffer copies and GPU-to-host display readbacks when hardware supports external memory |
-| `xb-apu` | Motorola DSP56300 x86-64 JIT recompiler (GP only) with bit-branching, `LogicSr` chaining, and zero-copy DSP DMA | Compiles GP DSP blocks to native x86-64 operating directly on `DspCore`, matching the interpreter instruction-for-instruction; EP stays interpreted because titles rewrite EP P-RAM every frame |
-| `xb-apu` | AVX2/FMA voice processor kernels, vectorized non-HRTF gain, inline VP fast path | Computes identical sample mixing, filtering, and resampling in SIMD registers |
+| `xb-gpu` | Zero-copy guest RAM import (`VK_EXT_external_memory_host`) on supported iGPUs, Unix opaque-FD / DMA-BUF sharing, and Android `AHardwareBuffer` Vulkan-to-GLES sharing | Eliminates host-to-GPU buffer copies and GPU-to-host display readbacks when hardware supports external memory; Android exports `R8G8B8A8_UNORM` optimal images with `SYNC_FD` fences straight to OpenGL ES |
+| `xb-apu` | Motorola DSP56300 x86-64 and AArch64 JIT recompilers (GP only) with bit-branching, `LogicSr` chaining, and zero-copy DSP DMA | Compiles GP DSP blocks to native x86-64 or AArch64 (`forge-jit-memory`) operating directly on `DspCore`, matching the interpreter instruction-for-instruction; EP stays interpreted because titles rewrite EP P-RAM every frame |
+| `xb-apu` | AVX2/FMA (x86-64) and NEON (AArch64) voice processor kernels, bulk PCM/ADPCM RAM reads, hoisted HRTF lock, inline Android VP fast path | Computes identical sample mixing, filtering, and resampling in SIMD registers without worker-thread wakeup churn on mobile |
 
 ## Key mechanisms in detail
 
@@ -79,14 +79,17 @@ Stutter from on-demand Vulkan pipeline compilation is attacked at three layers:
 ### Pure-Rust DSP56300 JIT and SIMD voice processor (`xb-apu`)
 
 - The Global Processor (GP) runs a title's effects program every 32-sample audio frame (1,500 Hz).
-  With the `dsp-recompiler` feature (on by default on x86-64), `src/dsp/rec.rs` compiles GP blocks
-  to native x86-64 using a self-contained safe-Rust encoder (`src/dsp/x64.rs`), caching 56-bit
-  accumulators `A` and `B` in `r12`/`r13`, eliminating dead flags, chaining `LogicSr` mode
-  switches, and executing hardware `DO`/`JSR`/`RTS` inline.
+  With the `dsp-recompiler` feature (on by default on x86-64 and AArch64), `src/dsp/rec.rs` and
+  `src/dsp/rec_a64.rs` share a single decoder (`src/dsp/rec_decode.rs`) and differential self-test
+  suite (`src/dsp/rec_test.rs`) to compile GP blocks to native x86-64 (`src/dsp/x64.rs`) or AArch64
+  (`src/dsp/a64.rs` backed by `forge-jit-memory`), caching 56-bit accumulators `A` and `B` in
+  registers (`r12`/`r13` on x86-64, `x20`/`x21` on AArch64), eliminating dead flags, chaining
+  `LogicSr` mode switches, and executing hardware `DO`/`JSR`/`RTS` inline.
 - The Encode Processor (EP) runs on the interpreter because titles frequently rewrite EP P-RAM
   every frame, making JIT compilation overhead counterproductive there.
-- Voice mixing uses AVX2/FMA kernels on x86-64 hosts that support them, falling back transparently
-  to portable Rust on other targets.
+- Voice mixing and 31-tap HRTF convolution use AVX2/FMA kernels on x86-64 and NEON kernels on
+  AArch64, falling back transparently to portable Rust on other targets. On Android, the voice
+  processor runs inline on the frame thread to avoid 1,500 Hz cross-thread wakeup overhead.
 
 ## How equivalence is verified
 

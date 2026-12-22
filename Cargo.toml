@@ -31,7 +31,9 @@ debug = "line-tables-only"
 
 [patch."https://github.com/emuforge/forge"]
 forge-app = { path = "../forge/crates/forge-app" }
+forge-c = { path = "../forge/crates/forge-c" }
 forge-disc = { path = "../forge/crates/forge-disc" }
 forge-extra-aa = { path = "../forge/crates/forge-extra-aa" }
 forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
+forge-lab = { path = "../forge" }
 forge-state = { path = "../forge/crates/forge-state" }
