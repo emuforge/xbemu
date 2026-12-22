@@ -542,6 +542,12 @@ impl VkDevice {
         self.caps.can_export_dmabuf
     }
 
+    /// Whether `VK_ANDROID_external_memory_android_hardware_buffer` (plus foreign queue family
+    /// and sync-fd external semaphores) was enabled on this device.
+    pub const fn can_export_ahb(&self) -> bool {
+        self.caps.ahb
+    }
+
     /// Returns the minimum host pointer alignment required by
     /// `VK_EXT_external_memory_host` (or `0` when unsupported).
     #[inline]
@@ -956,6 +962,7 @@ struct ProbedDevice {
     has_swapchain_ext: bool,
     has_export_fd_exts: bool,
     has_export_dmabuf_ext: bool,
+    has_ahb_exts: bool,
     has_export_win32_exts: bool,
     feat_core: vk::PhysicalDeviceFeatures,
     feat_11_bda: bool,
@@ -1013,6 +1020,10 @@ fn probe_physical_device(
     let has_export_dmabuf_ext = cfg!(unix)
         && has_export_fd_exts
         && has_ext(&avail_exts, ash::ext::external_memory_dma_buf::NAME);
+    let has_ahb_exts = cfg!(target_os = "android")
+        && has_ext(&avail_exts, ash::android::external_memory_android_hardware_buffer::NAME)
+        && has_ext(&avail_exts, ash::ext::queue_family_foreign::NAME)
+        && has_ext(&avail_exts, ash::khr::external_semaphore_fd::NAME);
     let has_export_win32_exts = cfg!(windows)
         && has_ext(&avail_exts, ash::khr::external_memory_win32::NAME)
         && has_ext(&avail_exts, ash::khr::external_semaphore_win32::NAME);
@@ -1274,7 +1285,7 @@ fn probe_physical_device(
         d24s8: d24s8_ok,
         vfmt3: true,
         bda: bda_ok,
-        ahb: false,
+        ahb: has_ahb_exts,
         host_ptr: host_ptr_ok,
         can_export_fd: has_export_fd_exts,
         can_export_dmabuf: has_export_dmabuf_ext,
@@ -1380,6 +1391,7 @@ fn probe_physical_device(
         has_swapchain_ext,
         has_export_fd_exts,
         has_export_dmabuf_ext,
+        has_ahb_exts,
         has_export_win32_exts,
         feat_core: core_f,
         feat_11_bda: bda_ok,
@@ -1539,6 +1551,12 @@ fn init_device_on_instance(
             push_ext(&mut dev_exts, ash::ext::external_memory_dma_buf::NAME);
         }
     }
+    let ahb_appended = probed.caps.ahb && probed.has_ahb_exts;
+    if ahb_appended {
+        push_ext(&mut dev_exts, ash::android::external_memory_android_hardware_buffer::NAME);
+        push_ext(&mut dev_exts, ash::ext::queue_family_foreign::NAME);
+        push_ext(&mut dev_exts, ash::khr::external_semaphore_fd::NAME);
+    }
 
     let create_logical = |exts: &[*const c_char]| -> Result<ash::Device, vk::Result> {
         let queue_prio = [1.0f32];
@@ -1693,15 +1711,19 @@ fn init_device_on_instance(
 
     let device = match create_logical(&dev_exts) {
         Ok(d) => d,
-        Err(err) if export_fd_appended => {
+        Err(err) if export_fd_appended || ahb_appended => {
             log::warn!(
                 target: "gpu",
-                "vkCreateDevice failed with external FD extensions ({err:?}); retrying without FD export"
+                "vkCreateDevice failed with external export extensions ({err:?}); retrying without external export"
             );
             probed.caps.can_export_fd = false;
             probed.caps.can_export_dmabuf = false;
+            probed.caps.ahb = false;
             create_logical(&dev_exts[..base_ext_count]).map_err(|e2| {
-                VkInitError::DeviceCreateFailed(e2, "vkCreateDevice (no FD export)".to_owned())
+                VkInitError::DeviceCreateFailed(
+                    e2,
+                    "vkCreateDevice (no external export)".to_owned(),
+                )
             })?
         }
         Err(err) => {

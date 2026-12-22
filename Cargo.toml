@@ -28,3 +28,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../forge/crates/forge-app" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-extra-aa = { path = "../forge/crates/forge-extra-aa" }
+forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
+forge-state = { path = "../forge/crates/forge-state" }

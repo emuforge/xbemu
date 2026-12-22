@@ -91,6 +91,8 @@ pub use host::{
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use os::vulkan_libraries;
 pub use present::{FrameStats, OverlayImage};
+#[cfg(target_os = "android")]
+pub use share::AhbPicture;
 pub use share::SharedPicture;
 #[cfg(unix)]
 pub use share::{DmabufFrame, Shared, SharedBuffer};
@@ -777,6 +779,18 @@ impl Gpu {
         present: impl FnOnce(DmabufFrame) -> Result<(), String>,
     ) -> Result<bool, String> {
         share::dmabuf_picture(&self.shared, present)
+    }
+
+    /// Exports the newest front frame into an Android `AHardwareBuffer` (`R8G8B8A8_UNORM`)
+    /// directly on the GPU with native `SYNC_FD` fence synchronization, or returns `Ok(None)`
+    /// when the frame is unchanged or no frame is ready yet.
+    ///
+    /// # Errors
+    ///
+    /// `AHardwareBuffer` export is unsupported on this device or the GPU pass failed.
+    #[cfg(target_os = "android")]
+    pub fn ahb_picture(&self) -> Result<Option<AhbPicture>, String> {
+        share::ahb_picture(&self.shared)
     }
 
     /// The pixels of a picture, through the same pass into memory the host

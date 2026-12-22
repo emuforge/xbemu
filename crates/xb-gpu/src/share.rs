@@ -26,8 +26,14 @@
 //! [`Shared`]. Nothing here is part of the console's state, and it changes
 //! nothing that the title sees.
 
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+#[cfg(target_os = "android")]
+use std::os::fd::IntoRawFd;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "android")]
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -84,6 +90,20 @@ pub struct DmabufFrame {
     pub offset: u64,
     /// Row stride in bytes (4 bytes per pixel, rounded up to a multiple of 256).
     pub stride: u32,
+}
+
+/// One RGBA8 frame exported in an Android `AHardwareBuffer` (`VK_FORMAT_R8G8B8A8_UNORM`),
+/// ready for zero-copy OpenGL ES import via `forge-app`'s `Screen::hardware`.
+#[cfg(target_os = "android")]
+pub struct AhbPicture {
+    /// Live `AHardwareBuffer*` pointer; valid until `give_back` is called.
+    pub buffer: NonNull<c_void>,
+    /// Picture dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Native sync-file fence fd signaled by Vulkan when the picture is ready to sample.
+    pub ready: Option<OwnedFd>,
+    /// Invoked by the front end once it stops showing this picture, carrying its release fence.
+    pub give_back: Box<dyn FnOnce(Option<OwnedFd>) + Send>,
 }
 
 /// A picture in a [`SharedBuffer`].
@@ -255,6 +275,108 @@ void main() {
 }
 "#;
 
+/// The Android `AHardwareBuffer` variant of [`SHADER`]: identical FXAA + gamma ramp, storing
+/// directly into a `VK_FORMAT_R8G8B8A8_UNORM` storage image (`AHardwareBuffer`).
+#[cfg(target_os = "android")]
+const SHADER_IMG: &str = r#"#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D u_tex;
+layout(set = 0, binding = 1, std430) readonly buffer Ramp { uint w[192]; } g;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D u_out;
+layout(push_constant) uniform P { uvec2 size; uint stride; uint flags; } pc;
+uint lut(uint i) {
+  return (g.w[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+const float EDGE_THRESHOLD = 0.063, EDGE_THRESHOLD_MIN = 0.0, SUBPIX = 0.0;
+const float STEP[12] = float[12](1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0, 8.0);
+float luma(vec3 c) { return dot(c, vec3(0.2126729, 0.7151522, 0.0721750)); }
+float luma_at(vec2 p) { return luma(textureLod(u_tex, p, 0.0).rgb); }
+#define LUMA_OFF(x, y) luma(textureLodOffset(u_tex, posM, 0.0, ivec2(x, y)).rgb)
+vec3 fxaa(vec2 posM) {
+  vec2 rcp = 1.0 / vec2(textureSize(u_tex, 0));
+  vec3 rgbM = textureLod(u_tex, posM, 0.0).rgb;
+  float lumaM = luma(rgbM);
+  float lumaS = LUMA_OFF(0, 1), lumaE = LUMA_OFF(1, 0), lumaN = LUMA_OFF(0, -1), lumaW = LUMA_OFF(-1, 0);
+  float rangeMax = max(max(lumaN, lumaW), max(lumaE, max(lumaS, lumaM)));
+  float rangeMin = min(min(lumaN, lumaW), min(lumaE, min(lumaS, lumaM)));
+  float range = rangeMax - rangeMin;
+  if (range < max(EDGE_THRESHOLD_MIN, rangeMax * EDGE_THRESHOLD)) {
+    return rgbM;
+  }
+  float lumaNW = LUMA_OFF(-1, -1), lumaSE = LUMA_OFF(1, 1), lumaNE = LUMA_OFF(1, -1), lumaSW = LUMA_OFF(-1, 1);
+  float lumaNS = lumaN + lumaS, lumaWE = lumaW + lumaE;
+  float edgeHorz = abs(-2.0 * lumaW + lumaNW + lumaSW) + 2.0 * abs(-2.0 * lumaM + lumaNS) +
+                   abs(-2.0 * lumaE + lumaNE + lumaSE);
+  float edgeVert = abs(-2.0 * lumaS + lumaSW + lumaSE) + 2.0 * abs(-2.0 * lumaM + lumaWE) +
+                   abs(-2.0 * lumaN + lumaNW + lumaNE);
+  bool horzSpan = edgeHorz >= edgeVert;
+  float subpixA = 2.0 * (lumaNS + lumaWE) + (lumaNW + lumaSW + lumaNE + lumaSE);
+  float lengthSign = horzSpan ? rcp.y : rcp.x;
+  if (!horzSpan) {
+    lumaN = lumaW;
+    lumaS = lumaE;
+  }
+  float subpixB = subpixA * (1.0 / 12.0) - lumaM;
+  float gradientN = lumaN - lumaM, gradientS = lumaS - lumaM;
+  float lumaNN = lumaN + lumaM, lumaSS = lumaS + lumaM;
+  bool pairN = abs(gradientN) >= abs(gradientS);
+  float gradient = max(abs(gradientN), abs(gradientS));
+  if (pairN) lengthSign = -lengthSign;
+  float subpixC = clamp(abs(subpixB) / range, 0.0, 1.0);
+  vec2 offNP = horzSpan ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);
+  vec2 posB = posM;
+  if (horzSpan) posB.y += lengthSign * 0.5; else posB.x += lengthSign * 0.5;
+  vec2 posN = posB - offNP, posP = posB + offNP;
+  float subpixF = (-2.0 * subpixC + 3.0) * subpixC * subpixC;
+  if (!pairN) lumaNN = lumaSS;
+  float gradientScaled = gradient * 0.25;
+  bool lumaMLTZero = lumaM - lumaNN * 0.5 < 0.0;
+  float lumaEndN = luma_at(posN) - lumaNN * 0.5, lumaEndP = luma_at(posP) - lumaNN * 0.5;
+  bool doneN = abs(lumaEndN) >= gradientScaled, doneP = abs(lumaEndP) >= gradientScaled;
+  if (!doneN) posN -= offNP * STEP[0];
+  if (!doneP) posP += offNP * STEP[0];
+  for (int i = 1; i < 12 && !(doneN && doneP); i++) {
+    if (!doneN) lumaEndN = luma_at(posN) - lumaNN * 0.5;
+    if (!doneP) lumaEndP = luma_at(posP) - lumaNN * 0.5;
+    doneN = abs(lumaEndN) >= gradientScaled;
+    doneP = abs(lumaEndP) >= gradientScaled;
+    if (!doneN) posN -= offNP * STEP[i];
+    if (!doneP) posP += offNP * STEP[i];
+  }
+  float dstN = horzSpan ? posM.x - posN.x : posM.y - posN.y;
+  float dstP = horzSpan ? posP.x - posM.x : posP.y - posM.y;
+  bool goodSpan = dstN < dstP ? (lumaEndN < 0.0) != lumaMLTZero : (lumaEndP < 0.0) != lumaMLTZero;
+  float pixelOffset = goodSpan ? 0.5 - min(dstN, dstP) / (dstN + dstP) : 0.0;
+  float offset = max(pixelOffset, subpixF * subpixF * SUBPIX);
+  if (horzSpan) posM.y += offset * lengthSign; else posM.x += offset * lengthSign;
+  return textureLod(u_tex, posM, 0.0).rgb;
+}
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= pc.size.x || p.y >= pc.size.y) {
+    return;
+  }
+  vec3 c = (pc.flags & 1u) != 0u ? fxaa((vec2(p) + 0.5) / vec2(pc.size))
+                                 : texelFetch(u_tex, ivec2(p), 0).rgb;
+  uvec3 v = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+  if ((pc.flags & 2u) != 0u) {
+    v = uvec3(lut(v.r), lut(256u + v.g), lut(512u + v.b));
+  }
+  imageStore(u_out, ivec2(p), vec4(vec3(v) * (1.0 / 255.0), 1.0));
+}
+"#;
+
+#[cfg(target_os = "android")]
+const AHB_IMAGE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::STORAGE.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn AHardwareBuffer_release(buffer: *mut c_void);
+}
+
 /// A front end's waker.
 pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -298,12 +420,17 @@ struct Vk {
     memory_fd: ash::khr::external_memory_fd::Device,
     #[cfg(unix)]
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
+    #[cfg(target_os = "android")]
+    ahb_dev: ash::android::external_memory_android_hardware_buffer::Device,
     /// The device's UUID and its driver's.
     uuids: ([u8; 16], [u8; 16]),
     /// Why pictures cannot be shared on this device; `None` when they can.
     no_share: Option<String>,
     /// Why pictures cannot be exported as DMA-BUFs on this device; `None` when they can.
     no_dmabuf: Option<String>,
+    /// Why pictures cannot be exported as Android `AHardwareBuffer`s; `None` when they can.
+    #[cfg(target_os = "android")]
+    no_ahb: Option<String>,
 }
 
 impl Vk {
@@ -315,15 +442,23 @@ impl Vk {
         let uuids = (dev.device_uuid(), dev.driver_uuid());
         let no_share = Self::why_no_share(instance, physical, dev.can_export_fd());
         let no_dmabuf = Self::why_no_dmabuf(instance, physical, dev.can_export_dmabuf());
+        #[cfg(target_os = "android")]
+        let no_ahb = Self::why_no_ahb(instance, physical, dev.can_export_ahb());
         Vk {
             #[cfg(unix)]
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, device),
             #[cfg(unix)]
             semaphore_fd: ash::khr::external_semaphore_fd::Device::new(instance, device),
+            #[cfg(target_os = "android")]
+            ahb_dev: ash::android::external_memory_android_hardware_buffer::Device::new(
+                instance, device,
+            ),
             back,
             uuids,
             no_share,
             no_dmabuf,
+            #[cfg(target_os = "android")]
+            no_ahb,
         }
     }
 
@@ -411,6 +546,190 @@ impl Vk {
             return Some("its buffers cannot be exported as DMA-BUFs".into());
         }
         None
+    }
+
+    /// Why RGBA8 optimal images cannot be exported as Android `AHardwareBuffer`s with `SYNC_FD`
+    /// semaphore synchronization on this device, or `None`.
+    #[cfg(target_os = "android")]
+    fn why_no_ahb(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        ahb_ext: bool,
+    ) -> Option<String> {
+        if !ahb_ext {
+            return Some(
+                "the device lacks VK_ANDROID_external_memory_android_hardware_buffer, VK_EXT_queue_family_foreign, or VK_KHR_external_semaphore_fd"
+                    .into(),
+            );
+        }
+        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(AHB_IMAGE_USAGE)
+            .push_next(&mut ext_info);
+        let mut ext_props = vk::ExternalImageFormatProperties::default();
+        let mut fmt_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        // SAFETY: Vulkan 1.1 query on the instance's physical device.
+        let res = unsafe {
+            instance.get_physical_device_image_format_properties2(
+                physical,
+                &fmt_info,
+                &mut fmt_props,
+            )
+        };
+        if let Err(e) = res {
+            return Some(format!("RGBA8 STORAGE|SAMPLED AHB image format unsupported ({e})"));
+        }
+        if !ext_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        {
+            return Some("RGBA8 AHardwareBuffer images are not exportable".into());
+        }
+        let sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let mut sem_props = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: Vulkan 1.1 query on the instance's physical device.
+        unsafe {
+            instance.get_physical_device_external_semaphore_properties(
+                physical,
+                &sem_info,
+                &mut sem_props,
+            );
+        }
+        let need = vk::ExternalSemaphoreFeatureFlags::EXPORTABLE
+            | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE;
+        if !sem_props.external_semaphore_features.contains(need) {
+            return Some("SYNC_FD semaphores are not both exportable and importable".into());
+        }
+        None
+    }
+
+    /// Creates one `R8G8B8A8_UNORM` optimal `VkImage` backed by a dedicated Android
+    /// `AHardwareBuffer`, plus its `VkImageView` and `SYNC_FD` semaphores.
+    #[cfg(target_os = "android")]
+    fn create_ahb_slot(&self, width: u32, height: u32) -> Result<AhbSlot, String> {
+        let d = self.device();
+        let ahb_bit = vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID;
+        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(ahb_bit);
+        let img_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(AHB_IMAGE_USAGE)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_img);
+        // SAFETY: Structures live across each call; every resource is cleaned up on error or
+        // owned by the returned `AhbSlot`.
+        unsafe {
+            let image = d.create_image(&img_ci, None).map_err(|e| format!("AHB image: {e}"))?;
+            let needs = d.get_image_memory_requirements(image);
+            let Some(kind) = self.kind(
+                needs.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            ) else {
+                d.destroy_image(image, None);
+                return Err("no DEVICE_LOCAL memory type for AHB image".into());
+            };
+            // Per Vulkan spec VUID-VkMemoryAllocateInfo-pNext-01874, `allocation_size` MUST be 0
+            // when exporting an `AHardwareBuffer` with a dedicated `image`.
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(ahb_bit);
+            let alloc_ci = vk::MemoryAllocateInfo::default()
+                .allocation_size(0)
+                .memory_type_index(kind)
+                .push_next(&mut dedicated)
+                .push_next(&mut export);
+            let memory = match d.allocate_memory(&alloc_ci, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    d.destroy_image(image, None);
+                    return Err(format!("AHB memory ({width}x{height}): {e}"));
+                }
+            };
+            if let Err(e) = d.bind_image_memory(image, memory, 0) {
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+                return Err(format!("bind AHB image: {e}"));
+            }
+            let ahb = match self.ahb_dev.get_memory_android_hardware_buffer(
+                &vk::MemoryGetAndroidHardwareBufferInfoANDROID::default().memory(memory),
+            ) {
+                Ok(ptr) if !ptr.is_null() => ptr,
+                Ok(_) => {
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err("vkGetMemoryAndroidHardwareBufferANDROID returned null".into());
+                }
+                Err(e) => {
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err(format!("export AHB: {e}"));
+                }
+            };
+            let view_ci = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                );
+            let view = match d.create_image_view(&view_ci, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    AHardwareBuffer_release(ahb.cast());
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err(format!("AHB image view: {e}"));
+                }
+            };
+            let mut sem_export = vk::ExportSemaphoreCreateInfo::default()
+                .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let sig_ci = vk::SemaphoreCreateInfo::default().push_next(&mut sem_export);
+            let signal_sem = match d.create_semaphore(&sig_ci, None) {
+                Ok(s) => s,
+                Err(e) => {
+                    d.destroy_image_view(view, None);
+                    AHardwareBuffer_release(ahb.cast());
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err(format!("AHB signal semaphore: {e}"));
+                }
+            };
+            let wait_sem = match d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                Ok(s) => s,
+                Err(e) => {
+                    d.destroy_semaphore(signal_sem, None);
+                    d.destroy_image_view(view, None);
+                    AHardwareBuffer_release(ahb.cast());
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err(format!("AHB wait semaphore: {e}"));
+                }
+            };
+            Ok(AhbSlot {
+                image,
+                view,
+                memory,
+                ahb,
+                signal_sem,
+                wait_sem,
+                sync: Arc::new(Mutex::new(AhbSlotSync::default())),
+            })
+        }
     }
 
     /// A memory type of `bits` with all of `want`, and `prefer` too where
@@ -702,6 +1021,202 @@ struct DmabufOut {
     last: Option<Key>,
 }
 
+/// Per-slot synchronization state shared with `forge-app`'s `give_back` callback.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct AhbSlotSync {
+    in_use: bool,
+    release_fence: Option<OwnedFd>,
+    initialized: bool,
+}
+
+/// One exported Android `AHardwareBuffer` image slot.
+#[cfg(target_os = "android")]
+struct AhbSlot {
+    image: vk::Image,
+    view: vk::ImageView,
+    memory: vk::DeviceMemory,
+    ahb: *mut vk::AHardwareBuffer,
+    signal_sem: vk::Semaphore,
+    wait_sem: vk::Semaphore,
+    sync: Arc<Mutex<AhbSlotSync>>,
+}
+
+#[cfg(target_os = "android")]
+impl AhbSlot {
+    /// # Safety
+    /// No Vulkan pass using this slot may be in flight.
+    unsafe fn destroy(self, ctx: &Vk) {
+        let d = ctx.device();
+        // SAFETY: the caller ensures the GPU is idle for this slot; `ahb` holds our +1 refcount.
+        unsafe {
+            d.destroy_semaphore(self.signal_sem, None);
+            d.destroy_semaphore(self.wait_sem, None);
+            d.destroy_image_view(self.view, None);
+            d.destroy_image(self.image, None);
+            d.free_memory(self.memory, None);
+            AHardwareBuffer_release(self.ahb.cast());
+        }
+    }
+}
+
+/// Compute pipeline writing directly into an `AHardwareBuffer` `storage image2D`.
+#[cfg(target_os = "android")]
+struct AhbPipeline {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    descriptors: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+}
+
+#[cfg(target_os = "android")]
+impl AhbPipeline {
+    fn new(ctx: &Vk, vk13: bool) -> Result<Self, String> {
+        let words = compile(SHADER_IMG, vk13)?;
+        let d = ctx.device();
+        let binding = |n: u32, kind: vk::DescriptorType| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(n)
+                .descriptor_type(kind)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
+        let bindings = [
+            binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
+            binding(1, vk::DescriptorType::STORAGE_BUFFER),
+            binding(2, vk::DescriptorType::STORAGE_IMAGE),
+        ];
+        // SAFETY: Structures live across each call.
+        unsafe {
+            let set_layout = d
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .map_err(|e| format!("AHB descriptor set layout: {e}"))?;
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(16)];
+            let layouts = [set_layout];
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&push),
+                    None,
+                )
+                .map_err(|e| format!("AHB pipeline layout: {e}"))?;
+            let module = d
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                .map_err(|e| format!("AHB shader module: {e}"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let made = d.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+                None,
+            );
+            d.destroy_shader_module(module, None);
+            let pipeline = made.map_err(|(_, e)| format!("AHB compute pipeline: {e}"))?[0];
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(RING as u32),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(RING as u32),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(RING as u32),
+            ];
+            let descriptors = d
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(RING as u32)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .map_err(|e| format!("AHB descriptor pool: {e}"))?;
+            let all_layouts = [set_layout; RING];
+            let sets = d
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(descriptors)
+                        .set_layouts(&all_layouts),
+                )
+                .map_err(|e| format!("AHB descriptor sets: {e}"))?;
+            Ok(Self { set_layout, layout, pipeline, descriptors, sets })
+        }
+    }
+
+    /// # Safety
+    /// No pass using this pipeline may be in flight.
+    unsafe fn destroy(self, ctx: &Vk) {
+        let d = ctx.device();
+        // SAFETY: the caller ensures GPU idle.
+        unsafe {
+            d.destroy_descriptor_pool(self.descriptors, None);
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// Active ring of Android `AHardwareBuffer` image targets.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct AhbSet {
+    pipe: Option<AhbPipeline>,
+    size: (u32, u32),
+    slots: Vec<AhbSlot>,
+    retired: Vec<Vec<AhbSlot>>,
+    cursor: usize,
+    last: Option<Key>,
+}
+
+#[cfg(target_os = "android")]
+impl AhbSet {
+    fn fit(&mut self, ctx: &Vk, width: u32, height: u32) -> Result<(), String> {
+        if self.slots.len() == BUFFERS && self.size == (width, height) {
+            return Ok(());
+        }
+        let mut slots = Vec::with_capacity(BUFFERS);
+        for _ in 0..BUFFERS {
+            match ctx.create_ahb_slot(width, height) {
+                Ok(s) => slots.push(s),
+                Err(e) => {
+                    for s in slots {
+                        // SAFETY: newly created, never submitted.
+                        unsafe { s.destroy(ctx) };
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.slots, slots);
+        if !old.is_empty() {
+            self.retired.push(old);
+        }
+        self.size = (width, height);
+        Ok(())
+    }
+
+    fn destroy(mut self, ctx: &Vk) {
+        for slot in self.slots.drain(..).chain(self.retired.drain(..).flatten()) {
+            // SAFETY: caller waited for `idle()`.
+            unsafe { slot.destroy(ctx) };
+        }
+        if let Some(pipe) = self.pipe.take() {
+            // SAFETY: caller waited for `idle()`.
+            unsafe { pipe.destroy(ctx) };
+        }
+    }
+}
+
 /// The pixels that are one call late ([`crate::Gpu::read_picture`]).
 #[derive(Default)]
 struct Late {
@@ -774,6 +1289,8 @@ struct Pass {
     next_id: u32,
     #[cfg(unix)]
     dmabuf: DmabufOut,
+    #[cfg(target_os = "android")]
+    ahb: AhbSet,
     late: Late,
     /// [`crate::Gpu::read_picture_now`]'s.
     now: Option<Buffer>,
@@ -918,6 +1435,8 @@ impl Pass {
                 next_id: 0,
                 #[cfg(unix)]
                 dmabuf: DmabufOut::default(),
+                #[cfg(target_os = "android")]
+                ahb: AhbSet::default(),
                 late: Late::default(),
                 now: None,
                 vk: ctx,
@@ -1167,6 +1686,201 @@ impl Pass {
         Ok(index)
     }
 
+    /// Dispatches [`SHADER_IMG`] over `frame` directly into `AhbSlot` at `slot_idx`, waits on
+    /// `release_fence` (if any), releases the image to `VK_QUEUE_FAMILY_FOREIGN_EXT`, and exports
+    /// a `SYNC_FD` ready fence.
+    #[cfg(target_os = "android")]
+    fn dispatch_ahb(
+        &mut self,
+        frame: &DispFrame,
+        key: Key,
+        slot_idx: usize,
+        release_fence: Option<OwnedFd>,
+        initialized: bool,
+    ) -> Result<Option<OwnedFd>, String> {
+        if self.vk.back.device().is_lost() {
+            return Err("the GPU's device was lost".into());
+        }
+        let index = self.next;
+        self.next = (index + 1) % RING;
+        self.finish(index)?;
+        let ramp_at = index as u64 * RAMP_BYTES;
+        let ramped = !self.ramp.identity;
+        if ramped {
+            // SAFETY: `ramps` is mapped, coherent, and this ring slot's last pass is done.
+            unsafe {
+                let to = self.ramps.map.add(ramp_at as usize);
+                for (i, channel) in self.ramp.rgb.iter().enumerate() {
+                    std::ptr::copy_nonoverlapping(channel.as_ptr(), to.add(i * 256), 256);
+                }
+            }
+        }
+        let (w, h) = (frame.width, frame.height);
+        let d = self.vk.device();
+        let family = self.vk.back.device().queue_family();
+        let slot = &self.ahb.slots[slot_idx];
+        let (out_img, out_view, signal_sem, wait_sem) =
+            (slot.image, slot.view, slot.signal_sem, slot.wait_sem);
+        let pipe = self.ahb.pipe.as_ref().expect("AHB pipeline initialized");
+        let desc_set = pipe.sets[index];
+        let (pipe_layout, pipeline) = (pipe.layout, pipe.pipeline);
+        let cb = self.ring[index].commands;
+        let fence = self.ring[index].fence;
+
+        let mut wait_sems: [vk::Semaphore; 1] = [vk::Semaphore::null()];
+        let mut wait_count = 0usize;
+        if let Some(rel_fd) = release_fence {
+            let raw_fd = rel_fd.into_raw_fd();
+            let import = vk::ImportSemaphoreFdInfoKHR::default()
+                .semaphore(wait_sem)
+                .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                .fd(raw_fd);
+            // SAFETY: `wait_sem` is a valid binary semaphore of `d`; on success Vulkan owns `raw_fd`.
+            if let Err(e) = unsafe { self.vk.semaphore_fd.import_semaphore_fd(&import) } {
+                // SAFETY: import failed, so we still own `raw_fd`.
+                unsafe { drop(OwnedFd::from_raw_fd(raw_fd)) };
+                return Err(format!("importing AHB release fence: {e}"));
+            }
+            wait_sems[0] = wait_sem;
+            wait_count = 1;
+        }
+
+        let src_image = [vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(frame.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let ramp = [vk::DescriptorBufferInfo::default()
+            .buffer(self.ramps.buffer)
+            .offset(ramp_at)
+            .range(768)];
+        let dst_image = [vk::DescriptorImageInfo::default()
+            .image_view(out_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&src_image),
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&ramp),
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&dst_image),
+        ];
+        let flags = u32::from(key.fxaa) | u32::from(ramped) << 1;
+        let mut push = [0u8; 16];
+        for (i, v) in [w, h, w, flags].into_iter().enumerate() {
+            push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        let subresource = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let acquire_barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(if initialized {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_IGNORED
+            })
+            .dst_queue_family_index(if initialized { family } else { vk::QUEUE_FAMILY_IGNORED })
+            .image(out_img)
+            .subresource_range(subresource);
+        let release_barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .image(out_img)
+            .subresource_range(subresource);
+
+        // SAFETY: `cb` and `desc_set` belong to ring slot `index` whose prior work finished;
+        // `frame.view` and `out_view` are live for this submission.
+        unsafe {
+            d.update_descriptor_sets(&writes, &[]);
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("AHB command buffer: {e}"))?;
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| format!("AHB command buffer: {e}"))?;
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                compute,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[acquire_barrier],
+            );
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                pipe_layout,
+                0,
+                &[desc_set],
+                &[],
+            );
+            d.cmd_push_constants(cb, pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+            d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_pipeline_barrier(
+                cb,
+                compute,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[release_barrier],
+            );
+            d.end_command_buffer(cb).map_err(|e| format!("AHB command buffer: {e}"))?;
+        }
+        let stages = [compute];
+        let list = [cb];
+        let signals = [signal_sem];
+        let info = vk::SubmitInfo::default()
+            .command_buffers(&list)
+            .wait_semaphores(&wait_sems[..wait_count])
+            .wait_dst_stage_mask(&stages[..wait_count])
+            .signal_semaphores(&signals);
+        let submitted = {
+            let _q = self.vk.back.device().lock_queue();
+            // SAFETY: renderer queue under its lock; command buffer, fence, and semaphores valid.
+            unsafe { d.queue_submit(self.vk.back.device().queue(), &[info], fence) }
+        };
+        submitted.map_err(|e| format!("submitting AHB pass: {e}"))?;
+        self.ring[index].busy = true;
+
+        // Export the sync-file fd for OpenGL ES to wait on. Per Vulkan spec, exporting `SYNC_FD`
+        // atomically resets `signal_sem` so it can be signaled again on a later frame.
+        // SAFETY: `signal_sem` was just submitted as a signal semaphore with `SYNC_FD` export.
+        let fd = unsafe {
+            self.vk.semaphore_fd.get_semaphore_fd(
+                &vk::SemaphoreGetFdInfoKHR::default()
+                    .semaphore(signal_sem)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD),
+            )
+        }
+        .map_err(|e| format!("exporting AHB ready fence: {e}"))?;
+        // SAFETY: `fd >= 0` is a freshly created sync-file descriptor owned by us.
+        Ok((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
     /// Destroys everything but the device's own objects, once the GPU is done
     /// with it.
     fn destroy(mut self) {
@@ -1180,6 +1894,8 @@ impl Pass {
             // SAFETY: no pass is in flight (`idle`).
             unsafe { buf.destroy(&self.vk) };
         }
+        #[cfg(target_os = "android")]
+        std::mem::take(&mut self.ahb).destroy(&self.vk);
         let ctx = &self.vk;
         // SAFETY: no pass is in flight (`idle`; on a timeout the device is
         // lost, where destroying is allowed), and everything is ours.
@@ -1477,6 +2193,93 @@ pub(crate) fn dmabuf_picture(
     present(DmabufFrame { fd, size: (f.width, f.height), offset: 0, stride: row_stride })?;
     s.present.set_shown();
     Ok(true)
+}
+
+/// [`crate::Gpu::ahb_picture`].
+#[cfg(target_os = "android")]
+pub(crate) fn ahb_picture(s: &EngineShared) -> Result<Option<AhbPicture>, String> {
+    let Some(back) = live_back(s) else {
+        return Ok(None);
+    };
+    let mut guard = lock(&s.share.pass);
+    let pass = pass(&mut guard, back.clone())?;
+    if let Some(why) = &pass.vk.no_ahb {
+        return Err(why.clone());
+    }
+    look(s, &back);
+    // Reclaim any retired sets whose slots have all been returned by the front end.
+    if !pass.ahb.retired.is_empty() {
+        let mut ready_sets = Vec::new();
+        let mut still_busy = Vec::new();
+        for set in std::mem::take(&mut pass.ahb.retired) {
+            let all_free = set
+                .iter()
+                .all(|slot| !slot.sync.lock().unwrap_or_else(PoisonError::into_inner).in_use);
+            if all_free {
+                ready_sets.push(set);
+            } else {
+                still_busy.push(set);
+            }
+        }
+        pass.ahb.retired = still_busy;
+        if !ready_sets.is_empty() {
+            pass.idle()?;
+            for set in ready_sets {
+                for slot in set {
+                    // SAFETY: GPU idle and front end returned every slot in `set`.
+                    unsafe { slot.destroy(&pass.vk) };
+                }
+            }
+        }
+    }
+    pass.follow_ramp();
+    let display = Arc::clone(pass.vk.back.display());
+    let _use_guard = display.lock_use();
+    let Some((held, key)) = pass.take(pass.ahb.last, s.present.settings.fxaa(), false) else {
+        return Ok(None);
+    };
+    let f = held.frame;
+    if pass.ahb.pipe.is_none() {
+        let vk13 = pass.vk.back.device().caps().vk13;
+        pass.ahb.pipe = Some(AhbPipeline::new(&pass.vk, vk13)?);
+    }
+    pass.ahb.fit(&pass.vk, f.width, f.height)?;
+    // Pick the next free slot in round-robin order for true triple-buffering.
+    let mut picked = None;
+    let n = pass.ahb.slots.len();
+    for step in 0..n {
+        let idx = (pass.ahb.cursor + step) % n;
+        let mut st = pass.ahb.slots[idx].sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.in_use {
+            let rel = st.release_fence.take();
+            let init = st.initialized;
+            picked = Some((idx, rel, init));
+            break;
+        }
+    }
+    let Some((slot_idx, release_fence, initialized)) = picked else {
+        return Ok(None);
+    };
+    pass.ahb.cursor = (slot_idx + 1) % n;
+    let ready = pass.dispatch_ahb(&f, key, slot_idx, release_fence, initialized)?;
+    drop(held);
+    drop(_use_guard);
+    let slot = &pass.ahb.slots[slot_idx];
+    let sync = Arc::clone(&slot.sync);
+    {
+        let mut st = sync.lock().unwrap_or_else(PoisonError::into_inner);
+        st.in_use = true;
+        st.initialized = true;
+    }
+    let buffer = NonNull::new(slot.ahb.cast::<c_void>()).expect("validated non-null on creation");
+    let give_back = Box::new(move |fence: Option<OwnedFd>| {
+        let mut st = sync.lock().unwrap_or_else(PoisonError::into_inner);
+        st.release_fence = fence;
+        st.in_use = false;
+    });
+    pass.ahb.last = Some(key);
+    s.present.set_shown();
+    Ok(Some(AhbPicture { buffer, size: (f.width, f.height), ready, give_back }))
 }
 
 /// [`crate::Gpu::read_picture`].

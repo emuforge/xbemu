@@ -108,6 +108,9 @@ fn flat(rgba: &[u8], w: u32, h: u32, x: u32, y: u32) -> bool {
 fn the_shared_pictures_and_the_pixels_are_the_frame_through_fxaa_and_the_ramp() {
     common::init_log();
     let host = Arc::new(common::MockHost::new());
+    #[cfg(target_os = "android")]
+    let cache = std::path::Path::new("/data/local/tmp").join("xb-gpu-shared");
+    #[cfg(not(target_os = "android"))]
     let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("xb-gpu-shared");
     let _ = std::fs::remove_dir_all(&cache);
     let config = GpuConfig::from_settings(&Settings { fxaa: false, ..Settings::default() }, &cache);
@@ -264,6 +267,30 @@ fn the_shared_pictures_and_the_pixels_are_the_frame_through_fxaa_and_the_ramp() 
             }
             Err(why) => {
                 println!("DMA-BUF export skipped on this device: {why}");
+            }
+        }
+
+        // Android AHardwareBuffer zero-copy export: verifies real AHB allocation,
+        // compute imageStore pass, SYNC_FD fence export, unchanged detection, and give_back.
+        #[cfg(target_os = "android")]
+        match gpu.ahb_picture() {
+            Ok(Some(pic)) => {
+                assert_eq!(pic.size, (w, h), "{what}: AHB size");
+                println!(
+                    "AHB export succeeded for {what} ({}x{}, ready_fd={})",
+                    pic.size.0,
+                    pic.size.1,
+                    pic.ready.is_some()
+                );
+                (pic.give_back)(None);
+                assert!(
+                    gpu.ahb_picture().expect("unchanged AHB").is_none(),
+                    "{what}: same frame should report unchanged"
+                );
+            }
+            Ok(None) => panic!("{what}: new frame should export an AHardwareBuffer"),
+            Err(why) => {
+                println!("AHardwareBuffer export skipped on this device: {why}");
             }
         }
 

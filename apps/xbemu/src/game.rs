@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
+#[cfg(target_os = "android")]
+use forge_app::screen::HardwarePicture;
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{
@@ -328,6 +330,54 @@ impl Game {
         Ok(true)
     }
 
+    /// The new picture, exported directly in an Android `AHardwareBuffer`. Returns `Ok(true)` if
+    /// handled (or unchanged), `Ok(false)` to fall back to CPU readback.
+    #[cfg(target_os = "android")]
+    #[expect(unsafe_code, reason = "wraps validated AHardwareBuffer* from xb-gpu for forge-app")]
+    fn present_ahb(&mut self, screen: &mut Screen<'_>) -> Result<bool, String> {
+        let Some(core) = self.core.as_ref() else { return Ok(false) };
+        match core.ahb_picture() {
+            Ok(Some(pic)) => {
+                let size = pic.size;
+                // SAFETY: `pic.buffer` is a live `AHardwareBuffer*` valid until `pic.give_back`
+                // runs, and `rgba_from_raw` acquires its own NDK reference.
+                let hw = unsafe {
+                    HardwarePicture::rgba_from_raw(pic.buffer, size, pic.ready, pic.give_back)
+                };
+                match screen.hardware(hw) {
+                    Ok(()) => {
+                        if self.sharing != Sharing::On {
+                            log::info!(
+                                target: "video",
+                                "the renderer's pictures are shared via Android AHardwareBuffer, with no copy"
+                            );
+                            self.sharing = Sharing::On;
+                        }
+                        self.shape = self.shape_of(size);
+                        Ok(true)
+                    }
+                    Err(why) => {
+                        log::warn!(
+                            target: "video",
+                            "Android AHardwareBuffer import failed ({why}), falling back to memory"
+                        );
+                        self.sharing = Sharing::Off;
+                        Ok(false)
+                    }
+                }
+            }
+            Ok(None) => Ok(true),
+            Err(why) => {
+                log::info!(
+                    target: "video",
+                    "Android AHardwareBuffer zero-copy unavailable ({why}), falling back to memory"
+                );
+                self.sharing = Sharing::Off;
+                Ok(false)
+            }
+        }
+    }
+
     /// The new picture, exported directly as a Linux DMA-BUF. Returns `Ok(true)` if handled (or
     /// unchanged), `Ok(false)` to fall back to CPU readback.
     #[cfg(unix)]
@@ -466,6 +516,10 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        if self.sharing != Sharing::Off && screen.has_window() && self.present_ahb(screen)? {
+            return Ok(());
+        }
         #[cfg(unix)]
         if self.sharing != Sharing::Off && screen.accepts_dmabuf() && self.present_dmabuf(screen)? {
             return Ok(());

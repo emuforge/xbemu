@@ -66,6 +66,8 @@ pub use xb_apu::{
     AudioSink, Channels, DrainSignal, NullSink, RingSink, RingSource, SAMPLE_RATE, StreamSpec,
     ring_sink,
 };
+#[cfg(target_os = "android")]
+pub use xb_gpu::AhbPicture;
 #[cfg(unix)]
 pub use xb_gpu::{DmabufFrame, Shared as SharedPictures, SharedBuffer};
 pub use xb_gpu::{DrawStats, SharedPicture};
@@ -640,6 +642,20 @@ impl Core {
             self.took_picture();
         }
         Ok(shown)
+    }
+
+    /// **The new picture in an Android `AHardwareBuffer`,** never copied through CPU memory, or
+    /// `None` when unchanged.
+    ///
+    /// # Errors
+    /// `AHardwareBuffer` export is unavailable or the GPU pass failed.
+    #[cfg(target_os = "android")]
+    pub fn ahb_picture(&self) -> Result<Option<AhbPicture>, String> {
+        let pic = self.gpu().ahb_picture()?;
+        if pic.is_some() {
+            self.took_picture();
+        }
+        Ok(pic)
     }
 
     /// **The picture through memory:** RGBA rows from the top, without gaps,
