@@ -628,16 +628,20 @@ impl Core {
     }
 
     /// **The new picture in a linear RGBA8 DMA-BUF,** never copied through CPU memory, passed to
-    /// `present` while its descriptor is held open. Returns `Ok(true)` if a new frame was shown.
+    /// `present` while its descriptor is held open. When `async_ring` is true, pipelines across
+    /// a 3-slot ring and invokes `wait_slot(id)` before overwriting or resizing a slot. Returns
+    /// `Ok(true)` if a new frame was shown.
     ///
     /// # Errors
     /// DMA-BUF export is unavailable or `present` returned an error.
     #[cfg(unix)]
     pub fn dmabuf_picture(
         &self,
+        async_ring: bool,
+        wait_slot: impl FnMut(u32),
         present: impl FnOnce(DmabufFrame) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let shown = self.gpu().dmabuf_picture(present)?;
+        let shown = self.gpu().dmabuf_picture(async_ring, wait_slot, present)?;
         if shown {
             self.took_picture();
         }

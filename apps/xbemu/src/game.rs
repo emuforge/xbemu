@@ -383,18 +383,40 @@ impl Game {
     #[cfg(unix)]
     fn present_dmabuf(&mut self, screen: &mut Screen<'_>) -> Result<bool, String> {
         let Some(core) = self.core.as_ref() else { return Ok(false) };
+        let async_ring = screen.accepts_dmabuf_ring();
         let mut presented_size = None;
-        let res = core.dmabuf_picture(|frame| {
-            presented_size = Some(frame.size);
-            screen.dmabuf(DmabufPicture {
-                fd: frame.fd,
-                size: frame.size,
-                offset: frame.offset,
-                stride: frame.stride,
-                drm_format: DRM_FORMAT_ABGR8888,
-                modifier: DRM_FORMAT_MOD_LINEAR,
-            })
-        });
+        let mut frame_to_show = None;
+        let res = core.dmabuf_picture(
+            async_ring,
+            |slot_id| screen.dmabuf_wait(u64::from(slot_id)),
+            |frame| {
+                frame_to_show = Some(frame);
+                Ok(())
+            },
+        );
+        let res = match res {
+            Ok(shown) => {
+                if let Some(frame) = frame_to_show {
+                    presented_size = Some(frame.size);
+                    let pic = DmabufPicture {
+                        fd: frame.fd,
+                        size: frame.size,
+                        offset: frame.offset,
+                        stride: frame.stride,
+                        drm_format: DRM_FORMAT_ABGR8888,
+                        modifier: DRM_FORMAT_MOD_LINEAR,
+                    };
+                    if async_ring {
+                        screen.dmabuf_push(u64::from(frame.id), pic).map(|()| shown)
+                    } else {
+                        screen.dmabuf(pic).map(|()| shown)
+                    }
+                } else {
+                    Ok(shown)
+                }
+            }
+            Err(why) => Err(why),
+        };
         match res {
             Ok(_) => {
                 if let Some(size) = presented_size {

@@ -3,6 +3,13 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.5
+
+Pipelined zero-copy streaming for emuserver and updated shared core interface from `forge`.
+
+- **Streaming from a server (`xb-gpu`, `xb-core`, `xbemu`):** upgraded Linux DMA-BUF presentation to a 3-slot 1-frame-late ring (`accepts_dmabuf_ring`, `dmabuf_push`, `dmabuf_wait`) so NV2A GPU rendering overlaps hardware video encoding on emuserver, with automatic fallback to synchronous DMA-BUF on ABI 0.4 hosts.
+- **For front ends:** core interface 0.5 and latest `forge` shared updates.
+
 ## 0.1.4
 
 Major AArch64 and Android performance improvements, zero-copy Vulkan-to-GLES presentation on

@@ -614,7 +614,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
@@ -653,7 +653,7 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -667,7 +667,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "chd",
  "crc32fast",
@@ -678,12 +678,12 @@ dependencies = [
 [[package]]
 name = "forge-extra-aa"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "libc",
 ]
@@ -691,7 +691,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "serde",
  "serde_json",
@@ -701,12 +701,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "log",
  "pulseaudio",
@@ -715,12 +715,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d#a4d2684b3e8c2de8a8c40eba841b2d718b2ffd3d"
+source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3080,7 +3080,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xb-apu"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-jit-memory",
  "log",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "xb-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "jiff",
  "libc",
@@ -3112,14 +3112,14 @@ dependencies = [
 
 [[package]]
 name = "xb-cpu"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "xb-types",
 ]
 
 [[package]]
 name = "xb-cpu-interp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-jit-memory",
  "iced-x86",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "xb-cpu-kvm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "xb-cpu-x64"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "iced-x86",
  "libc",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "xb-devices"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "log",
  "xb-types",
@@ -3165,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "xb-formats"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "log",
  "lz4_flex",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "xb-fs"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "log",
  "rustix 1.1.6",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "xb-gpu"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ash",
  "libc",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "xb-kernel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "log",
  "xb-cpu",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "xb-mem"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "log",
@@ -3219,18 +3219,18 @@ dependencies = [
 
 [[package]]
 name = "xb-testkit"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "xb-types"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "xbemu"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "xbemu-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-c",
  "forge-disc",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "xbemu-lab"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",

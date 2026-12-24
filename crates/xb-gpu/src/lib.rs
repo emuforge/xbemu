@@ -767,8 +767,10 @@ impl Gpu {
     }
 
     /// Exports the newest front frame into a linear RGBA8 DMA-BUF on the GPU (zero CPU readback)
-    /// and invokes `present` while the exported descriptor is valid. Returns `Ok(true)` when a
-    /// new frame was delivered, `Ok(false)` when unchanged.
+    /// and invokes `present` while the exported descriptor is valid. When `async_ring` is true,
+    /// pipelines across a 3-slot DMA-BUF ring (1 frame late) and calls `wait_slot(id)` before
+    /// reusing or resizing any slot. Returns `Ok(true)` when a new frame was delivered,
+    /// `Ok(false)` when unchanged or priming the first pipelined frame.
     ///
     /// # Errors
     ///
@@ -776,9 +778,11 @@ impl Gpu {
     #[cfg(unix)]
     pub fn dmabuf_picture(
         &self,
+        async_ring: bool,
+        wait_slot: impl FnMut(u32),
         present: impl FnOnce(DmabufFrame) -> Result<(), String>,
     ) -> Result<bool, String> {
-        share::dmabuf_picture(&self.shared, present)
+        share::dmabuf_picture(&self.shared, async_ring, wait_slot, present)
     }
 
     /// Exports the newest front frame into an Android `AHardwareBuffer` (`R8G8B8A8_UNORM`)

@@ -248,20 +248,42 @@ fn the_shared_pictures_and_the_pixels_are_the_frame_through_fxaa_and_the_ramp() 
             importer.show(None);
         }
 
-        // The same picture, exported directly as a Linux DMA-BUF (zero CPU readback).
+        // The same picture, exported directly as a Linux DMA-BUF (zero CPU readback),
+        // exercising both the 3-slot async ring (1 call late) and unchanged detection.
         let mut dmabuf_got = None;
-        match gpu.dmabuf_picture(|frame| {
-            assert!(frame.fd >= 0, "{what}: valid DMA-BUF fd");
-            assert_eq!(frame.size, (w, h), "{what}: DMA-BUF size");
-            assert_eq!(frame.stride, xb_gpu::share::stride(w), "{what}: DMA-BUF stride");
-            dmabuf_got = Some((frame.fd, frame.size, frame.stride));
-            Ok(())
-        }) {
-            Ok(shown) => {
-                assert!(shown, "{what}: new frame should export a DMA-BUF");
+        match gpu.dmabuf_picture(
+            true,
+            |_| {},
+            |frame| {
+                dmabuf_got = Some((frame.id, frame.fd, frame.size, frame.stride));
+                Ok(())
+            },
+        ) {
+            Ok(first_shown) => {
+                // First call submits into the ring (returns false); second call drains it.
+                assert!(!first_shown, "{what}: async DMA-BUF is 1 call late");
+                let second_shown = gpu
+                    .dmabuf_picture(
+                        true,
+                        |_| {},
+                        |frame| {
+                            assert!(frame.id > 0, "{what}: non-zero DMA-BUF slot id");
+                            assert!(frame.fd >= 0, "{what}: valid DMA-BUF fd");
+                            assert_eq!(frame.size, (w, h), "{what}: DMA-BUF size");
+                            assert_eq!(
+                                frame.stride,
+                                xb_gpu::share::stride(w),
+                                "{what}: DMA-BUF stride"
+                            );
+                            dmabuf_got = Some((frame.id, frame.fd, frame.size, frame.stride));
+                            Ok(())
+                        },
+                    )
+                    .expect("drain pending DMA-BUF");
+                assert!(second_shown, "{what}: second call should drain pending DMA-BUF");
                 assert!(dmabuf_got.is_some());
                 assert!(
-                    !gpu.dmabuf_picture(|_| Ok(())).expect("unchanged DMA-BUF"),
+                    !gpu.dmabuf_picture(true, |_| {}, |_| Ok(())).expect("unchanged DMA-BUF"),
                     "{what}: same frame should report unchanged"
                 );
             }

@@ -77,11 +77,13 @@ pub struct SharedBuffer {
 }
 
 /// A linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
-/// `DRM_FORMAT_MOD_LINEAR`), valid for the duration of the callback passed to
-/// [`crate::Gpu::dmabuf_picture`].
+/// `DRM_FORMAT_MOD_LINEAR`), valid until the host releases its `id` (or for the duration of
+/// the synchronous callback passed to [`crate::Gpu::dmabuf_picture`]).
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmabufFrame {
+    /// Non-zero slot identifier unique across buffer reallocations, used with `dmabuf_push` / `dmabuf_wait`.
+    pub id: u32,
     /// Borrowed Linux DMA-BUF file descriptor.
     pub fd: RawFd,
     /// Picture dimensions `(width, height)` in pixels.
@@ -1013,12 +1015,40 @@ struct SharedSet {
     last: Option<Key>,
 }
 
-/// Reusable linear DMA-BUF target for zero-copy hardware encoding.
+/// One exported linear DMA-BUF slot in the zero-copy streaming ring.
+#[cfg(unix)]
+struct DmabufSlot {
+    id: u32,
+    buffer: Buffer,
+    fd: OwnedFd,
+}
+
+/// An in-flight DMA-BUF pass submitted on the previous frame for 1-frame-late pipelining.
+#[cfg(unix)]
+struct PendingDmabuf {
+    slot_idx: usize,
+    size: (u32, u32),
+    stride: u32,
+    work: usize,
+}
+
+/// Three-slot linear DMA-BUF ring for pipelined zero-copy hardware encoding.
 #[cfg(unix)]
 #[derive(Default)]
 struct DmabufOut {
-    slot: Option<(Buffer, OwnedFd)>,
+    slots: [Option<DmabufSlot>; BUFFERS],
+    next_slot: usize,
+    next_id: u32,
+    pending: Option<PendingDmabuf>,
     last: Option<Key>,
+}
+
+#[cfg(unix)]
+impl DmabufOut {
+    fn alloc_id(&mut self) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
 }
 
 /// Per-slot synchronization state shared with `forge-app`'s `give_back` callback.
@@ -1890,9 +1920,14 @@ impl Pass {
             set.destroy(&self.vk);
         }
         #[cfg(unix)]
-        if let Some((buf, _fd)) = self.dmabuf.slot.take() {
-            // SAFETY: no pass is in flight (`idle`).
-            unsafe { buf.destroy(&self.vk) };
+        {
+            self.dmabuf.pending = None;
+            for slot in &mut self.dmabuf.slots {
+                if let Some(slot) = slot.take() {
+                    // SAFETY: no pass is in flight (`idle`).
+                    unsafe { slot.buffer.destroy(&self.vk) };
+                }
+            }
         }
         #[cfg(target_os = "android")]
         std::mem::take(&mut self.ahb).destroy(&self.vk);
@@ -2155,6 +2190,8 @@ pub(crate) fn shared_picture(s: &EngineShared) -> Result<Shared, String> {
 #[cfg(unix)]
 pub(crate) fn dmabuf_picture(
     s: &EngineShared,
+    async_ring: bool,
+    mut wait_slot: impl FnMut(u32),
     present: impl FnOnce(DmabufFrame) -> Result<(), String>,
 ) -> Result<bool, String> {
     let Some(back) = live_back(s) else {
@@ -2167,30 +2204,73 @@ pub(crate) fn dmabuf_picture(
     }
     look(s, &back);
     pass.follow_ramp();
-    let display = Arc::clone(pass.vk.back.display());
-    let _use_guard = display.lock_use();
-    let Some((held, key)) = pass.take(pass.dmabuf.last, s.present.settings.fxaa(), false) else {
+
+    // If switching from async ring to synchronous mode, drain any pending pass first.
+    if !async_ring && let Some(p) = pass.dmabuf.pending.take() {
+        pass.finish(p.work)?;
+    }
+
+    let pending = if async_ring { pass.dmabuf.pending.take() } else { None };
+    let mut submitted_sync: Option<PendingDmabuf> = None;
+
+    {
+        let display = Arc::clone(pass.vk.back.display());
+        let _use_guard = display.lock_use();
+        if let Some((held, key)) = pass.take(pass.dmabuf.last, s.present.settings.fxaa(), false) {
+            let f = held.frame;
+            let row_stride = stride(f.width);
+            let bytes = u64::from(row_stride) * u64::from(f.height);
+            let slot_idx = if async_ring {
+                let idx = pass.dmabuf.next_slot;
+                pass.dmabuf.next_slot = (idx + 1) % BUFFERS;
+                idx
+            } else {
+                0
+            };
+
+            if pass.dmabuf.slots[slot_idx].as_ref().is_none_or(|sl| sl.buffer.size < bytes) {
+                pass.idle()?;
+                if async_ring {
+                    wait_slot(0);
+                }
+                if let Some(old) = pass.dmabuf.slots[slot_idx].take() {
+                    // SAFETY: `idle()` drained every pass in flight and `wait_slot(0)` drained the host.
+                    unsafe { old.buffer.destroy(&pass.vk) };
+                }
+                let id = pass.dmabuf.alloc_id();
+                let (buffer, fd) = pass.vk.exported_dmabuf_buffer(bytes)?;
+                pass.dmabuf.slots[slot_idx] = Some(DmabufSlot { id, buffer, fd });
+            } else if async_ring && let Some(slot) = pass.dmabuf.slots[slot_idx].as_ref() {
+                wait_slot(slot.id);
+            }
+
+            let out = pass.dmabuf.slots[slot_idx].as_ref().expect("allocated above").buffer.buffer;
+            let work = pass.dispatch(&f, key, out, row_stride, &After::Dmabuf)?;
+            drop(held);
+            let entry =
+                PendingDmabuf { slot_idx, size: (f.width, f.height), stride: row_stride, work };
+            pass.dmabuf.last = Some(key);
+            if async_ring {
+                pass.dmabuf.pending = Some(entry);
+            } else {
+                submitted_sync = Some(entry);
+            }
+        }
+    }
+
+    let to_show = if async_ring { pending } else { submitted_sync };
+    let Some(p) = to_show else {
         return Ok(false);
     };
-    let f = held.frame;
-    let row_stride = stride(f.width);
-    let bytes = u64::from(row_stride) * u64::from(f.height);
-    if pass.dmabuf.slot.as_ref().is_none_or(|(b, _)| b.size < bytes) {
-        pass.idle()?;
-        if let Some((old, _fd)) = pass.dmabuf.slot.take() {
-            // SAFETY: `idle()` drained every pass in flight.
-            unsafe { old.destroy(&pass.vk) };
-        }
-        pass.dmabuf.slot = Some(pass.vk.exported_dmabuf_buffer(bytes)?);
-    }
-    let out = pass.dmabuf.slot.as_ref().expect("allocated above").0.buffer;
-    let work = pass.dispatch(&f, key, out, row_stride, &After::Dmabuf)?;
-    drop(held);
-    drop(_use_guard);
-    pass.finish(work)?;
-    pass.dmabuf.last = Some(key);
-    let fd = pass.dmabuf.slot.as_ref().expect("allocated above").1.as_raw_fd();
-    present(DmabufFrame { fd, size: (f.width, f.height), offset: 0, stride: row_stride })?;
+    pass.finish(p.work)?;
+    let slot = pass.dmabuf.slots[p.slot_idx].as_ref().expect("allocated when submitted");
+    present(DmabufFrame {
+        id: slot.id,
+        fd: slot.fd.as_raw_fd(),
+        size: p.size,
+        offset: 0,
+        stride: p.stride,
+    })?;
     s.present.set_shown();
     Ok(true)
 }
