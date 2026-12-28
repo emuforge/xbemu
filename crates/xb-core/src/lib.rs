@@ -68,6 +68,8 @@ pub use xb_apu::{
 };
 #[cfg(target_os = "android")]
 pub use xb_gpu::AhbPicture;
+#[cfg(target_os = "macos")]
+pub use xb_gpu::GpuPicture;
 #[cfg(unix)]
 pub use xb_gpu::{DmabufFrame, Shared as SharedPictures, SharedBuffer};
 pub use xb_gpu::{DrawStats, SharedPicture};
@@ -646,6 +648,20 @@ impl Core {
             self.took_picture();
         }
         Ok(shown)
+    }
+
+    /// **The new picture, which macOS shows from where it is,** or `None` when it is the same as
+    /// before.
+    ///
+    /// # Errors
+    /// The GPU shares no pictures, or failed.
+    #[cfg(target_os = "macos")]
+    pub fn picture(&self) -> Result<Option<GpuPicture>, String> {
+        let picture = self.gpu().picture()?;
+        if picture.is_some() {
+            self.took_picture();
+        }
+        Ok(picture)
     }
 
     /// **The new picture in an Android `AHardwareBuffer`,** never copied through CPU memory, or

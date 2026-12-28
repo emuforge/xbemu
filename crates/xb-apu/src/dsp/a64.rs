@@ -428,7 +428,11 @@ impl Asm {
         let op = (*w >> 24) & 0x7F;
         *w |= match op {
             0x14..=0x17 => delta & 0x03FF_FFFF,
-            0x36 | 0x37 => (delta & 0x3FFF) << 5,
+            0x36 | 0x37 => {
+                // Wrong code would run otherwise.
+                assert!((-(1 << 13)..1 << 13).contains(&(delta as i32)), "tbz reaches 32 KiB");
+                (delta & 0x3FFF) << 5
+            }
             _ => (delta & 0x7_FFFF) << 5,
         };
     }

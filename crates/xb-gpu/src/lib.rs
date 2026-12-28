@@ -84,6 +84,8 @@ use std::thread::JoinHandle;
 use xb_types::irq::IrqHub;
 use xb_types::settings::{Aspect, Settings};
 
+#[cfg(target_os = "macos")]
+pub use forge_gpu_picture::Frame as GpuPicture;
 pub use headless::HeadlessSurface;
 pub use host::{
     CpuRegs, DiscStats, GpuHost, StaleNeighbour, SurfaceProvider, VkInstance, VkSurfaceKHR,
@@ -783,6 +785,17 @@ impl Gpu {
         present: impl FnOnce(DmabufFrame) -> Result<(), String>,
     ) -> Result<bool, String> {
         share::dmabuf_picture(&self.shared, async_ring, wait_slot, present)
+    }
+
+    /// The new picture, which macOS shows from where it is, or `None` when it is the same as
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// The GPU shares no pictures, or failed.
+    #[cfg(target_os = "macos")]
+    pub fn picture(&self) -> Result<Option<GpuPicture>, String> {
+        share::picture(&self.shared)
     }
 
     /// Exports the newest front frame into an Android `AHardwareBuffer` (`R8G8B8A8_UNORM`)

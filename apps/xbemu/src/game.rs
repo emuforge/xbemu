@@ -79,6 +79,10 @@ enum Sharing {
     Off,
 }
 
+/// The threads that Android is asked to run fast enough: the guest's CPU, the GPU's two and sound.
+#[cfg(target_os = "android")]
+const BUSY: [&str; 4] = ["guest-cpu", "hle-pb", "hle.render", "apu.frame"];
+
 /// A booted Xbox.
 pub struct Game {
     /// `None` once it is turned off.
@@ -90,6 +94,10 @@ pub struct Game {
     title_id: u32,
     #[cfg(unix)]
     sharing: Sharing,
+    #[cfg(target_os = "macos")]
+    pictures: forge_app::gpu_picture::GpuPictures,
+    #[cfg(target_os = "android")]
+    hints: forge_app::android_perf::ThreadHints,
     /// The shape of the last picture, width for height.
     shape: f64,
     /// Where pictures that are not shared are read into.
@@ -250,6 +258,10 @@ impl Game {
             pads: [PadState::default(); PORTS],
             #[cfg(unix)]
             sharing: Sharing::Unknown,
+            #[cfg(target_os = "macos")]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
+            #[cfg(target_os = "android")]
+            hints: forge_app::android_perf::ThreadHints::new(&BUSY),
             shape: 4.0 / 3.0,
             pixels: Vec::new(),
             ended: None,
@@ -432,6 +444,27 @@ impl Game {
         }
     }
 
+    /// The new picture, which the window or a front end shows from where it is. It says whether it
+    /// could.
+    #[cfg(target_os = "macos")]
+    fn present_picture(&mut self, screen: &mut Screen<'_>) -> Result<bool, String> {
+        let shown = match self.core()?.picture() {
+            Ok(Some(picture)) => {
+                self.shape = self.shape_of(picture.size);
+                self.pictures.show(screen, picture)
+            }
+            Ok(None) => Ok(()),
+            Err(why) => {
+                self.pictures.give_up(screen);
+                Err(why)
+            }
+        };
+        if let Err(why) = &shown {
+            log::warn!(target: "video", "each picture goes through memory from now on: {why}");
+        }
+        Ok(shown.is_ok())
+    }
+
     /// The new picture through memory.
     fn present_pixels(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let core = self.core.as_ref().ok_or("the console is off")?;
@@ -478,6 +511,10 @@ impl Console for Game {
     fn run(&mut self, running: bool) {
         if let Some(core) = &self.core {
             core.set_running(running);
+        }
+        #[cfg(target_os = "android")]
+        if !running {
+            self.hints.rest();
         }
     }
 
@@ -538,6 +575,12 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        self.hints.frame(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        #[cfg(target_os = "macos")]
+        if self.pictures.wanted(screen) && self.present_picture(screen)? {
+            return Ok(());
+        }
         #[cfg(target_os = "android")]
         if self.sharing != Sharing::Off && screen.has_window() && self.present_ahb(screen)? {
             return Ok(());

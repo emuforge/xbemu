@@ -408,7 +408,11 @@ impl Asm {
             // b
             0x14..=0x17 => delta & 0x03FF_FFFF,
             // tbz, tbnz
-            0x36 | 0x37 => (delta & 0x3FFF) << 5,
+            0x36 | 0x37 => {
+                // Wrong code would run otherwise.
+                assert!((-(1 << 13)..1 << 13).contains(&(delta as i32)), "tbz reaches 32 KiB");
+                (delta & 0x3FFF) << 5
+            }
             // cbz, cbnz
             _ => (delta & 0x7_FFFF) << 5,
         };

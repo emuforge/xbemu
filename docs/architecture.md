@@ -189,7 +189,8 @@ and [Kernel exports](hw/kernel-exports.md). Layout invariants every crate relies
   published.
 - `Core::shared_picture` (zero-copy Vulkan-to-OpenGL FD export on Unix when `Core::gpu_uuids`
   matches the front end's GPU and driver), `Core::ahb_picture` (zero-copy Android `AHardwareBuffer`
-  Vulkan-to-GLES export with `SYNC_FD` fences), or `Core::read_picture` / `Core::read_picture_now`
+  Vulkan-to-GLES export with `SYNC_FD` fences), `Core::picture` (an `IOSurface` that macOS shows
+  from where it is, by `forge-gpu-picture`), or `Core::read_picture` / `Core::read_picture_now`
   (host memory readback) retrieves the post-processed picture after FXAA (if enabled) and the
   console's gamma ramp pass. Window scaling and overlays belong to the front end.
 - `Core::set_running(false)` pauses `guest-cpu` first, waits until `Kernel::run` yields, and only

@@ -19,7 +19,7 @@ optimization below is part of the standard pure-Rust build and preserves guest-v
 | `xb-mem` | Lock-free PTE reads, coalesced sequential write faults, batched `set_dirty` | Reduces mutex contention and page-fault syscalls when a guest writes consecutive pages, while still calling `first_write` before any clean page opens |
 | `xb-gpu` | Command-ring pipeline lookahead and uber-shader GPL prewarming | Inspects queued `HleCmd` draws ahead of execution to kick async pipeline compiles early; prewarms uber SPIR-V and GPL libraries at startup so draws never stall waiting on shader compiles |
 | `xb-gpu` | Direct index uploads, cached texture stages/vertex declarations, reused prefetch/staging buffers, AVX2 YUV and specialized unswizzle | Removes redundant per-draw allocations, hashing, and conversions without altering rendered pixels or memory layouts |
-| `xb-gpu` | Zero-copy guest RAM import (`VK_EXT_external_memory_host`) on supported iGPUs, Unix opaque-FD / DMA-BUF sharing, and Android `AHardwareBuffer` Vulkan-to-GLES sharing | Eliminates host-to-GPU buffer copies and GPU-to-host display readbacks when hardware supports external memory; Android exports `R8G8B8A8_UNORM` optimal images with `SYNC_FD` fences straight to OpenGL ES |
+| `xb-gpu` | Zero-copy guest RAM import (`VK_EXT_external_memory_host`) on supported iGPUs, Unix opaque-FD / DMA-BUF sharing, Android `AHardwareBuffer` Vulkan-to-GLES sharing, and macOS `IOSurface` pictures | Eliminates host-to-GPU buffer copies and GPU-to-host display readbacks when hardware supports external memory; Android exports `R8G8B8A8_UNORM` optimal images with `SYNC_FD` fences straight to OpenGL ES |
 | `xb-apu` | Motorola DSP56300 x86-64 and AArch64 JIT recompilers (GP only) with bit-branching, `LogicSr` chaining, and zero-copy DSP DMA | Compiles GP DSP blocks to native x86-64 or AArch64 (`forge-jit-memory`) operating directly on `DspCore`, matching the interpreter instruction-for-instruction; EP stays interpreted because titles rewrite EP P-RAM every frame |
 | `xb-apu` | AVX2/FMA (x86-64) and NEON (AArch64) voice processor kernels, bulk PCM/ADPCM RAM reads, hoisted HRTF lock, inline Android VP fast path | Computes identical sample mixing, filtering, and resampling in SIMD registers without worker-thread wakeup churn on mobile |
 
@@ -90,6 +90,9 @@ Stutter from on-demand Vulkan pipeline compilation is attacked at three layers:
 - Voice mixing and 31-tap HRTF convolution use AVX2/FMA kernels on x86-64 and NEON kernels on
   AArch64, falling back transparently to portable Rust on other targets. On Android, the voice
   processor runs inline on the frame thread to avoid 1,500 Hz cross-thread wakeup overhead.
+- On Android, the app reports the work of the guest's CPU, the GPU's two threads and the sound
+  thread to the system's performance hints (`forge_app::android_perf::ThreadHints`), which chooses
+  the cores and their speed. No thread is bound to a core. What this gains was not measured.
 
 ## How equivalence is verified
 

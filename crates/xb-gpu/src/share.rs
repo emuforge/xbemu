@@ -1256,6 +1256,15 @@ struct Late {
     last: Option<Key>,
 }
 
+/// The pictures that macOS shows from where they are ([`crate::Gpu::picture`]).
+#[cfg(target_os = "macos")]
+struct Pictures {
+    ring: Option<forge_gpu_picture::Ring>,
+    /// What the pass writes, tightly packed.
+    out: Option<Buffer>,
+    last: Option<Key>,
+}
+
 /// The display's gamma ramp as the pass applies it.
 struct Ramp {
     seen: u32,
@@ -1284,6 +1293,9 @@ enum After {
     /// A zero-copy DMA-BUF target read by an external GPU consumer after the pass fence completes.
     #[cfg(unix)]
     Dmabuf,
+    /// The buffer is copied into a picture that macOS shows.
+    #[cfg(target_os = "macos")]
+    Picture(forge_gpu_picture::Target),
 }
 
 /// A front frame pinned until dropped: holds the display slot pin.
@@ -1321,6 +1333,8 @@ struct Pass {
     dmabuf: DmabufOut,
     #[cfg(target_os = "android")]
     ahb: AhbSet,
+    #[cfg(target_os = "macos")]
+    pictures: Pictures,
     late: Late,
     /// [`crate::Gpu::read_picture_now`]'s.
     now: Option<Buffer>,
@@ -1467,6 +1481,8 @@ impl Pass {
                 dmabuf: DmabufOut::default(),
                 #[cfg(target_os = "android")]
                 ahb: AhbSet::default(),
+                #[cfg(target_os = "macos")]
+                pictures: Pictures { ring: picture_ring(&ctx), out: None, last: None },
                 late: Late::default(),
                 now: None,
                 vk: ctx,
@@ -1659,6 +1675,16 @@ impl Pass {
             d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             d.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
             let (give, stage) = match after {
+                #[cfg(target_os = "macos")]
+                After::Picture(_) => (
+                    barrier(
+                        vk::QUEUE_FAMILY_IGNORED,
+                        vk::QUEUE_FAMILY_IGNORED,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    ),
+                    vk::PipelineStageFlags::TRANSFER,
+                ),
                 After::Host => (
                     barrier(
                         vk::QUEUE_FAMILY_IGNORED,
@@ -1688,6 +1714,10 @@ impl Pass {
                 &[give],
                 &[],
             );
+            #[cfg(target_os = "macos")]
+            if let (After::Picture(target), Some(ring)) = (after, &self.pictures.ring) {
+                ring.copy_buffer(cb, target, out, 0, stride / 4);
+            }
             d.end_command_buffer(cb).map_err(|e| format!("a command buffer: {e}"))?;
         }
         let (waits, signals): (Vec<vk::Semaphore>, Vec<vk::Semaphore>) = match after {
@@ -1696,6 +1726,10 @@ impl Pass {
             After::Shared { released, ready } => (released.iter().copied().collect(), vec![*ready]),
             #[cfg(unix)]
             After::Dmabuf => (Vec::new(), Vec::new()),
+            #[cfg(target_os = "macos")]
+            After::Picture(target) => {
+                (target.wait.into_iter().collect(), target.signal.into_iter().collect())
+            }
         };
         let stages = vec![compute; waits.len()];
         let list = [cb];
@@ -1931,6 +1965,17 @@ impl Pass {
         }
         #[cfg(target_os = "android")]
         std::mem::take(&mut self.ahb).destroy(&self.vk);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ring) = &mut self.pictures.ring {
+                let _q = self.vk.back.device().lock_queue();
+                ring.destroy();
+            }
+            if let Some(out) = self.pictures.out.take() {
+                // SAFETY: no pass is in flight (`idle`).
+                unsafe { out.destroy(&self.vk) };
+            }
+        }
         let ctx = &self.vk;
         // SAFETY: no pass is in flight (`idle`; on a timeout the device is
         // lost, where destroying is allowed), and everything is ours.
@@ -2360,6 +2405,70 @@ pub(crate) fn ahb_picture(s: &EngineShared) -> Result<Option<AhbPicture>, String
     pass.ahb.last = Some(key);
     s.present.set_shown();
     Ok(Some(AhbPicture { buffer, size: (f.width, f.height), ready, give_back }))
+}
+
+#[cfg(target_os = "macos")]
+fn picture_ring(vk: &Vk) -> Option<forge_gpu_picture::Ring> {
+    let dev = vk.back.device();
+    // SAFETY: the device was made with the extensions if it has them, which is asked again here,
+    // and the pass frees the ring before it.
+    unsafe {
+        let known = dev.instance().enumerate_device_extension_properties(dev.physical()).ok()?;
+        forge_gpu_picture::extensions(|name| {
+            known.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
+        })?;
+        forge_gpu_picture::Ring::new(dev.instance(), dev.physical(), dev.device())
+    }
+}
+
+/// [`crate::Gpu::picture`].
+#[cfg(target_os = "macos")]
+pub(crate) fn picture(s: &EngineShared) -> Result<Option<forge_gpu_picture::Frame>, String> {
+    let Some(back) = live_back(s) else {
+        return Ok(None);
+    };
+    let mut guard = lock(&s.share.pass);
+    let pass = pass(&mut guard, back.clone())?;
+    look(s, &back);
+    pass.follow_ramp();
+    let display = Arc::clone(pass.vk.back.display());
+    let use_guard = display.lock_use();
+    let Some((held, key)) = pass.take(pass.pictures.last, s.present.settings.fxaa(), false) else {
+        return Ok(None);
+    };
+    let f = held.frame;
+    let bytes = u64::from(f.width) * u64::from(f.height) * 4;
+    if pass.pictures.out.as_ref().is_none_or(|b| b.size < bytes) {
+        pass.idle()?;
+        if let Some(old) = pass.pictures.out.take() {
+            // SAFETY: no pass is in flight (`idle`).
+            unsafe { old.destroy(&pass.vk) };
+        }
+        pass.pictures.out = Some(pass.vk.host_buffer(
+            bytes,
+            OUT_USAGE | vk::BufferUsageFlags::TRANSFER_SRC,
+            true,
+        )?);
+    }
+    let out = pass.pictures.out.as_ref().expect("made above").buffer;
+    let ring = pass.pictures.ring.as_mut().ok_or("the GPU shares no pictures")?;
+    let target = {
+        let _q = pass.vk.back.device().lock_queue();
+        ring.begin((f.width, f.height))?
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let work = pass.dispatch(&f, key, out, f.width * 4, &After::Picture(target))?;
+    drop(held);
+    drop(use_guard);
+    // An `IOSurface` has no fence that the window waits for.
+    pass.finish(work)?;
+    let ring = pass.pictures.ring.as_mut().ok_or("the GPU shares no pictures")?;
+    let frame = ring.finish(target)?;
+    pass.pictures.last = Some(key);
+    s.present.set_shown();
+    Ok(Some(frame))
 }
 
 /// [`crate::Gpu::read_picture`].

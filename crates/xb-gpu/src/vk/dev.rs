@@ -1551,6 +1551,12 @@ fn init_device_on_instance(
             push_ext(&mut dev_exts, ash::ext::external_memory_dma_buf::NAME);
         }
     }
+    #[cfg(target_os = "macos")]
+    for name in
+        forge_gpu_picture::extensions(|name| has_ext(&probed.avail_exts, name)).unwrap_or(&[])
+    {
+        push_ext(&mut dev_exts, name);
+    }
     let ahb_appended = probed.caps.ahb && probed.has_ahb_exts;
     if ahb_appended {
         push_ext(&mut dev_exts, ash::android::external_memory_android_hardware_buffer::NAME);
