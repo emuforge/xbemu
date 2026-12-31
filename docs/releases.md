@@ -3,6 +3,15 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.7
+
+Same emulation and `forge` `33bd5a5` upgrades as 0.1.6 (whose tag did not publish because `tools/test_profile.py` required a sibling `../forge` checkout in CI).
+
+- **macOS presentation and Android pacing (`xb-gpu`, `xb-core`, `xbemu`):** zero-copy/staged GPU picture sharing on macOS, updated shared picture ring integration from `forge`, and Android ADPF `APerformanceHint` frame-pacing hints.
+- **Shared mini-frontend pause menu:** standalone builds on desktop and mobile now use `forge-app`'s in-game pause overlay with 16-language localization (matching OS locale automatically), DPI-aware landscape and portrait layouts, savestate slot cards with thumbnails, and mouse, keyboard, gamepad, and touch navigation.
+- **Cross-platform savestates (`forge-state` / `EMUFORG`):** picks up `EMUFORG` slot wrapping and section peek/skip for compatible savestates across standalone builds, the [emuforge frontend](https://emuforge.org/frontend/), and [emuserver](https://emuforge.org/server/).
+- **Checks and documentation:** added `bins` smoke checks and `tools/test_profile.py` (skipping the sibling `../forge` import check when running standalone in CI) to `tools/check.sh`, and expanded documentation covering standalone, `emuforge` frontend (`xbemu-core`), and `emuserver` streaming.
+
 ## 0.1.6
 
 macOS staged picture sharing, Android ADPF performance hints, shared picture ring, and the shared

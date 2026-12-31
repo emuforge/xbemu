@@ -85,6 +85,9 @@ class TestXbemuProfile(unittest.TestCase):
         )
 
     def test_can_import_shared_live_profile(self):
+        forge_tools = Path(__file__).resolve().parents[2] / "forge" / "tools" / "live_profile.py"
+        if not forge_tools.is_file():
+            self.skipTest("sibling ../forge checkout not present")
         mod = xb_profile._load_live_profile()
         self.assertTrue(hasattr(mod, "compare_ab"))
         self.assertTrue(hasattr(mod, "attach_and_sample"))
