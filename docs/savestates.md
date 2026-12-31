@@ -7,9 +7,12 @@ pictures and `--state N|FILE` boot support.
 
 ## File format and sections
 
-Every savestate begins with the 8-byte magic `XBEMUST\x01` (`xb_types::state::MAGIC`), followed by
-an LZ4-compressed block (`lz4_flex::block::compress_prepend_size`) containing sequential versioned
-sections encoded with forge's shared `forge-state` crate.
+Every raw core savestate begins with the 8-byte magic `XBEMUST\x01` (`xb_types::state::MAGIC`),
+followed by an LZ4-compressed block (`lz4_flex::block::compress_prepend_size`) containing
+sequential versioned sections encoded with forge's shared `forge-state` crate. When written to
+slot files by `forge-app`, raw core savestate bytes are wrapped in the shared `EMUFORG\x01`
+envelope (`forge_state::pack`) and automatically unpacked on load so states move cleanly between
+standalone builds, the `emuforge` frontend, and `emuserver`.
 
 Sections are written and read in a fixed order:
 

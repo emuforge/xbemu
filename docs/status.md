@@ -24,10 +24,10 @@ individual games do belongs in the
 
 | App | Crate | State |
 |---|---|---|
-| Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), iOS (arm64 `.ipa` with bundled MoltenVK), Android (arm64 APK); menu overlay, 4 gamepads, 10 savestate slots, `--control`, `--core`, default-built `aa` (FXAA) extra |
-| Dynamic `forge-c` core | `apps/xbemu-core` | Implemented on `forge-c`: `cdylib` (`emuforge.h`) packaged for all release platforms (`*-core.zip`) |
+| Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), iOS (arm64 `.ipa` with bundled MoltenVK), Android (arm64 APK); shared 16-language mini-frontend pause menu, 4 gamepads, 10 savestate slots with thumbnails, `--control`, `--core`, default-built `aa` (FXAA) extra |
+| Dynamic `forge-c` core | `apps/xbemu-core` | Implemented on `forge-c`: `cdylib` (`emuforge.h`, ABI 0.5 including 3-slot DMA-BUF ring) packaged for all release platforms (`*-core.zip`) |
 | Compatibility lab | `apps/xbemu-lab` | Implemented: headless unattended collection sweeps, live sessions on Unix, and compatibility result packing |
-| Libretro and WebAssembly | none | Not offered: see [Why xbemu is not a libretro or WebAssembly core yet](#why-xbemu-is-not-a-libretro-or-webassembly-core-yet) |
+| Libretro and WebAssembly | none | Not offered (browser play is via `emuserver` streaming): see [Why xbemu is not a libretro or WebAssembly core yet](#why-xbemu-is-not-a-libretro-or-webassembly-core-yet) |
 
 ## Commandments not kept yet
 
@@ -81,4 +81,6 @@ Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/m
   frame pacing driven by audio/front-end presentation without stalling `retro_run`, and live-core
   support in forge's libretro adapter.
 - **WebAssembly:** xbemu depends on multi-threaded native execution, native CPU translation/JIT
-  backends, and Vulkan 1.1+ rendering, which do not map to `wasm32-unknown-unknown`.
+  backends, and Vulkan 1.1+ rendering, which do not map to `wasm32-unknown-unknown`. Browser
+  playback is instead delivered by [emuserver](https://emuforge.org/server/) streaming frames from a
+  native Linux host via zero-copy DMA-BUF encoding.

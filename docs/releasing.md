@@ -119,8 +119,15 @@ Developer ID and notarized needs the hardened runtime and
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64, iOS arm64, Windows x86-64, Android arm64, and GitHub release publishing) |
-| `report.yml` | the end of each `ci.yml` run | calls `emuforge/forge`'s `build-report.yml`: posts the CI report on the release (`ci-report.json`), sends a Discord notification, and triggers a hub/site refresh |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, `bins` binary checks, docs check, cargo-deny) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64, iOS arm64, Windows x86-64, Android arm64, and GitHub release publishing; no WebAssembly or libretro package) |
+| `report.yml` | the end of each `ci.yml` run | calls `emuforge/forge`'s `build-report.yml`: posts the CI report on the release (`ci-report.json`), sends a Discord notification, and dispatches refreshes of `hub` and `emuforge.org` |
+
+## What is published besides builds
+
+- **Documentation and release links:** published to `emuforge.org/emulators/xbemu/` and `hub`
+  automatically when `report.yml` dispatches refreshes (and on an hourly fallback timer).
+- **Compatibility results:** published through pull requests to `xbemu-compatibility` after sweeps
+  ([publish results](https://github.com/emuforge/harness/blob/main/guides/playbooks/publish-results.md)).
 
 CI has no game data and no GPU: tests that need either pass there without
 checking anything (`titles/README.md`).

@@ -245,7 +245,8 @@ detail goes to TRACE. Each crate logs under a short target: `disc`, `fs`, `cpu`,
   Use no HTML and no em dashes (U+2014), keep links inside `docs/` relative,
   and verify with `forge-docs check .`.
 - **Before every commit, `tools/check.sh` MUST pass.** It runs what CI runs:
-  formatting, clippy, the tests, `cargo deny` and the check of `docs/`. A commit is not made on a subset of
+  formatting, clippy, the Rust and Python tests, binary checks (`bins`),
+  `cargo deny`, and the check of `docs/`. A commit is not made on a subset of
   it. A change to macOS-only code is checked on a Mac too, since Linux does
   not compile it; a doc link to an item one platform lacks is written as
   plain code, not a link.

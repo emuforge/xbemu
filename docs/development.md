@@ -57,17 +57,18 @@ See [Releasing](releasing.md) for the full artifact matrix and verification scri
 Before every commit, run `tools/check.sh`. It runs the exact checks CI runs, in order:
 
 ```sh
-./tools/check.sh                     # format, clippy, tests, licenses, markdown
+./tools/check.sh                     # format, clippy, tests, bins, licenses, markdown
 ./tools/check.sh format clippy       # subset of checks
 ```
 
-The five parts are:
+The six parts are:
 
 1. `format`: `cargo fmt --all --check`
 2. `clippy`: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `tests`: `cargo test --workspace --locked`
-4. `licenses`: `cargo deny check`
-5. `markdown`: `forge-docs check .` (install once with `cargo install --locked --git https://github.com/emuforge/forge forge-docs`)
+3. `tests`: `cargo test --workspace --locked` and `python3 -B -m unittest discover -q -s tools`
+4. `bins`: builds the workspace and verifies `--version` / `--help` on `xbemu` and `help` / `--help` on `xbemu-lab`
+5. `licenses`: `cargo deny check`
+6. `markdown`: `forge-docs check .` (install once with `cargo install --locked --git https://github.com/emuforge/forge forge-docs`)
 
 When referencing platform-specific items in Rustdoc comments (such as a `cfg(target_os = "macos")`
 module), write them as plain inline code rather than intra-doc links so builds on other platforms

@@ -14,8 +14,8 @@ homebrew straight from a disc image: there is no BIOS to supply and no
 dashboard to boot, because the console's kernel is reimplemented on the host.
 
 It is early. Pre-release builds are published for Linux (x86-64 and arm64,
-glibc and musl), Windows (x86-64), macOS (Apple silicon), and Android (arm64);
-`docs/status.md` says what works today.
+glibc and musl), Windows (x86-64), macOS (Apple silicon), iOS (arm64), and
+Android (arm64); `docs/status.md` says what works today.
 
 - **Documentation:** <https://emuforge.org/emulators/xbemu/docs/>
 - **Builds:** every commit to `main` publishes a pre-release on the
@@ -23,9 +23,15 @@ glibc and musl), Windows (x86-64), macOS (Apple silicon), and Android (arm64);
   packages and dynamic `forge-c` core libraries (`*-core.zip`) for Linux
   (x86-64 and arm64, glibc and musl AppImage and tarball), Windows (x86-64
   portable zip), macOS (Apple silicon `.app` in a `.zip`, with MoltenVK
-  bundled), and Android (arm64 APK). Running with no arguments opens a file
-  picker to choose a disc image.
+  bundled), iOS (arm64 `.ipa` with MoltenVK bundled and `xbemu_core.framework`),
+  and Android (arm64 APK). Running with no arguments opens a file picker to
+  choose a disc image.
+- **What games do on it:** <https://emuforge.org/emulators/xbemu/compatibility/>
+- **All-in-one app:** [emuforge](https://emuforge.org/frontend/) runs xbemu and every other emuforge core on Linux, macOS, Windows, Android, and iOS, downloading SHA-256-verified `forge-c` cores on demand and sharing saves and savestates.
+- **Self-hosted library:** [emuserver](https://emuforge.org/server/) streams xbemu games to any browser via Linux 3-slot DMA-BUF zero-copy encoding, pairs with the emuforge app for native playback with on-demand disc streaming, and syncs saves and savestates across devices.
 - **Building from source:** [`docs/development.md`](docs/development.md)
+- **To help,** with an agent or without, start from the
+  [harness](https://github.com/emuforge/harness).
 
 ## Credits and license
 

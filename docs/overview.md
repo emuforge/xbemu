@@ -42,7 +42,12 @@ processor and DSP56300 recompiler (`xb-apu`), is now pure Rust with no vendored 
   group failures by root cause, and fix underlying kernel, storage, CPU, and GPU defects rather
   than adding per-title hacks ([How it was made](how-it-was-made.md)). Live per-game results are
   published in the [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/).
-- **Shared emuforge app and core library.** A standalone app on `forge-app` with gamepad and
-  keyboard menus, ten savestate slots with cache-partition deduplication ([Savestates](savestates.md)),
-  render scaling up to 4x, optional FXAA, up to four gamepads with analog buttons and rumble, plus
-  a dynamic `forge-c` core (`xbemu-core`) for multi-system front ends ([Using xbemu](using.md)).
+- **Shared emuforge app, core library, and ecosystem.** A standalone app on `forge-app` with the
+  shared mini-frontend pause menu (16 languages with OS locale detection, DPI-aware landscape and
+  portrait layouts, ten savestate slot cards with thumbnails and cache-partition deduplication in
+  [Savestates](savestates.md), and mouse/keyboard/gamepad/touch navigation), render scaling up to
+  4x, optional FXAA, up to four gamepads with analog buttons and rumble, plus a dynamic `forge-c`
+  core (`xbemu-core`) for the [emuforge frontend](https://emuforge.org/frontend/) and
+  [emuserver](https://emuforge.org/server/) (browser streaming via Linux 3-slot DMA-BUF zero-copy
+  encoding, on-demand disc streaming for paired apps, and cross-device save and savestate sync; see
+  [Using xbemu](using.md)).

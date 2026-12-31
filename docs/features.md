@@ -11,7 +11,7 @@ emuforge emulators alongside original Xbox hardware emulation. **State** is *don
 |---|---|
 | Standalone app, `--control`, `--core`, and dynamic `forge-c` core (`emuforge.h`) | started: standalone, `--control`, `--core`, and `apps/xbemu-core` (`forge-c`) are done; libretro is not yet offered ([Status](status.md#why-xbemu-is-not-a-libretro-or-webassembly-core-yet)) |
 | Boot directly from disc image without BIOS or dashboard | done: `.cci` (single and split), `.xiso`, and raw `.iso` |
-| Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done |
+| Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done (shared 16-language mini-frontend pause menu with OS locale detection, DPI-aware landscape/portrait layouts, thumbnail cards, and mouse/keyboard/gamepad/touch navigation) |
 | Window, fullscreen, aspect ratio, VSync, FPS display, screenshots | done |
 | Audio output and volume control | done: 48 kHz stereo (5.1 supported in `xb-apu`) |
 | Up to four gamepads (hot-plugged), analog buttons/triggers, dual-motor rumble, keyboard port 1 | done |
@@ -23,8 +23,8 @@ emuforge emulators alongside original Xbox hardware emulation. **State** is *don
 | Disc speed toggle (Console / Fast) | done |
 | Host performance-profile hold on Linux | done |
 | Rewind and fast forward | not for this console: the Xbox runs asynchronously on its own threads rather than deterministic frame steps |
-| WebAssembly build | not for this console: requires native threads, native CPU backends, and Vulkan 1.1+ |
-| Streaming from a server | done: the GPU hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), which it encodes without reading pixels back |
+| WebAssembly build | not for this console: requires native threads, native CPU backends, and Vulkan 1.1+ (browser play uses `emuserver` streaming) |
+| Streaming from a server | done: the GPU exports a 3-slot 1-frame-late Linux DMA-BUF ring (`forge-c` 0.5 `accepts_dmabuf_ring`, `dmabuf_push`, `dmabuf_wait`, with ABI 0.4 `show_dmabuf` fallback) so `emuserver` encodes frames without CPU readback |
 
 ## The console's hardware
 

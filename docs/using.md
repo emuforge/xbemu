@@ -71,6 +71,12 @@ asynchronously on its own threads.
 
 ## Settings
 
+Press `F1`, `Escape`, or the gamepad Guide button in standalone mode to open the shared
+`forge-app` mini-frontend pause menu. It supports gamepad, keyboard, mouse, and touch navigation
+across 16 languages (matching the OS locale automatically), with DPI-aware landscape and portrait
+layouts, ten savestate slot cards with thumbnails, and categorized display, audio, core, controls,
+and touch settings.
+
 The menu contains shared `forge-app` settings (Fullscreen, Aspect, VSync, Show FPS, Volume, Rumble)
 plus the Xbox-specific settings below (defined in `apps/xbemu/src/lib.rs`):
 
@@ -113,7 +119,7 @@ Deleting the data directory gives a factory-new console. Loading a savestate res
 cache partitions (`Partition3` to `Partition5`) but **never overwrites saved games** on
 `Partition1`. See [Savestates](savestates.md) for format details and limitations.
 
-## Platform notes
+## Platform notes and the emuforge ecosystem
 
 - **Linux (x86-64 and arm64, glibc and musl):** Requires a Vulkan 1.1+ driver at run time. On
   x86-64 the default CPU backend is the x86-64 translator; on arm64 it is the interpreter with the
@@ -130,5 +136,15 @@ cache partitions (`Partition3` to `Partition5`) but **never overwrites saved gam
 - **Android (arm64):** Install the `.apk`. Picked files are opened through Android's document
   provider; a split CCI can only open its first part through the picker because sibling files are
   not accessible to the app.
-- **Multi-system front ends (`xbemu-core`):** Every release publishes a dynamic `forge-c` library
-  (`libxbemu_core.so`, `libxbemu_core.dylib`, or `xbemu_core.dll`) implementing `emuforge.h`.
+- **[emuforge frontend](https://emuforge.org/frontend/) and `xbemu-core`:** Every release publishes
+  a dynamic `forge-c` library (`libxbemu_core.so`, `libxbemu_core.dylib`, `xbemu_core.dll`, or
+  `xbemu_core.framework`) implementing `emuforge.h`. The multi-system `emuforge` app downloads the
+  SHA-256-verified `xbemu-core` on demand and shares hard-disk saves and savestates with standalone
+  builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that streams xbemu
+  titles to any browser via Linux 3-slot DMA-BUF zero-copy video encoding, pairs with the `emuforge`
+  app for native playback with on-demand disc streaming, and syncs saves and savestates across
+  devices.
+- **No WebAssembly or libretro build:** xbemu is a native multi-threaded Vulkan/JIT live core, so
+  no WebAssembly (`wasmemu`) or libretro package is built; browser playback is provided through
+  `emuserver` server streaming ([Status](status.md#why-xbemu-is-not-a-libretro-or-webassembly-core-yet)).

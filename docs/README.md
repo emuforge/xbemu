@@ -8,9 +8,23 @@ These pages are built from the `docs/` folder of [the repository](https://github
 at `main`. Per-game test results live in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never in these pages.
 
+## Ecosystem
+
+xbemu runs standalone and across the broader [emuforge](https://emuforge.org) ecosystem:
+
+- **[emuforge frontend](https://emuforge.org/frontend/):** one multi-system app for Linux, macOS,
+  Windows, Android, and iOS that downloads SHA-256-verified `forge-c` `xbemu-core` libraries on
+  demand and shares hard-disk saves and savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** self-hosted server for your own game library with
+  browser streaming via Linux 3-slot DMA-BUF zero-copy encoding, paired native playback in the
+  emuforge app with on-demand disc streaming, and cross-device save and savestate sync.
+
+xbemu is a native Vulkan and JIT live core with no WebAssembly or libretro build; browser play is
+delivered through `emuserver` streaming.
+
 ## Using and building
 
-- **[Using xbemu](using.md)**: running titles, controls, menu settings, savestates, and platform notes.
+- **[Using xbemu](using.md)**: running titles, controls, pause menu and settings, savestates, and platform and ecosystem notes.
 - **[Status](status.md)**: what subsystems and apps are implemented, commandments remaining, and known gaps.
 - **[Features](features.md)**: emuforge base features, Xbox hardware coverage, and optional extras.
 - **[Development](development.md)**: building, `tools/check.sh`, tests, `xbemu-lab`, log analysis, and contributor workflow.
