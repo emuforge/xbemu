@@ -9,11 +9,13 @@
 //! makes audio as fast as the output takes it. Every 256 sample frames (one
 //! EP frame, 5.33 ms) it looks at how much the sink still holds:
 //!
-//! * at or above the **high watermark** (four device periods) it waits until
-//!   the device has taken some ([`DrainSignal`] wakes it early);
-//! * above the **low watermark** (two periods) it paces itself against the
-//!   host clock, one block per 5.33 ms, nudged by a microsecond a block
-//!   towards the middle of the two marks;
+//! * at or above the **high watermark** (four device periods, capped by ring
+//!   capacity) it waits until the device has taken some ([`DrainSignal`] wakes
+//!   it early);
+//! * above the **low watermark** (two thirds of what one period leaves of the
+//!   high watermark, i.e. two periods when the ring holds four) it paces
+//!   itself against the host clock, one block per 5.33 ms, nudged by a
+//!   microsecond a block towards the middle of the two marks;
 //! * at or below the low watermark it runs flat out to refill.
 //!
 //! So the device's sample clock, not the host's, sets the long-term rate, and
@@ -22,7 +24,7 @@
 //! latency, then an overflow); one that never drains stalls the APU, and with
 //! it every title that waits on voice notifications.
 
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -74,8 +76,8 @@ pub struct StreamSpec {
     /// room for this many (48 blocks, 12288 frames, by default).
     pub capacity_frames: usize,
     /// The device period (sample frames a callback) the APU's defaults are
-    /// tuned for: 2048 on Linux, where a smaller one underruns on a desktop
-    /// sound server, 512 elsewhere. A sink is free to use another.
+    /// tuned for: 512 frames (10.7 ms) by default. A sink is free to use
+    /// another.
     pub period_frames: usize,
 }
 
@@ -140,11 +142,21 @@ pub trait AudioSink: Send + Sync {
     /// Sample frames pushed and not yet consumed by the device.
     fn queued_frames(&self) -> usize;
 
-    /// The largest amount, in sample frames, the device has taken at once so
-    /// far, if that can exceed what `open` returned (PulseAudio and PipeWire
-    /// choose their own periods). The watermarks grow to follow it.
+    /// The measured amount, in sample frames, the device takes per period
+    /// (typically a rolling mean over recent periods, grouping callbacks
+    /// arriving within 2 ms as one period), if that can exceed what `open`
+    /// returned (PulseAudio and PipeWire choose their own periods). The
+    /// watermarks grow to follow it.
     fn largest_period_frames(&self) -> usize {
         0
+    }
+
+    /// Number of physical channels on the host playback device, or `None` if
+    /// unknown. When the APU is configured for [`Channels::Surround51`] and
+    /// the device reports 1 or 2 channels, the APU folds the six speaker
+    /// outputs into stereo using the console's own analog downmix.
+    fn device_channels(&self) -> Option<usize> {
+        None
     }
 
     /// The APU was paused or resumed. While paused the sink should keep what
@@ -153,9 +165,59 @@ pub trait AudioSink: Send + Sync {
     fn set_paused(&self, _paused: bool) {}
 }
 
-/// The device's first fills are left out of the largest period seen: a
-/// stream asks for its whole buffer as it starts.
-const WARMUP_CALLBACKS: u32 = 64;
+/// Callbacks separated by at most this many microseconds belong to the same
+/// device period (for example, PipeWire issuing multiple back-to-back pulls).
+const PERIOD_GROUP_US: u64 = 2_000;
+
+/// Initial device periods skipped while the device fills its buffer on start.
+const PERIOD_WARMUP: u32 = 16;
+
+/// Number of device periods averaged into each rolling period measurement.
+const PERIOD_WINDOW: u32 = 32;
+
+/// Measures how many sample frames the device takes per period as a rolling
+/// mean of [`PERIOD_WINDOW`] periods, grouping callbacks arriving within
+/// [`PERIOD_GROUP_US`] microseconds into one period and discarding the first
+/// [`PERIOD_WARMUP`] startup periods, as the reference does.
+struct PeriodMeter {
+    last_us: Option<u64>,
+    took_frames: u64,
+    times: u32,
+    measured: bool,
+}
+
+impl PeriodMeter {
+    const fn new() -> Self {
+        Self { last_us: None, took_frames: 0, times: 0, measured: false }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Records a callback of `frames` sample frames at `now_us` microseconds.
+    /// Returns `Some(mean_frames)` whenever a [`PERIOD_WINDOW`]-period window
+    /// completes.
+    fn record(&mut self, frames: usize, now_us: u64) -> Option<usize> {
+        let again = self.last_us.is_none_or(|prev| now_us.saturating_sub(prev) > PERIOD_GROUP_US);
+        self.last_us = Some(now_us);
+        let mut updated = None;
+        if again {
+            self.times += 1;
+            let limit = if self.measured { PERIOD_WINDOW } else { PERIOD_WARMUP };
+            if self.times > limit {
+                if self.measured {
+                    updated = Some((self.took_frames / u64::from(PERIOD_WINDOW)) as usize);
+                }
+                self.measured = true;
+                self.times = 1;
+                self.took_frames = 0;
+            }
+        }
+        self.took_frames = self.took_frames.saturating_add(frames as u64);
+        updated
+    }
+}
 
 /// One producer (the frame thread), one consumer (the device's callback):
 /// two counters and a ring buffer.
@@ -168,9 +230,12 @@ struct Ring {
     tail: AtomicU64,
     paused: AtomicBool,
     drained: RwLock<DrainSignal>,
-    /// Callbacks since the first block came, up to [`WARMUP_CALLBACKS`].
-    fed_callbacks: AtomicU32,
-    largest_period: AtomicUsize,
+    /// Monotonic origin for grouping callbacks into device periods.
+    epoch: Instant,
+    /// Rolling 32-period device consumption estimator (audio thread only via `try_lock`).
+    period_meter: Mutex<PeriodMeter>,
+    /// Latest measured mean period in sample frames.
+    measured_period: AtomicUsize,
     callbacks: AtomicU64,
     short_callbacks: AtomicU64,
     overflows: AtomicU64,
@@ -186,8 +251,9 @@ impl Ring {
             tail: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             drained: RwLock::new(DrainSignal::none()),
-            fed_callbacks: AtomicU32::new(0),
-            largest_period: AtomicUsize::new(0),
+            epoch: Instant::now(),
+            period_meter: Mutex::new(PeriodMeter::new()),
+            measured_period: AtomicUsize::new(0),
             callbacks: AtomicU64::new(0),
             short_callbacks: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
@@ -221,17 +287,23 @@ impl Ring {
     /// The device's callback: what the ring has, the rest silence. Never
     /// waits. Returns the sample frames that were audio.
     fn fill(&self, out: &mut [i16]) -> usize {
+        self.fill_at(out, self.epoch.elapsed().as_micros() as u64)
+    }
+
+    /// Device callback with an explicit monotonic timestamp in microseconds
+    /// for deterministic period-measurement tests.
+    fn fill_at(&self, out: &mut [i16], now_us: u64) -> usize {
         let ch = self.channels.count();
         if self.paused.load(Ordering::Acquire) {
             out.fill(0);
             return 0;
         }
-        let head = self.head.load(Ordering::Acquire);
-        if self.fed_callbacks.load(Ordering::Relaxed) < WARMUP_CALLBACKS {
-            self.fed_callbacks.fetch_add(u32::from(head != 0), Ordering::Relaxed);
-        } else {
-            self.largest_period.fetch_max(out.len() / ch, Ordering::Relaxed);
+        if let Ok(mut meter) = self.period_meter.try_lock()
+            && let Some(mean) = meter.record(out.len() / ch, now_us)
+        {
+            self.measured_period.store(mean, Ordering::Relaxed);
         }
+        let head = self.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Relaxed);
         // whole sample frames only: a callback of an odd size must not leave
         // the channels swapped for the next one
@@ -315,8 +387,10 @@ impl AudioSink for RingSink {
         if let Ok(mut slot) = self.ring.drained.write() {
             *slot = drained;
         }
-        self.ring.fed_callbacks.store(0, Ordering::Relaxed);
-        self.ring.largest_period.store(0, Ordering::Relaxed);
+        if let Ok(mut meter) = self.ring.period_meter.lock() {
+            meter.reset();
+        }
+        self.ring.measured_period.store(0, Ordering::Relaxed);
         Ok(self.period_frames)
     }
 
@@ -329,7 +403,7 @@ impl AudioSink for RingSink {
     }
 
     fn largest_period_frames(&self) -> usize {
-        self.ring.largest_period.load(Ordering::Relaxed)
+        self.ring.measured_period.load(Ordering::Relaxed)
     }
 
     fn set_paused(&self, paused: bool) {
@@ -489,7 +563,7 @@ mod tests {
             channels,
             block_frames: BLOCK_FRAMES,
             capacity_frames: 48 * BLOCK_FRAMES,
-            period_frames: 2048,
+            period_frames: 512,
         }
     }
 
@@ -567,18 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_period_ignores_the_devices_first_fills() {
+    fn the_rolling_period_mean_ignores_warmup_groups_close_callbacks_and_is_not_sticky() {
         let (sink, source) = ring_sink(Channels::Stereo, 0);
         sink.open(&spec(Channels::Stereo), DrainSignal::none()).unwrap();
-        sink.push(&vec![0i16; BLOCK_FRAMES * 2]);
         let mut big = vec![0i16; 4096 * 2];
-        source.fill(&mut big);
-        assert_eq!(sink.largest_period_frames(), 0);
         let mut small = vec![0i16; 600 * 2];
-        for _ in 0..WARMUP_CALLBACKS + 1 {
-            source.fill(&mut small);
+        let mut t = 10_000_u64;
+
+        // Startup fills (16 periods) are discarded regardless of size.
+        for _ in 0..PERIOD_WARMUP {
+            source.ring.fill_at(&mut big, t);
+            t += 10_000;
         }
-        assert_eq!(sink.largest_period_frames(), 600);
+        assert_eq!(sink.largest_period_frames(), 0);
+
+        // 32 periods of two back-to-back 300-frame callbacks within 2 ms each
+        // group into 600-frame periods; one late 4096-frame outlier barely
+        // nudges the mean instead of sticking at 4096 forever.
+        let mut half = vec![0i16; 300 * 2];
+        for i in 0..PERIOD_WINDOW {
+            if i == 5 {
+                source.ring.fill_at(&mut big, t);
+            } else {
+                source.ring.fill_at(&mut half, t);
+                source.ring.fill_at(&mut half, t + 500);
+            }
+            t += 10_000;
+        }
+        // The 33rd period boundary publishes the window mean.
+        source.ring.fill_at(&mut small, t);
+        t += 10_000;
+        let expected_with_outlier = (31 * 600 + 4096) / 32;
+        assert_eq!(sink.largest_period_frames(), expected_with_outlier);
+
+        // A subsequent clean window of 512-frame periods lowers the reported
+        // period back down (replacing sticky max behavior).
+        let mut normal = vec![0i16; 512 * 2];
+        for _ in 0..(PERIOD_WINDOW - 1) {
+            source.ring.fill_at(&mut normal, t);
+            t += 10_000;
+        }
+        source.ring.fill_at(&mut normal, t);
+        // The window held one 600-frame period (the boundary call above) plus
+        // 31 periods of 512 frames.
+        assert_eq!(sink.largest_period_frames(), (600 + 31 * 512) / 32);
     }
 
     #[test]

@@ -240,7 +240,7 @@ impl Apu {
         log::debug!(
             target: "apu",
             "MCPX APU: {:?} output, DSP {}",
-            options.channels,
+            dev.channels(),
             if has_dsp_recompiler() { "recompiler" } else { "interpreter" }
         );
         Ok(Self {

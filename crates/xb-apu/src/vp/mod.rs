@@ -68,6 +68,39 @@ const VOICE_LIST_REGS: [(u32, u32, u32); 3] = [
     (NV_PAPU_TVLMP, NV_PAPU_CVLMP, NV_PAPU_NVLMP),
 ];
 
+/// Voice lists corresponding to each entry of [`VOICE_LIST_REGS`].
+const VOICE_LISTS: [VoiceList; 3] = [VoiceList::Voice2D, VoiceList::Voice3D, VoiceList::VoiceMp];
+
+/// Voice buffer offsets and linear addresses wrap in 24 bits: an offset above
+/// `ebo` in the upper half (`>= VOICE_OFFSETS / 2`) is a few samples before
+/// the buffer's start, played on the way to offset 0 (Deadly Skies sets LBO
+/// to -1 for its missile alert and radio voices).
+const VOICE_OFFSETS: u32 = 0x100_0000;
+
+/// Returns whether `cbo` has moved past the inclusive end offset `ebo`.
+///
+/// For non-streaming voices, offsets in the upper half of the 24-bit space
+/// (`>= 0x80_0000`) represent pre-start positions wrapping toward 0 rather than
+/// past-end positions.
+#[inline]
+const fn voice_past_end(cbo: u32, ebo: u32, stream: bool) -> bool {
+    cbo > ebo && (stream || cbo < VOICE_OFFSETS / 2)
+}
+
+/// Returns whether voice `v` on `list` with `hrtf_handle` uses 3D HRTF routing.
+///
+/// Voices 0..63 on the 2D list route their first four mixbins directly like any
+/// other 2D voice (Knockout Kings 2002 mixes speakers into voices 0x2E..=0x33
+/// on the 2D list); on the multipass list they are 3D only when an HRTF entry
+/// handle is assigned.
+#[inline]
+const fn is_voice_3d(v: u16, list: VoiceList, hrtf_handle: u32) -> bool {
+    if (v as usize) >= MCPX_HW_MAX_3D_VOICES || matches!(list, VoiceList::Voice2D) {
+        return false;
+    }
+    matches!(list, VoiceList::Voice3D) || hrtf_handle != HRTF_NULL_HANDLE as u32
+}
+
 /// Stereo downmix folding weights for speaker mixbins 0..=5 (FL, FR, C, LFE, BL, BR).
 const K_FOLD: [[f32; 2]; 6] = [
     [1.0, 0.0],
@@ -445,10 +478,19 @@ impl HrtfTable {
     }
 }
 
+/// Which hardware voice list a voice was queued from during a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceList {
+    Voice2D,
+    Voice3D,
+    VoiceMp,
+}
+
 /// One queued voice assignment in a frame's work batch.
 #[derive(Clone, Copy, Debug)]
 struct VoiceWorkItem {
     voice: u16,
+    list: VoiceList,
 }
 
 /// Register/mask descriptor for stepping either the amplitude (EA) or filter/pitch (EF) envelope.
@@ -946,10 +988,12 @@ impl VoiceProcessor {
         let mut idle = [0u16; MCPX_HW_MAX_VOICES];
         let mut nidle = 0usize;
 
-        let mut batch_queue = [VoiceWorkItem { voice: 0 }; MCPX_HW_MAX_VOICES];
+        let mut batch_queue =
+            [VoiceWorkItem { voice: 0, list: VoiceList::Voice2D }; MCPX_HW_MAX_VOICES];
         let mut nbatch = 0usize;
 
-        for &(top, current, next) in &VOICE_LIST_REGS {
+        for (list_idx, &(top, current, next)) in VOICE_LIST_REGS.iter().enumerate() {
+            let list = VOICE_LISTS[list_idx];
             let mut cur = self.shared.reg_load(top);
             self.shared.reg_store(current, cur);
 
@@ -980,7 +1024,7 @@ impl VoiceProcessor {
                     VoiceTake::Taken => {
                         queued[word_idx] |= bit;
                         if nbatch < batch_queue.len() {
-                            batch_queue[nbatch] = VoiceWorkItem { voice: v };
+                            batch_queue[nbatch] = VoiceWorkItem { voice: v, list };
                             nbatch += 1;
                         }
                     }
@@ -1032,6 +1076,7 @@ impl VoiceProcessor {
                     &mut touched,
                     None,
                     item.voice,
+                    item.list,
                     &hrtf.entries,
                 );
                 self.voices[usize::from(item.voice)].spin.unlock();
@@ -2347,25 +2392,30 @@ impl VoiceProcessor {
             container_size * samples_per_block
         };
 
-        let mut adpcm_block_index: Option<u32> = None;
+        // Sentinel `i32::MIN` because `-1` is a valid pre-start ADPCM block.
+        let mut adpcm_block_index: i32 = i32::MIN;
         let mut adpcm_block = [0u8; 72];
         let mut pcm_page = u32::MAX;
         let mut pcm_page_base = 0u64;
         let sge_base = u64::from(self.shared.reg_load(NV_PAPU_VPSGEADDR));
 
         let mut sample_count = 0usize;
-        while sample_count < num_samples_requested && cbo <= ebo {
+        while sample_count < num_samples_requested && !voice_past_end(cbo, ebo, stream) {
             let out_idx = (out_start + sample_count) * 2;
             if adpcm {
-                let block_index = cbo / (ADPCM_SAMPLES_PER_BLOCK as u32);
+                let mut block_index = (cbo / (ADPCM_SAMPLES_PER_BLOCK as u32)) as i32;
+                if cbo > ebo {
+                    // Pre-start 24-bit offset: shift to a negative block index before the buffer.
+                    block_index -= (VOICE_OFFSETS / (ADPCM_SAMPLES_PER_BLOCK as u32)) as i32;
+                }
                 let block_position = (cbo % (ADPCM_SAMPLES_PER_BLOCK as u32)) as usize;
-                if adpcm_block_index != Some(block_index) {
-                    let mut linear_addr = block_index.wrapping_mul(block_size as u32);
+                if adpcm_block_index != block_index {
+                    let mut linear_addr = (block_index as u32).wrapping_mul(block_size as u32);
                     if stream {
                         let addr = segment_offset + u64::from(linear_addr);
                         self.shared.vp_ram_read_slice(addr, &mut adpcm_block[..block_size]);
                     } else {
-                        linear_addr = linear_addr.wrapping_add(ba);
+                        linear_addr = linear_addr.wrapping_add(ba) % VOICE_OFFSETS;
                         if (linear_addr % APU_PAGE_SIZE) as usize + block_size
                             <= APU_PAGE_SIZE as usize
                         {
@@ -2377,7 +2427,7 @@ impl VoiceProcessor {
                                 let word = self.shared.vp_ram_ld32(addr);
                                 adpcm_block[word_index * 4..word_index * 4 + 4]
                                     .copy_from_slice(&word.to_le_bytes());
-                                linear_addr = linear_addr.wrapping_add(4);
+                                linear_addr = linear_addr.wrapping_add(4) % VOICE_OFFSETS;
                             }
                         }
                     }
@@ -2391,7 +2441,7 @@ impl VoiceProcessor {
                         vf.adpcm_raw_len = block_size;
                         vf.adpcm_channels = channels as u8;
                     }
-                    adpcm_block_index = Some(block_index);
+                    adpcm_block_index = block_index;
                 }
 
                 let l = int16_to_float(vf.adpcm_pcm[block_position * channels]);
@@ -2403,7 +2453,11 @@ impl VoiceProcessor {
                 };
             } else {
                 let sample_bytes = container_size * channels;
-                let avail = (ebo - cbo + 1) as usize;
+                let avail = if cbo > ebo {
+                    (VOICE_OFFSETS - cbo) as usize
+                } else {
+                    (ebo - cbo + 1) as usize
+                };
                 let todo = (num_samples_requested - sample_count).min(avail);
                 let (bulk_addr, bulk_n) = if block_size > 0
                     && block_size == sample_bytes
@@ -2413,7 +2467,8 @@ impl VoiceProcessor {
                     if stream {
                         (segment_offset + u64::from(cbo) * (block_size as u64), todo)
                     } else {
-                        let linear_addr = ba.wrapping_add(cbo.wrapping_mul(block_size as u32));
+                        let linear_addr =
+                            ba.wrapping_add(cbo.wrapping_mul(block_size as u32)) % VOICE_OFFSETS;
                         let page_idx = linear_addr / APU_PAGE_SIZE;
                         if page_idx != pcm_page {
                             pcm_page = page_idx;
@@ -2471,14 +2526,19 @@ impl VoiceProcessor {
                         }
                     }
                     sample_count += bulk_n;
-                    cbo += bulk_n as u32;
+                    cbo = if cbo > ebo {
+                        (cbo + bulk_n as u32) % VOICE_OFFSETS
+                    } else {
+                        cbo + bulk_n as u32
+                    };
                     continue;
                 }
 
                 let addr = if stream {
                     segment_offset + u64::from(cbo) * (block_size as u64)
                 } else {
-                    let linear_addr = ba.wrapping_add(cbo.wrapping_mul(block_size as u32));
+                    let linear_addr =
+                        ba.wrapping_add(cbo.wrapping_mul(block_size as u32)) % VOICE_OFFSETS;
                     let page_idx = linear_addr / APU_PAGE_SIZE;
                     if page_idx != pcm_page {
                         pcm_page = page_idx;
@@ -2524,10 +2584,12 @@ impl VoiceProcessor {
             }
 
             sample_count += 1;
-            cbo += 1;
+            cbo = if cbo > ebo { (cbo + 1) % VOICE_OFFSETS } else { cbo + 1 };
         }
 
-        if cbo >= ebo {
+        // Past the end only: EBO is the inclusive last sample (DirectSound sets
+        // it to length - 1), and a block read may stop right before it.
+        if voice_past_end(cbo, ebo, stream) {
             if stream {
                 let mut ssl = self.voices[usize::from(v)].ssl.lock().unwrap();
                 ssl.ssl_seg += 1;
@@ -2567,6 +2629,7 @@ impl VoiceProcessor {
 
     fn voice_fill_block(&self, table_base: Option<u32>, v: u16, vf: &mut VoiceFilter) {
         let mut sample_count = 0usize;
+        let mut none = false;
         while sample_count < NUM_SAMPLES_PER_FRAME {
             let active = self.voice_get_mask_nolock(
                 table_base,
@@ -2586,6 +2649,13 @@ impl VoiceProcessor {
             ) else {
                 break;
             };
+            // Two consecutive zero-sample reads mean a loop whose start is past
+            // its end (one zero happens when a play offset past the end resets
+            // back to LBO).
+            if count == 0 && none {
+                break;
+            }
+            none = count == 0;
             sample_count += count;
         }
 
@@ -2657,6 +2727,24 @@ impl VoiceProcessor {
         }
     }
 
+    #[inline]
+    fn voice_is_3d(&self, table_base: Option<u32>, v: u16, list: VoiceList) -> bool {
+        if usize::from(v) >= MCPX_HW_MAX_3D_VOICES || list == VoiceList::Voice2D {
+            return false;
+        }
+        let hrtf_handle = if list == VoiceList::Voice3D {
+            0
+        } else {
+            self.voice_get_mask_nolock(
+                table_base,
+                v,
+                NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE,
+            )
+        };
+        is_voice_3d(v, list, hrtf_handle)
+    }
+
     #[expect(clippy::too_many_arguments, reason = "internal voice processing hot path")]
     fn voice_process_into(
         &self,
@@ -2666,10 +2754,11 @@ impl VoiceProcessor {
         touched_bins: &mut u32,
         vp_out: Option<VpOut<'_>>,
         v: u16,
+        list: VoiceList,
         hrtf_entries: &[HrtfEntry; HRTF_ENTRY_COUNT],
     ) {
         let idx = usize::from(v);
-        let three_d = idx < MCPX_HW_MAX_3D_VOICES;
+        let three_d = self.voice_is_3d(table_base, v, list);
         let (voice_base, _) = self.voice_addr(table_base, v, 0);
         let vword = |offset: u32| self.shared.ram_ld32(voice_base + u64::from(offset));
 
@@ -3048,7 +3137,12 @@ impl VoiceProcessor {
         }
     }
 
-    fn get_voice_bin_src_dst(&self, table_base: Option<u32>, v: u16) -> (u32, u32, u32) {
+    fn get_voice_bin_src_dst(
+        &self,
+        table_base: Option<u32>,
+        v: u16,
+        list: VoiceList,
+    ) -> (u32, u32, u32) {
         let mut src_v = 0u32;
         let mut dst_v = 0u32;
         let mut clr_v = 0u32;
@@ -3064,7 +3158,7 @@ impl VoiceProcessor {
 
         let vbin = self.voice_get_mask_nolock(table_base, v, NV_PAVS_VOICE_CFG_VBIN, 0xFFFF_FFFF);
         let mut bins = [0u32; 8];
-        if usize::from(v) < MCPX_HW_MAX_3D_VOICES {
+        if self.voice_is_3d(table_base, v, list) {
             for (dst, src) in bins[..4].iter_mut().zip(self.hrtf_submix.iter()) {
                 *dst = u32::from(src.load(Ordering::Relaxed) & 0x1F);
             }
@@ -3119,6 +3213,7 @@ impl VoiceProcessor {
                 &mut scratch.touched_bins,
                 vp_out,
                 item.voice,
+                item.list,
                 &hrtf.entries,
             );
         }
@@ -3267,7 +3362,7 @@ impl VoiceProcessor {
         let mut voice_io = [(0u32, 0u32); MCPX_HW_MAX_VOICES];
 
         for (i, item) in dispatch.frame_queue.iter().enumerate() {
-            let (src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice);
+            let (src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice, item.list);
             if i < voice_io.len() {
                 voice_io[i] = (dst, clr);
             }
@@ -3289,7 +3384,8 @@ impl VoiceProcessor {
             let (dst, clr) = if i < voice_io.len() {
                 voice_io[i]
             } else {
-                let (_src, dst, clr) = self.get_voice_bin_src_dst(table_base, item.voice);
+                let (_src, dst, clr) =
+                    self.get_voice_bin_src_dst(table_base, item.voice, item.list);
                 (dst, clr)
             };
             if serial || ((dst & MULTIPASS_BIN_MASK) & !dirty) != 0 {
@@ -3534,5 +3630,294 @@ mod tests {
         assert!(restored.gains);
         assert!(restored.pitched);
         assert_eq!(restored.lfo_phase, [0x1234, 0x5678]);
+    }
+
+    struct DummyHost;
+
+    impl crate::ApuHost for DummyHost {
+        fn guest_time_ns(&self) -> u64 {
+            0
+        }
+
+        fn ram_written(&self, _pa: u32, _len: u32) {}
+    }
+
+    /// Minimal self-contained `VoiceProcessor` over a 256 KiB guest RAM buffer.
+    struct VpTestRig {
+        vp: Arc<VoiceProcessor>,
+        shared: Arc<ApuShared>,
+        _ram: Vec<u32>,
+    }
+
+    impl VpTestRig {
+        const VOICES_PA: u32 = 0x1_0000;
+        const SGE_PA: u32 = 0x2_0000;
+        const PCM_PA: u32 = 0x3_0000;
+
+        fn new() -> Self {
+            const RAM_LEN: u32 = 0x4_0000;
+            let mut ram = vec![0u32; (RAM_LEN / 4) as usize];
+            // SAFETY: `ram` is owned by `VpTestRig`, dropped after `vp` and `shared`,
+            // and never reallocated; single-threaded test accesses go through `ApuShared`.
+            let guest = unsafe { crate::GuestRam::new(ram.as_mut_ptr().cast(), RAM_LEN) };
+            let irq = Arc::new(xb_types::irq::IrqHub::new());
+            let host = Arc::new(DummyHost);
+            let sink = Arc::new(crate::sink::NullSink::default());
+            let shared =
+                Arc::new(ApuShared::new(guest, irq, host, sink, Channels::Stereo, false, false));
+            shared.set_monitor_point(MonitorPoint::Gp);
+            shared.reg_store(NV_PAPU_VPVADDR, Self::VOICES_PA);
+            shared.reg_store(NV_PAPU_VPSGEADDR, Self::SGE_PA);
+            shared.reg_store(NV_PAPU_TVL2D, 0xFFFF);
+            shared.reg_store(NV_PAPU_TVL3D, 0xFFFF);
+            shared.reg_store(NV_PAPU_TVLMP, 0xFFFF);
+            // Point SGE entry 0 to PCM_PA.
+            shared.ram_st32(u64::from(Self::SGE_PA), Self::PCM_PA);
+
+            let vp = VoiceProcessor::new(Arc::clone(&shared), 1);
+            vp.refresh_voice_cache(Self::VOICES_PA);
+            for v in 0..MCPX_HW_MAX_VOICES {
+                let pa = u64::from(Self::VOICES_PA)
+                    + (v as u64) * u64::from(NV_PAVS_SIZE)
+                    + u64::from(NV_PAVS_VOICE_TAR_PITCH_LINK);
+                shared.ram_st32(pa, 0xFFFF);
+            }
+            Self { vp, shared, _ram: ram }
+        }
+
+        fn voice_word(&self, v: u16, offset: u32, val: u32) {
+            let pa = u64::from(Self::VOICES_PA)
+                + u64::from(v) * u64::from(NV_PAVS_SIZE)
+                + u64::from(offset);
+            self.shared.ram_st32(pa, val);
+        }
+
+        fn read_cbo(&self, v: u16) -> u32 {
+            let pa = u64::from(Self::VOICES_PA)
+                + u64::from(v) * u64::from(NV_PAVS_SIZE)
+                + u64::from(NV_PAVS_VOICE_PAR_OFFSET);
+            get_mask(self.shared.ram_ld32(pa), NV_PAVS_VOICE_PAR_OFFSET_CBO)
+        }
+
+        fn write_pcm_i16(&self, byte_off: u32, sample: i16) {
+            let bytes = sample.to_le_bytes();
+            self.shared.ram_write_slice(u64::from(Self::PCM_PA + byte_off), &bytes);
+        }
+    }
+
+    #[test]
+    fn voice_is_3d_depends_on_list_and_hrtf_handle() {
+        let null_h = u32::from(HRTF_NULL_HANDLE);
+        // Voices 0..63 on the 2D list are always 2D even with an HRTF handle.
+        assert!(!is_voice_3d(0, VoiceList::Voice2D, 0));
+        assert!(!is_voice_3d(0x2E, VoiceList::Voice2D, null_h));
+        // Voices 0..63 on the 3D list are always 3D.
+        assert!(is_voice_3d(0, VoiceList::Voice3D, null_h));
+        assert!(is_voice_3d(63, VoiceList::Voice3D, 5));
+        // Voices 0..63 on the multipass list are 3D only with a non-null HRTF handle.
+        assert!(!is_voice_3d(10, VoiceList::VoiceMp, null_h));
+        assert!(is_voice_3d(10, VoiceList::VoiceMp, 0));
+        // Voices 64..255 are never 3D on any list.
+        assert!(!is_voice_3d(64, VoiceList::Voice3D, 0));
+        assert!(!is_voice_3d(64, VoiceList::VoiceMp, 0));
+        assert!(!is_voice_3d(255, VoiceList::Voice2D, 0));
+    }
+
+    #[test]
+    fn a_low_numbered_voice_on_the_2d_list_routes_its_first_four_bins_as_2d() {
+        let rig = VpTestRig::new();
+        let v: u16 = 0x2E; // < MCPX_HW_MAX_3D_VOICES (Knockout Kings 2002 case)
+        for i in 0..128u32 {
+            rig.write_pcm_i16(i * 2, 16_384);
+        }
+
+        // Route V0 -> bin 2, V1 -> bin 3, others muted; HRTF target is null.
+        let vbin = 2 | (3 << 5);
+        rig.voice_word(v, NV_PAVS_VOICE_CFG_VBIN, vbin);
+        let fmt = NV_PAVS_VOICE_CFG_FMT_LOOP
+            | (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28)
+            | (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30);
+        rig.voice_word(v, NV_PAVS_VOICE_CFG_FMT, fmt);
+        rig.voice_word(v, NV_PAVS_VOICE_CFG_HRTF_TARGET, u32::from(HRTF_NULL_HANDLE));
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSL_START, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_NEXT, 127);
+        rig.voice_word(v, NV_PAVS_VOICE_TAR_VOLA, 0x000F_000F); // routes 0 & 1 at 0 dB
+        rig.voice_word(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFF_FFFF);
+        rig.voice_word(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFF_FFFF);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+
+        // Configure distinct HRTF submix bins so 3D vs 2D routing is distinguishable.
+        rig.vp.hrtf_submix[0].store(10, Ordering::Relaxed);
+        rig.vp.hrtf_submix[1].store(11, Ordering::Relaxed);
+
+        let table_base = rig.vp.cached_voice_base();
+        let (_, dst_2d, _) = rig.vp.get_voice_bin_src_dst(table_base, v, VoiceList::Voice2D);
+        let (_, dst_3d, _) = rig.vp.get_voice_bin_src_dst(table_base, v, VoiceList::Voice3D);
+        let (_, dst_mp_null, _) = rig.vp.get_voice_bin_src_dst(table_base, v, VoiceList::VoiceMp);
+        assert_ne!(dst_2d & (1 << 2), 0);
+        assert_eq!(dst_2d & (1 << 10), 0);
+        assert_ne!(dst_3d & (1 << 10), 0);
+        assert_eq!(dst_mp_null & (1 << 10), 0);
+
+        // Run a frame with voice 0x2E on TVL2D: bins 2 and 3 must receive audio.
+        rig.shared.reg_store(NV_PAPU_TVL2D, u32::from(v));
+        let mut mixbins = [[0.0f32; NUM_SAMPLES_PER_FRAME]; NUM_MIXBINS];
+        let mut fb = [[0i16; 2]; 256];
+        let mut f6 = [[0i16; 6]; 256];
+        rig.vp.frame(&mut mixbins, &mut fb, &mut f6, 0);
+        assert!(
+            mixbins[2].iter().any(|&s| s > 0.1),
+            "voice 0x2E on 2D list must mix into its V0 bin"
+        );
+        assert!(
+            mixbins[3].iter().any(|&s| s > 0.1),
+            "voice 0x2E on 2D list must mix into its V1 bin"
+        );
+
+        // Move the same voice (with null HRTF handle) onto TVL3D: its first four
+        // routes are 3D ear routes without an HRTF entry, so bins 2 and 3 stay silent.
+        rig.shared.reg_store(NV_PAPU_TVL2D, 0xFFFF);
+        rig.shared.reg_store(NV_PAPU_TVL3D, u32::from(v));
+        rig.vp.voices[usize::from(v)].filter.lock().unwrap().reset_for_voice_on();
+        mixbins.fill([0.0; NUM_SAMPLES_PER_FRAME]);
+        rig.vp.frame(&mut mixbins, &mut fb, &mut f6, 1);
+        assert!(
+            mixbins[2].iter().all(|&s| s == 0.0) && mixbins[3].iter().all(|&s| s == 0.0),
+            "voice 0x2E on 3D list with null HRTF handle must not route V0/V1 as 2D"
+        );
+    }
+
+    #[test]
+    fn voice_past_end_treats_upper_half_offsets_as_pre_start_for_buffers_only() {
+        assert!(!voice_past_end(10, 10, false));
+        assert!(voice_past_end(11, 10, false));
+        assert!(voice_past_end(0x7F_FFFF, 10, false));
+        assert!(!voice_past_end(0x80_0000, 10, false));
+        assert!(!voice_past_end(0xFF_FFFF, 10, false));
+        // Streaming voices never wrap pre-start offsets.
+        assert!(voice_past_end(0xFF_FFFF, 10, true));
+        assert!(!voice_past_end(10, 10, true));
+        assert!(voice_past_end(11, 10, true));
+    }
+
+    #[test]
+    fn pre_start_24bit_pcm_and_adpcm_offsets_wrap_into_buffer_start() {
+        let rig = VpTestRig::new();
+        let table_base = rig.vp.cached_voice_base();
+
+        // --- PCM: BA = 8 bytes (4 samples in), pre-start CBO = 0xFF_FFFE (-2)
+        // reads samples at byte offsets 4, 6, then wraps to CBO 0 (offset 8), 1 (offset 10).
+        let v_pcm: u16 = 64;
+        rig.write_pcm_i16(4, 1000);
+        rig.write_pcm_i16(6, 2000);
+        rig.write_pcm_i16(8, 3000);
+        rig.write_pcm_i16(10, 4000);
+        let fmt_pcm = NV_PAVS_VOICE_CFG_FMT_LOOP
+            | (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28)
+            | (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_CFG_FMT, fmt_pcm);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_CUR_PSL_START, 8);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0xFF_FFFE);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_PAR_OFFSET, 0xFF_FFFE);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_PAR_NEXT, 1);
+        rig.voice_word(v_pcm, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+
+        let mut vf = VoiceFilter::new();
+        let got = rig.vp.voice_get_samples(table_base, v_pcm, &mut vf, 0, 4);
+        assert_eq!(got, Some(4));
+        assert_eq!(rig.read_cbo(v_pcm), 0xFF_FFFE); // wrapped to LBO after inclusive EBO=1
+        let expected = [1000_i16, 2000, 3000, 4000];
+        for (i, &s) in expected.iter().enumerate() {
+            assert!((vf.resample_buf[2 * i] - int16_to_float(s)).abs() < 1e-6);
+        }
+
+        // --- ADPCM: BA = 36 bytes (one mono ADPCM block after offset 0).
+        // Block -1 lives at offset 0 (predictor = 1234, zero nibbles -> constant 1234),
+        // Block 0 lives at offset 36 (predictor = 5678, zero nibbles -> constant 5678).
+        let v_adpcm: u16 = 65;
+        let mut blk_prev = [0u8; 36];
+        blk_prev[0..2].copy_from_slice(&1234_i16.to_le_bytes());
+        let mut blk_zero = [0u8; 36];
+        blk_zero[0..2].copy_from_slice(&5678_i16.to_le_bytes());
+        rig.shared.ram_write_slice(u64::from(VpTestRig::PCM_PA), &blk_prev);
+        rig.shared.ram_write_slice(u64::from(VpTestRig::PCM_PA + 36), &blk_zero);
+
+        let fmt_adpcm = NV_PAVS_VOICE_CFG_FMT_LOOP
+            | (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24 << 28)
+            | (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM << 30);
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_CFG_FMT, fmt_adpcm);
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_CUR_PSL_START, 36);
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0);
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_PAR_OFFSET, 0xFF_FFFF); // sample 63 of block -1
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_PAR_NEXT, 63);
+        rig.voice_word(v_adpcm, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+
+        let mut vf_adpcm = VoiceFilter::new();
+        let got = rig.vp.voice_get_samples(table_base, v_adpcm, &mut vf_adpcm, 0, 2);
+        assert_eq!(got, Some(2));
+        assert_eq!(rig.read_cbo(v_adpcm), 1);
+        assert!(
+            (vf_adpcm.resample_buf[0] - int16_to_float(1234)).abs() < 1e-4,
+            "block -1 must decode instead of colliding with adpcm_block_index sentinel"
+        );
+        assert!(
+            (vf_adpcm.resample_buf[2] - int16_to_float(5678)).abs() < 1e-4,
+            "wrapping from 0xFF_FFFF to 0 must decode block 0"
+        );
+    }
+
+    #[test]
+    fn inclusive_ebo_plays_the_final_sample_and_fill_block_breaks_on_lbo_past_ebo() {
+        let rig = VpTestRig::new();
+        let table_base = rig.vp.cached_voice_base();
+
+        // 33-sample looping buffer (EBO = 32 inclusive, LBO = 0):
+        // sample 32 has a distinctive value (20000), samples 0..32 have 1000.
+        let v: u16 = 70;
+        for i in 0..32u32 {
+            rig.write_pcm_i16(i * 2, 1000);
+        }
+        rig.write_pcm_i16(32 * 2, 20_000);
+
+        let fmt = NV_PAVS_VOICE_CFG_FMT_LOOP
+            | (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28)
+            | (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30);
+        rig.voice_word(v, NV_PAVS_VOICE_CFG_FMT, fmt);
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSL_START, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_OFFSET, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_NEXT, 32);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+
+        let mut vf = VoiceFilter::new();
+        // First 32-sample block stops at CBO == 32 == EBO without wrapping early.
+        rig.vp.voice_fill_block(table_base, v, &mut vf);
+        assert_eq!(rig.read_cbo(v), 32);
+
+        // Second 32-sample block must play sample 32 first, then wrap to 0..31.
+        rig.vp.voice_fill_block(table_base, v, &mut vf);
+        assert!(
+            (vf.resample_buf[0] - int16_to_float(20_000)).abs() < 1e-6,
+            "inclusive EBO sample must not be dropped"
+        );
+        assert!((vf.resample_buf[2] - int16_to_float(1000)).abs() < 1e-6);
+        assert_eq!(rig.read_cbo(v), 31);
+
+        // Degenerate loop with LBO > EBO (EBO = 10, LBO = 20, CBO = 20):
+        // voice_fill_block must break on two consecutive zero reads instead of hanging.
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_NEXT, 10);
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 20);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_OFFSET, 20);
+        vf.resample_buf.fill(1.0);
+        rig.vp.voice_fill_block(table_base, v, &mut vf);
+        assert!(vf.resample_buf.iter().all(|&s| s == 0.0));
+
+        // Play offset past end (CBO = 20 > EBO = 10) with valid LBO = 0:
+        // one zero read resets CBO to LBO, then fills all 32 samples.
+        rig.voice_word(v, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0);
+        rig.voice_word(v, NV_PAVS_VOICE_PAR_OFFSET, 20);
+        rig.vp.voice_fill_block(table_base, v, &mut vf);
+        assert!((vf.resample_buf[0] - int16_to_float(1000)).abs() < 1e-6);
     }
 }

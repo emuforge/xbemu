@@ -810,6 +810,43 @@ fn surround_output_pushes_six_channel_blocks() {
 }
 
 #[test]
+fn surround_output_folds_to_stereo_when_host_device_has_two_channels() {
+    struct StereoDeviceCapture(Arc<Capture>);
+
+    impl AudioSink for StereoDeviceCapture {
+        fn open(&self, spec: &StreamSpec, drained: DrainSignal) -> Result<usize, String> {
+            self.0.open(spec, drained)
+        }
+        fn push(&self, samples: &[i16]) {
+            self.0.push(samples);
+        }
+        fn queued_frames(&self) -> usize {
+            self.0.queued_frames()
+        }
+        fn device_channels(&self) -> Option<usize> {
+            Some(2)
+        }
+        fn set_paused(&self, paused: bool) {
+            self.0.set_paused(paused);
+        }
+    }
+
+    let (_serial, _) = serial();
+    let inner = Capture::new();
+    let sink = Arc::new(StereoDeviceCapture(inner.clone()));
+    let options = ApuOptions { channels: Channels::Surround51, ..ApuOptions::default() };
+    let mut rig = rig(sink, &options);
+    assert_eq!(inner.spec().channels, Channels::Stereo);
+    rig.apu.start();
+    rig.bring_up();
+    wait_for("folded stereo blocks", Duration::from_secs(2), || {
+        inner.pushed() >= 4 * BLOCK_FRAMES as u64
+    });
+    let s = inner.state.lock().unwrap();
+    assert!(s.blocks.iter().all(|&(_, samples)| samples == BLOCK_FRAMES * 2));
+}
+
+#[test]
 fn only_one_apu_exists_at_a_time_and_a_refusing_sink_fails_creation() {
     let (_serial, _) = serial();
     let first = rig(Capture::new(), &ApuOptions::default());

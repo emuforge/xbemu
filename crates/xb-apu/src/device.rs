@@ -40,13 +40,26 @@ const GP_BOOST_US: i64 = 3000;
 /// How long a pause or stop waits for the frame thread to park.
 const HALT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Default audio callback size in sample frames.
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
-const APU_SAMPLES_DEFAULT: i32 = 2048;
-
-/// Default audio callback size in sample frames.
-#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+/// Default audio callback size in sample frames (10.7 ms at 48 kHz).
 const APU_SAMPLES_DEFAULT: i32 = 512;
+
+/// Folds requested 5.1 surround down to the APU's own stereo downmix when the
+/// host playback device has 1 or 2 channels, avoiding host OS downmix
+/// attenuation (Shenmue II's intro dropped 7 to 10 dB under host downmix).
+fn fit_output_channels(requested: Channels, device_channels: Option<usize>) -> Channels {
+    if requested == Channels::Surround51
+        && let Some(dev_ch) = device_channels
+        && (1..=2).contains(&dev_ch)
+    {
+        log::debug!(
+            target: "apu",
+            "5.1: the device has {dev_ch} channel{}, the six folded to stereo here",
+            if dev_ch == 1 { "" } else { "s" },
+        );
+        return Channels::Stereo;
+    }
+    requested
+}
 
 /// Stuck-state diagnostic flags.
 const STUCK_TRAP: u32 = 1;
@@ -94,8 +107,13 @@ impl MonitorTiming {
     fn fit(&mut self, drain_bytes: i32, frame_bytes: i32) {
         let max_high = (self.fifo_capacity_bytes - frame_bytes).max(frame_bytes);
         self.device_buffer_bytes = drain_bytes;
-        self.queued_bytes_high = (4 * drain_bytes).min(max_high);
-        self.queued_bytes_low = (2 * drain_bytes).min(self.queued_bytes_high / 2);
+        self.queued_bytes_high = drain_bytes.saturating_mul(4).min(max_high);
+        // Two thirds of what one callback leaves of the high mark: when a
+        // device takes most of the ring at once (e.g. an 8192-frame period),
+        // half of `high` sits above `high - drain`, making the frame thread
+        // burst every period (Samurai Warriors' movies stalled for 80 ms).
+        let after_drain = self.queued_bytes_high.saturating_sub(drain_bytes).max(0) as u64;
+        self.queued_bytes_low = ((after_drain * 2) / 3) as i32;
     }
 }
 
@@ -168,20 +186,20 @@ impl McpxApu {
         let trap_park = env_int_clamped("NC_APU_TRAP_PARK", 0, 1, 0) != 0;
         let batch_gp = env_int_clamped("XBEMU_APU_BATCH", 1, 8, 8) as usize;
 
-        let shared =
-            Arc::new(ApuShared::new(ram, irq, host, sink, options.channels, hrtf, full_dsp));
+        let channels = fit_output_channels(options.channels, sink.device_channels());
+        let shared = Arc::new(ApuShared::new(ram, irq, host, sink, channels, hrtf, full_dsp));
 
         let wake = Arc::new(Condvar::new());
         let wake_for_sink = Arc::clone(&wake);
-        let frame_bytes = (BLOCK_FRAMES * 2 * options.channels.count()) as i32;
+        let frame_bytes = (BLOCK_FRAMES * 2 * channels.count()) as i32;
         let fifo_frames = env_int_clamped("NC_APU_FIFO_FRAMES", 3, 128, 48);
         let audio_samples = env_int_clamped("NC_APU_SAMPLES", 256, 4096, APU_SAMPLES_DEFAULT);
         let fifo_capacity_bytes = fifo_frames * frame_bytes;
-        let sample_frame_bytes = 2 * options.channels.count();
+        let sample_frame_bytes = 2 * channels.count();
 
         let spec = StreamSpec {
             sample_rate: SAMPLE_RATE,
-            channels: options.channels,
+            channels,
             block_frames: BLOCK_FRAMES,
             capacity_frames: (fifo_capacity_bytes as usize) / sample_frame_bytes,
             period_frames: audio_samples as usize,
@@ -556,6 +574,10 @@ impl McpxApu {
         }
     }
 
+    pub(crate) fn channels(&self) -> Channels {
+        self.shared.channels
+    }
+
     pub(crate) fn blocks_pushed(&self) -> u64 {
         self.blocks_pushed.load(Ordering::Relaxed)
     }
@@ -786,18 +808,18 @@ fn frame_thread_loop(
         } else {
             inner.pace_gp = false;
             if inner.monitor.fifo_capacity_bytes > 0 {
-                let asked = (shared.sink.largest_period_frames() * 2 * shared.channels.count())
+                let takes = (shared.sink.largest_period_frames() * 2 * shared.channels.count())
                     .min(i32::MAX as usize) as i32;
-                if asked > inner.monitor.device_buffer_bytes {
-                    inner.monitor.fit(asked, frame_bytes);
+                if takes > inner.monitor.device_buffer_bytes / 4 * 5 {
+                    inner.monitor.fit(takes, frame_bytes);
                     shared
                         .device_buffer_bytes
                         .store(inner.monitor.device_buffer_bytes, Ordering::Relaxed);
                     let fsz = (2 * shared.channels.count()) as i32;
                     log::debug!(
                         target: "apu",
-                        "output callbacks of {} frames: {} to {} frames kept queued",
-                        asked / fsz,
+                        "the output takes {} frames at a time: {} to {} frames kept queued",
+                        takes / fsz,
                         inner.monitor.queued_bytes_low / fsz,
                         inner.monitor.queued_bytes_high / fsz,
                     );
@@ -873,5 +895,51 @@ fn frame_thread_loop(
             inner.frame6 = [[0; 6]; BLOCK_FRAMES];
         }
         inner.ep_frame_div = inner.ep_frame_div.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_watermarks_use_two_thirds_of_post_drain_headroom() {
+        let frame_bytes = (BLOCK_FRAMES * 4) as i32; // 1024 bytes stereo
+        let fifo_capacity_bytes = 48 * frame_bytes; // 49152 bytes (12288 frames)
+        let mut timing = MonitorTiming {
+            fifo_capacity_bytes,
+            device_buffer_bytes: 0,
+            queued_bytes_low: 0,
+            queued_bytes_high: 0,
+        };
+
+        // Typical 512-frame period (2048 bytes): high = 4 periods, low = 2 periods.
+        timing.fit(512 * 4, frame_bytes);
+        assert_eq!(timing.device_buffer_bytes, 2048);
+        assert_eq!(timing.queued_bytes_high, 8192);
+        assert_eq!(timing.queued_bytes_low, 4096);
+
+        // Large 8192-frame period (32768 bytes) near ring capacity: high is
+        // capped at max_high (48128), and low = ((48128 - 32768) * 2) / 3 = 10240
+        // so a single callback leaves the ring above low (15360 > 10240).
+        timing.fit(8192 * 4, frame_bytes);
+        assert_eq!(timing.queued_bytes_high, 48_128);
+        assert_eq!(timing.queued_bytes_low, 10_240);
+        assert!(timing.queued_bytes_high - timing.device_buffer_bytes > timing.queued_bytes_low);
+
+        // Period exceeding max_high saturates low cleanly at 0.
+        timing.fit(fifo_capacity_bytes * 2, frame_bytes);
+        assert_eq!(timing.queued_bytes_high, 48_128);
+        assert_eq!(timing.queued_bytes_low, 0);
+    }
+
+    #[test]
+    fn default_period_is_512_frames_and_51_folds_to_stereo_on_narrow_devices() {
+        assert_eq!(APU_SAMPLES_DEFAULT, 512);
+        assert_eq!(fit_output_channels(Channels::Surround51, Some(1)), Channels::Stereo);
+        assert_eq!(fit_output_channels(Channels::Surround51, Some(2)), Channels::Stereo);
+        assert_eq!(fit_output_channels(Channels::Surround51, Some(6)), Channels::Surround51);
+        assert_eq!(fit_output_channels(Channels::Surround51, None), Channels::Surround51);
+        assert_eq!(fit_output_channels(Channels::Stereo, Some(6)), Channels::Stereo);
     }
 }

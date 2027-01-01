@@ -795,29 +795,7 @@ impl DspPair {
                         *slot = ((v << 8) as i32) >> 8;
                     }
                 }
-                let mut pair3 = true;
-                for i in 0..NUM_SAMPLES_PER_FRAME {
-                    if !(s[2][i] == s[0][i]
-                        && s[4][i] == s[0][i]
-                        && s[3][i] == s[1][i]
-                        && s[5][i] == s[1][i])
-                    {
-                        pair3 = false;
-                        break;
-                    }
-                }
-                // -3 dB (0.70710678) in 16.16 fixed point.
-                let side: i64 = if pair3 { 0 } else { 46_341 };
-                for i in 0..NUM_SAMPLES_PER_FRAME {
-                    let l = (i64::from(s[0][i]) << 16)
-                        + side * (i64::from(s[2][i]) + i64::from(s[4][i]));
-                    let r = (i64::from(s[1][i]) << 16)
-                        + side * (i64::from(s[2][i]) + i64::from(s[5][i]));
-                    let l16 = (l >> 24).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
-                    let r16 = (r >> 24).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
-                    frame_buf[off + i][0] = l16;
-                    frame_buf[off + i][1] = r16;
-                }
+                fold_gp_stereo(&s, &mut frame_buf[off..off + NUM_SAMPLES_PER_FRAME]);
             }
         }
 
@@ -862,5 +840,79 @@ impl DspPair {
             self.gp_unfinished = 0;
             self.last_pref = None;
         }
+    }
+}
+
+/// Folds the GP's six 24-bit signed speaker outputs (L, R, C, LFE, Ls, Rs)
+/// into stereo `i16` samples, matching the console's analog downmix:
+/// `L + 0.707 * (C + Ls)` and `R + 0.707 * (C + Rs)`, dropping LFE, applied
+/// unconditionally to every frame (Colin McRae Rally 3 and Max Payne play music
+/// on all six speakers, so skipping the fold when pairs match causes a 7.6 dB
+/// level jump whenever another sound plays in the front pair).
+fn fold_gp_stereo(s: &[[i32; NUM_SAMPLES_PER_FRAME]; 6], out: &mut [[i16; 2]]) {
+    // -3 dB (0.70710678) in 16.16 fixed point.
+    const SIDE: i64 = 46_341;
+    for (i, dst) in out.iter_mut().enumerate().take(NUM_SAMPLES_PER_FRAME) {
+        let l = (i64::from(s[0][i]) << 16) + SIDE * (i64::from(s[2][i]) + i64::from(s[4][i]));
+        let r = (i64::from(s[1][i]) << 16) + SIDE * (i64::from(s[2][i]) + i64::from(s[5][i]));
+        dst[0] = (l >> 24).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+        dst[1] = (r >> 24).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gp_stereo_fold_always_applies_center_and_rear_gain_even_when_all_pairs_match() {
+        // When all three speaker pairs carry identical samples (previously
+        // detected as `pair3`), the -3 dB fold must still be applied so music
+        // played across all speakers does not jump when another sound enters.
+        let sample_l = 0x10_0000_i32; // 4096 after >> 8
+        let sample_r = -0x08_0000_i32; // -2048 after >> 8
+        let mut s = [[0i32; NUM_SAMPLES_PER_FRAME]; 6];
+        for i in 0..NUM_SAMPLES_PER_FRAME {
+            s[0][i] = sample_l;
+            s[1][i] = sample_r;
+            s[2][i] = sample_l;
+            s[3][i] = sample_r;
+            s[4][i] = sample_l;
+            s[5][i] = sample_r;
+        }
+        let mut out = [[0i16; 2]; NUM_SAMPLES_PER_FRAME];
+        fold_gp_stereo(&s, &mut out);
+
+        // L = s[0] + 0.70710678 * (s[2] + s[4]) = 4096 * (1 + 2 * 46341/65536)
+        let expected_l =
+            (((i64::from(sample_l) << 16) + 46_341 * (i64::from(sample_l) * 2)) >> 24) as i16;
+        // R = s[1] + 0.70710678 * (s[2] + s[5])
+        let expected_r = (((i64::from(sample_r) << 16)
+            + 46_341 * (i64::from(sample_l) + i64::from(sample_r)))
+            >> 24) as i16;
+        assert_eq!(out[0], [expected_l, expected_r]);
+        assert!(out[0][0] > 4096, "center and rear must fold into front left");
+        assert!(out.iter().all(|&pair| pair == [expected_l, expected_r]));
+    }
+
+    #[test]
+    fn gp_stereo_fold_drops_lfe_and_clamps_saturation() {
+        let mut s = [[0i32; NUM_SAMPLES_PER_FRAME]; 6];
+        // LFE alone produces silence.
+        s[3][0] = 0x7F_FFFF;
+        // Full-scale positive on L, C, Ls saturates cleanly to i16::MAX.
+        s[0][1] = 0x7F_FFFF;
+        s[2][1] = 0x7F_FFFF;
+        s[4][1] = 0x7F_FFFF;
+        // Full-scale negative on R, C, Rs saturates cleanly to i16::MIN.
+        s[1][2] = -0x80_0000;
+        s[2][2] = -0x80_0000;
+        s[5][2] = -0x80_0000;
+
+        let mut out = [[0i16; 2]; NUM_SAMPLES_PER_FRAME];
+        fold_gp_stereo(&s, &mut out);
+        assert_eq!(out[0], [0, 0]);
+        assert_eq!(out[1][0], i16::MAX);
+        assert_eq!(out[2][1], i16::MIN);
     }
 }
