@@ -403,6 +403,21 @@ impl WriteTracker {
         self.load(pa).is_none_or(|s| s & CLEAN == 0 || s & STICKY != 0)
     }
 
+    /// Whether any page of `[pa, pa + len)` was written since the last
+    /// `test_and_clear` (or is untracked). Lock-free and non-destructive.
+    /// Addresses past the end of RAM count as dirty when `len > 0`.
+    #[must_use]
+    pub fn any_dirty(&self, pa: u32, len: u32) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = u64::from(pa) + u64::from(len);
+        if end > u64::from(self.ram_size()) {
+            return true;
+        }
+        any_bit_set(&self.dirty_bits, self.pages(pa, len))
+    }
+
     /// Whether the page holding `pa` is untracked and open: the guest's
     /// stores to it go unseen until a `test_and_clear` or `rearm` protects it
     /// again. A page without guest access is not open (its stores fault).

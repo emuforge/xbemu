@@ -254,6 +254,12 @@ pub trait PbDrawBack: Send + Sync {
         true
     }
 
+    /// Returns `true` if any guest page in `[pa, pa + len)` has dirty CPU
+    /// writes. Non-destructive range fast check.
+    fn mem_any_dirty(&self, _pa: u32, _len: u32) -> bool {
+        true
+    }
+
     /// Returns `true` if a guard on `pa` has been reopened by guest access.
     fn mem_open(&self, _pa: u32) -> bool {
         false
@@ -4306,18 +4312,22 @@ impl PbDraw {
         if bytes == 0 || is_depth_xfmt(desc.fmt) || is_dxt_xfmt(desc.fmt) {
             return None;
         }
+        // Fast reject: almost no textures live at an active render target's PA.
+        if !self.objs.iter().any(|o| o.pa == pa) {
+            return None;
+        }
         let level_target_at =
             |objs: &[PbObj], lpa: u32, lw: u32, lh: u32| -> Option<(u32, u32, u64)> {
                 let mut best: Option<(u32, u32, u64, u64)> = None;
                 for o in objs {
-                    if !o.owner
+                    if o.pa == lpa
+                        && !o.owner
                         && o.parent == 0
                         && o.pitch == 0
                         && !o.depth
-                        && !is_dxt_xfmt(o.xfmt)
-                        && o.pa == lpa
                         && o.w == lw
                         && o.h == lh
+                        && !is_dxt_xfmt(o.xfmt)
                         && surf_bpp(o.xfmt) == bytes
                         && best.is_none_or(|b| o.bound > b.3)
                     {
@@ -4330,7 +4340,7 @@ impl PbDraw {
         let existing = self
             .objs
             .iter()
-            .position(|o| o.owner && o.faces <= 1 && o.pa == pa && o.w == desc.w && o.h == desc.h);
+            .position(|o| o.pa == pa && o.owner && o.faces <= 1 && o.w == desc.w && o.h == desc.h);
         let levels_drawn = |objs: &[PbObj]| -> (u32, u32) {
             let mut n = 0u32;
             let mut xfmt = 0u32;
@@ -5166,7 +5176,6 @@ impl PbDraw {
         }
     }
 
-    /// Uploads CPU-written linear rows into a render target when guest RAM
     /// Computes contiguous dirty row runs of linear target `o` by walking
     /// 4 KiB pages and clearing only inner pages actually observed dirty.
     fn obj_cpu_rows(o: &PbObj, take: bool, io: &PbDrawIo<'_>) -> Vec<(u32, u32)> {
@@ -5176,9 +5185,33 @@ impl PbDraw {
             return runs;
         }
         let lo = o.pa;
+        // Single lock-free bitmap check over the whole target span: avoids
+        // walking hundreds of pages when no page of the surface is dirty.
+        if !io.back.mem_any_dirty(lo, span) {
+            return runs;
+        }
         let hi = lo.saturating_add(span);
         let p0 = lo & !4095u32;
         let pl = hi.saturating_sub(1) & !4095u32;
+        let inner_any = pl > p0.saturating_add(4096)
+            && io
+                .back
+                .mem_any_dirty(p0.saturating_add(4096), pl.saturating_sub(p0.saturating_add(4096)));
+        let mut add_page = |p: u32| {
+            let s0 = lo.max(p);
+            let s1 = hi.min(p.saturating_add(4096));
+            let y0 = (s0.saturating_sub(lo)) / o.pitch;
+            let y1 = o.h.min((s1.saturating_sub(lo).saturating_add(o.pitch - 1)) / o.pitch);
+            if y1 > y0 {
+                if let Some(last) = runs.last_mut()
+                    && y0 <= last.1
+                {
+                    last.1 = last.1.max(y1);
+                } else {
+                    runs.push((y0, y1));
+                }
+            }
+        };
         let mut p = p0;
         loop {
             let s0 = lo.max(p);
@@ -5188,28 +5221,20 @@ impl PbDraw {
                 io.back.mem_dirty(p)
                     && Self::span_hash(s0, s1.saturating_sub(s0), io)
                         != o.edge_hash[usize::from(p != p0)]
+            } else if !inner_any {
+                false
             } else if take {
                 io.barrier.mem_written(io.barrier_host, p, 4096)
             } else {
                 io.back.mem_dirty(p)
             };
             if dirty {
-                let y0 = (s0.saturating_sub(lo)) / o.pitch;
-                let y1 = o.h.min((s1.saturating_sub(lo).saturating_add(o.pitch - 1)) / o.pitch);
-                if y1 > y0 {
-                    if let Some(last) = runs.last_mut()
-                        && y0 <= last.1
-                    {
-                        last.1 = last.1.max(y1);
-                    } else {
-                        runs.push((y0, y1));
-                    }
-                }
+                add_page(p);
             }
             if p == pl {
                 break;
             }
-            p = p.wrapping_add(4096);
+            p = if edge && !inner_any { pl } else { p.wrapping_add(4096) };
         }
         runs
     }
@@ -7798,8 +7823,8 @@ impl PbDraw {
                 .iter()
                 .enumerate()
                 .filter(|(_, o)| {
-                    !o.owner
-                        && o.pa == pa
+                    o.pa == pa
+                        && !o.owner
                         && o.depth == want_depth
                         && !(o.parent != 0 && (swz_w > o.w || swz_h > o.h))
                 })
@@ -10806,6 +10831,24 @@ impl PbDraw {
     #[must_use]
     pub const fn in_draw(&self) -> bool {
         self.in_draw
+    }
+
+    /// Cheap pre-filter for push-buffer lookahead at `SET_BEGIN_END(0)`:
+    /// returns `true` only when the current draw is eligible to join with a
+    /// following compatible indexed draw.
+    #[inline]
+    #[must_use]
+    pub fn can_join_next(&self) -> bool {
+        if !self.in_draw
+            || !is_strip_kind(self.prim)
+            || !self.imm.is_empty()
+            || !self.inl.is_empty()
+        {
+            return false;
+        }
+        let n = self.idx.len();
+        let start = self.join.start;
+        n > start && n + 2 < MAX_INDICES && (self.prim == PT_TRIANGLESTRIP || n - start <= MIX_MAX)
     }
 
     /// Supplies the push-buffer lookahead `(next_prim, to_get)` immediately

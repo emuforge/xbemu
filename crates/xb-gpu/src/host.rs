@@ -77,6 +77,13 @@ pub trait GpuHost: Send + Sync + 'static {
     /// written. (`hle_host_mem_dirty`.)
     fn mem_dirty(&self, pa: u32) -> bool;
 
+    /// Whether any page of `[pa, pa + len)` was written since the last
+    /// [`GpuHost::mem_test_and_clear`] over it. Non-destructive fast reject
+    /// for multi-page spans; defaults to `true` when not overridden.
+    fn mem_any_dirty(&self, _pa: u32, _len: u32) -> bool {
+        true
+    }
+
     /// Whether the page of `pa` is open: not tracked and not without access,
     /// so the guest's stores to it go unseen. (`hle_host_mem_open`.)
     fn mem_open(&self, pa: u32) -> bool;

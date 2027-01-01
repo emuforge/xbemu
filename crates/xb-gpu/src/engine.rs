@@ -781,6 +781,10 @@ impl PbDrawBack for EngineDrawBack<'_> {
         self.engine.host.mem_dirty(pa)
     }
 
+    fn mem_any_dirty(&self, pa: u32, len: u32) -> bool {
+        self.engine.host.mem_any_dirty(pa, len)
+    }
+
     fn mem_open(&self, pa: u32) -> bool {
         self.engine.host.mem_open(pa)
     }
@@ -1110,26 +1114,37 @@ impl PbDrawOps for EngineDrawOps {
         let _ = self.with_io(|pbd, io| pbd.run_break(io));
     }
 
+    #[inline]
     fn same(&self, m: u32, v: u32, cload: &mut u32) -> bool {
         self.pbd.same(m, v, cload)
     }
 
+    #[inline]
     fn join_active(&self) -> bool {
         self.pbd.join_active()
     }
 
+    #[inline]
     fn join_to(&self) -> u32 {
         self.pbd.join_to()
     }
 
+    #[inline]
     fn cload(&self) -> u32 {
         self.pbd.cload()
     }
 
+    #[inline]
     fn in_draw(&self) -> bool {
         self.pbd.in_draw()
     }
 
+    #[inline]
+    fn can_join_next(&self) -> bool {
+        self.pbd.can_join_next()
+    }
+
+    #[inline]
     fn set_next_begin(&mut self, next_prim: u32, to_get: u32) {
         self.pbd.set_next_begin(next_prim, to_get);
     }

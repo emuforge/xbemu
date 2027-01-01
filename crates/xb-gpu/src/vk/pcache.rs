@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -536,6 +536,7 @@ fn saver_thread_loop(shared: Arc<SaverShared>) {
 /// recipe recorder.
 pub struct PipelineCache {
     vk_cache: Arc<AtomicU64>,
+    had_initial_blob: AtomicBool,
     live_mu: Arc<Mutex<()>>,
     blob_path: Option<PathBuf>,
     packs: Mutex<SpvPacks>,
@@ -565,17 +566,22 @@ impl PipelineCache {
 
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
         // SAFETY: `ci` borrows `initial_data` for the duration of the call.
-        let vk_cache = match unsafe { dev.device().create_pipeline_cache(&ci, None) } {
-            Ok(c) => c,
+        let (vk_cache, loaded_blob) = match unsafe { dev.device().create_pipeline_cache(&ci, None) }
+        {
+            Ok(c) => (c, !initial_data.is_empty()),
             Err(_) if !initial_data.is_empty() => {
                 let empty_ci = vk::PipelineCacheCreateInfo::default();
                 // SAFETY: Fallback creation of an empty pipeline cache when
                 // the driver rejects an outdated disk blob.
-                unsafe { dev.device().create_pipeline_cache(&empty_ci, None) }
-                    .unwrap_or(vk::PipelineCache::null())
+                (
+                    unsafe { dev.device().create_pipeline_cache(&empty_ci, None) }
+                        .unwrap_or(vk::PipelineCache::null()),
+                    false,
+                )
             }
-            Err(_) => vk::PipelineCache::null(),
+            Err(_) => (vk::PipelineCache::null(), false),
         };
+        cache.had_initial_blob.store(loaded_blob, Ordering::Release);
         cache.vk_cache.store(vk_cache.as_raw(), Ordering::Release);
         cache
     }
@@ -623,6 +629,7 @@ impl PipelineCache {
 
         Self {
             vk_cache,
+            had_initial_blob: AtomicBool::new(false),
             live_mu,
             blob_path,
             packs: Mutex::new(packs),
@@ -643,6 +650,14 @@ impl PipelineCache {
     #[must_use]
     pub fn vk_cache(&self) -> vk::PipelineCache {
         vk::PipelineCache::from_raw(self.vk_cache.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` if a non-empty on-disk `VkPipelineCache` blob was loaded
+    /// at startup (making `cache_only` probes likely to hit).
+    #[inline]
+    #[must_use]
+    pub fn has_warm_cache(&self) -> bool {
+        self.had_initial_blob.load(Ordering::Relaxed)
     }
 
     /// Records that the driver compiled a new pipeline into the Vulkan cache

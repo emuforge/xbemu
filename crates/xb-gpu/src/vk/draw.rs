@@ -4643,6 +4643,9 @@ impl DrawEngine {
                     }
                 }
                 crate::vk::pipeasync::PipeMode::Async => {
+                    if rt_target_redrawn && self.pending_async.contains_key(&key_hash) {
+                        return None;
+                    }
                     let (res, p) =
                         self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
                     if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
@@ -4712,11 +4715,19 @@ impl DrawEngine {
                     }
                 }
                 crate::vk::pipeasync::PipeMode::Hybrid => {
-                    // Check the driver pipeline cache and SPIR-V pack first so
-                    // pipelines built on an earlier run skip the heavier uber
-                    // stand-in entirely.
-                    let (cache_res, cached_p) =
-                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
+                    // Check the driver pipeline cache first only when a warm
+                    // disk cache was loaded and this pipeline is not already
+                    // queued for async compilation. On a cold cache (or while
+                    // already pending), go straight to the uber stand-in to
+                    // avoid regenerating GLSL on every draw.
+                    let already_pending = self.pending_async.contains_key(&key_hash);
+                    let probe_cache =
+                        !already_pending && (!uber_allowed || ctx.pcache.has_warm_cache());
+                    let (cache_res, cached_p) = if probe_cache {
+                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true)
+                    } else {
+                        (PipeBuildResult::CompileRequired, vk::Pipeline::null())
+                    };
                     if cache_res == PipeBuildResult::Ok && cached_p != vk::Pipeline::null() {
                         self.pipelines.insert(key_hash, cached_p);
                         ctx.pcache.record_recipe(PipelineRecipe {

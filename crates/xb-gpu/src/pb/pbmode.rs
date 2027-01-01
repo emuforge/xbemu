@@ -550,6 +550,12 @@ pub trait PbDrawOps: Send {
         false
     }
 
+    /// Returns `true` when the open draw could join with a following draw
+    /// (gates push-buffer lookahead at `SET_BEGIN_END(0)`).
+    fn can_join_next(&self) -> bool {
+        false
+    }
+
     /// Supplies the push-buffer lookahead `(next_prim, to_get)` before
     /// `SET_BEGIN_END(0)`.
     fn set_next_begin(&mut self, _next_prim: u32, _to_get: u32) {}
@@ -1636,6 +1642,7 @@ impl<D: PbDrawOps> DecoderBody<D> {
     /// of that `SET_BEGIN_END` word (`0` when no methods came between).
     fn next_begin(&self) -> (u32, u32) {
         const NEXT_WORDS: u32 = 256;
+        const CHUNK_WORDS: usize = 16;
         const NV097_SET_BEGIN_END: u32 = 0x17FC;
         let first = self.cur_get;
         let given_end = if self.cur_put > first {
@@ -1647,14 +1654,11 @@ impl<D: PbDrawOps> DecoderBody<D> {
         if first >= end {
             return (0, 0);
         }
-        let nwords = (end - first).div_ceil(4) as usize;
-        if nwords == 0 || nwords > NEXT_WORDS as usize {
+        let total_words = (end - first).div_ceil(4) as usize;
+        if total_words == 0 || total_words > NEXT_WORDS as usize {
             return (0, 0);
         }
-        let mut buf = [0u32; NEXT_WORDS as usize];
-        if !self.shared.mem.read_words(self.cur_dma_base.wrapping_add(first), &mut buf[..nwords]) {
-            return (0, 0);
-        }
+        let mut buf = [0u32; CHUNK_WORDS];
         let mut left = self.cur_left;
         let mut subch = self.cur_subch;
         let mut noninc = self.cur_noninc;
@@ -1662,40 +1666,48 @@ impl<D: PbDrawOps> DecoderBody<D> {
         let mut cload = self.draw.cload();
         let mut between = false;
         let mut at = first;
-        for &word in &buf[..nwords] {
-            if left == 0 {
-                if (word & 0xA003_0003) != 0 {
+        let mut done = 0usize;
+        while done < total_words {
+            let chunk = (total_words - done).min(CHUNK_WORDS);
+            if !self.shared.mem.read_words(self.cur_dma_base.wrapping_add(at), &mut buf[..chunk]) {
+                return (0, 0);
+            }
+            for &word in &buf[..chunk] {
+                if left == 0 {
+                    if (word & 0xA003_0003) != 0 {
+                        return (0, 0);
+                    }
+                    m = word & 0x1FFC;
+                    subch = ((word >> 13) & 7) as u8;
+                    left = (word >> 18) & 0x7FF;
+                    noninc = (word & 0x4000_0000) != 0;
+                    at = at.wrapping_add(4);
+                    continue;
+                }
+                if self.obj_class[(subch & 7) as usize] != NV_CLASS_KELVIN {
                     return (0, 0);
                 }
-                m = word & 0x1FFC;
-                subch = ((word >> 13) & 7) as u8;
-                left = (word >> 18) & 0x7FF;
-                noninc = (word & 0x4000_0000) != 0;
+                if m == NV097_SET_BEGIN_END {
+                    return (word, if between { at } else { 0 });
+                }
+                let unchanged = if m == NV_NO_OPERATION {
+                    word == 0
+                } else {
+                    m >= 0x0200
+                        && !KELVIN_ACTS[((m >> 2) & 0x7FF) as usize]
+                        && self.draw.same(m, word, &mut cload)
+                };
+                if !unchanged {
+                    return (0, 0);
+                }
+                between = true;
+                left -= 1;
+                if !noninc {
+                    m = m.wrapping_add(4);
+                }
                 at = at.wrapping_add(4);
-                continue;
             }
-            if self.obj_class[(subch & 7) as usize] != NV_CLASS_KELVIN {
-                return (0, 0);
-            }
-            if m == NV097_SET_BEGIN_END {
-                return (word, if between { at } else { 0 });
-            }
-            let unchanged = if m == NV_NO_OPERATION {
-                word == 0
-            } else {
-                m >= 0x0200
-                    && !KELVIN_ACTS[((m >> 2) & 0x7FF) as usize]
-                    && self.draw.same(m, word, &mut cload)
-            };
-            if !unchanged {
-                return (0, 0);
-            }
-            between = true;
-            left -= 1;
-            if !noninc {
-                m = m.wrapping_add(4);
-            }
-            at = at.wrapping_add(4);
+            done += chunk;
         }
         (0, 0)
     }
@@ -2654,7 +2666,7 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
         }
         if self.obj_class[sub] == NV_CLASS_KELVIN {
             let step = self.kelvin_act(m, v);
-            if m == 0x17FC && v == 0 && self.draw.in_draw() {
+            if m == 0x17FC && v == 0 && self.draw.can_join_next() {
                 let (next_prim, to_get) = self.next_begin();
                 self.draw.set_next_begin(next_prim, to_get);
             }

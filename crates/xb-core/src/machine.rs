@@ -726,6 +726,11 @@ impl GpuHost for Link {
     }
 
     #[inline]
+    fn mem_any_dirty(&self, pa: u32, len: u32) -> bool {
+        self.tracker.any_dirty(pa, len)
+    }
+
+    #[inline]
     fn mem_open(&self, pa: u32) -> bool {
         self.tracker.open(pa)
     }
