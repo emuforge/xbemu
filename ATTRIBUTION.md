@@ -12,11 +12,11 @@ option) any later version. See `COPYING`.
 | [xbased](https://github.com/crazyriddler/xbased) | started from hakuX; the reference this core was written from | GPL-3.0-or-later |
 
 xbemu is a derived work of xbased. The Rust code in `crates/` and `apps/`
-was written from xbased 1.2.5, with fixes of its releases up to 1.2.30
-ported since: much of the kernel, the devices, the disc formats, the memory
-model, the GPU renderer (`xb-gpu`), and the MCPX audio processor (`xb-apu`,
-including the DSP56300 core derived from xemu and Hatari) follow its design,
-and it remains the reference the core is checked against. Some parts were
+was written from xbased 1.2.5, with retail Xbox fixes and improvements from its
+releases up to 1.4.15 ported since: much of the kernel, the devices, the disc
+formats, the memory model, the GPU renderer (`xb-gpu`), and the MCPX audio
+processor (`xb-apu`, including the DSP56300 core derived from xemu and Hatari)
+follow its design, and it remains the reference the core is checked against. Some parts were
 written in xbemu's own way, such as the kernel pool's chunks at addresses of
 their own (from 1.2.17's idea that the pool's memory moves out of a large
 block's way), the pure-Rust GLSL-to-SPIR-V compiler in `xb-gpu`, and the

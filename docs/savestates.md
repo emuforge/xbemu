@@ -22,10 +22,10 @@ Sections are written and read in a fixed order:
 | 2 | `DISK` | 1 | `xb-kernel` | Cache partition (`Partition3..5`) manifest and file hashes (or embedded contents for standalone bytes), plus saved-game checksums for drift warning |
 | 3 | `RAM ` | 1 | `xb-mem` | Complete guest physical RAM (64 MiB or 128 MiB) |
 | 4 | `VM  ` | 1 | `xb-kernel` | Guest virtual page table (`AddressSpace`) and physical allocator state |
-| 5 | `KERN` | 1 | `xb-kernel` | Kernel global state, guest clock, objects, handles, named objects, pool metadata |
-| 6 | `THRD` | 1 | `xb-kernel` | All guest thread `Context` frames (registers + 512-byte `FxState`), ready/wait queues, SEH stacks, APCs |
+| 5 | `KERN` | 2 | `xb-kernel` | Kernel global state, guest clock, objects, handles (including LIFO free list in v2+), named objects, pool metadata |
+| 6 | `THRD` | 2 | `xb-kernel` | All guest thread `Context` frames (registers + 512-byte `FxState`), ready/wait queues, wait IRQL and boost accounting (v2+), SEH stacks, APCs |
 | 7 | `TIMR` | 1 | `xb-kernel` | Kernel timers and queued DPCs |
-| 8 | `MM  ` | 2 | `xb-kernel` | Virtual memory regions, contiguous/system allocations, persisted allocations, pool chunk map |
+| 8 | `MM  ` | 3 | `xb-kernel` | Virtual memory regions, next-fit cursor (v3+), contiguous/system allocations, persisted allocations, pool chunk map |
 | 9 | `FILE` | 1 | `xb-kernel` | Open file/directory handles and offsets |
 | 10 | `DEVS` | 2 | `xb-devices` / `xb-core` | USB OHCI controller state, AC'97 state, NIC state, and catch-all MMIO register pages |
 | 11 | `NV2A` | 1 | `xb-gpu` | NV2A register file, interrupt masks, vblank/PTIMER state, gamma LUT |

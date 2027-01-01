@@ -26,7 +26,7 @@ individual games do belongs in the
 |---|---|---|
 | Standalone app | `apps/xbemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), Windows (x86-64), macOS (arm64 `.app` with bundled MoltenVK), iOS (arm64 `.ipa` with bundled MoltenVK), Android (arm64 APK); shared 16-language mini-frontend pause menu, 4 gamepads, 10 savestate slots with thumbnails, `--control`, `--core`, default-built `aa` (FXAA) extra |
 | Dynamic `forge-c` core | `apps/xbemu-core` | Implemented on `forge-c`: `cdylib` (`emuforge.h`, ABI 0.5 including 3-slot DMA-BUF ring) packaged for all release platforms (`*-core.zip`) |
-| Compatibility lab | `apps/xbemu-lab` | Implemented: headless unattended collection sweeps, live sessions on Unix, and compatibility result packing |
+| Compatibility lab | `apps/xbemu-lab` | Implemented: headless unattended sweeps with telemetry and crash recovery, `identify`, `list`, human `play`/`played`, live Unix sessions, profiling, `tools/bucket_sweep.py` clustering, and compatibility result packing |
 | Libretro and WebAssembly | none | Not offered (browser play is via `emuserver` streaming): see [Why xbemu is not a libretro or WebAssembly core yet](#why-xbemu-is-not-a-libretro-or-webassembly-core-yet) |
 
 ## Commandments not kept yet
@@ -52,8 +52,9 @@ Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/m
   lines, which affects a small subset of NV2A draw states.
 - **Title-owned page tables and custom IDTs:** Savestates are refused for titles that modify their
   own page directory or IDT because those processor tables are not serialized yet. On the
-  translator and interpreter, a title's custom page-fault handler (vector 14) runs, but custom
-  handlers for other vectors do not, and the self-mapped page table view at `0xC000_0000` is empty.
+  translator and interpreter, the self-mapped page table view at `0xC000_0000` serves live PTEs
+  and PDEs, and a title's custom page-fault handler (vector 14) runs, but custom handlers for
+  other vectors do not.
 - **Ring-3 guest code:** Titles that attempt to execute ring-3 code are stopped on the translator
   and interpreter; under KVM, thread privilege rings are not preserved across thread switches.
 - **Unimplemented hardware:** Networking (nvnet always reports link down), memory units, Xbox
@@ -75,11 +76,10 @@ Against [emuforge's ten commandments](https://github.com/emuforge/harness/blob/m
 ### Why xbemu is not a libretro or WebAssembly core yet
 
 - **Libretro:** Libretro expects a stepped core (`retro_run` advances one frame and returns pixels
-  or draws into a front-end-owned graphics context). xbemu runs asynchronously on its own guest
-  CPU, GPU vblank/decode/render, and APU threads, and `xb-gpu` creates its own Vulkan instance and
-  device. Supporting libretro requires `xb-gpu` to render on a front-end-supplied Vulkan device,
-  frame pacing driven by audio/front-end presentation without stalling `retro_run`, and live-core
-  support in forge's libretro adapter.
+  or draws into a front-end-owned graphics context). While `forge-libretro` supports `Pace::Own`
+  live cores, xbemu runs asynchronously on its own guest CPU, GPU vblank/decode/render, and APU
+  threads and `xb-gpu` creates its own Vulkan instance and device; exposing a libretro target still
+  requires front-end Vulkan device sharing or presentation integration.
 - **WebAssembly:** xbemu depends on multi-threaded native execution, native CPU translation/JIT
   backends, and Vulkan 1.1+ rendering, which do not map to `wasm32-unknown-unknown`. Browser
   playback is instead delivered by [emuserver](https://emuforge.org/server/) streaming frames from a
