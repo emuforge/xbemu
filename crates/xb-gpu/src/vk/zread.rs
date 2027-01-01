@@ -57,7 +57,7 @@ void main() {
   uint w = (d << 8) | (texelFetch(st, q, 0).r & 0xFFu);
   if (halves) {
     uint h = pc.map.y > 1u || ((uint(p.x) / max(pc.map.y, 1u)) & 1u) != 0u ? (w >> 16) : (w & 0xFFFFu);
-    o = vec4(float(h) / 65535.0);
+    o = vec4(float(h & 0xFFu) / 255.0, float(h >> 8) / 255.0, 0.0, 1.0);
     return;
   }
   o = vec4(ch(w, pc.map.x), ch(w, pc.map.y), ch(w, pc.map.z), ch(w, pc.map.w));
@@ -65,14 +65,19 @@ void main() {
 ";
 
 /// Fragment shader writing a 32-bit color surface's top 24 bits (`a.r.g`) as
-/// `gl_FragDepth`.
+/// `gl_FragDepth`, handling differing source/destination render scales and
+/// matching exact 24-bit integer depth steps.
 pub const ZWRITE_FS_GLSL: &str = "\
 #version 450
 layout(set = 0, binding = 0) uniform sampler2D ct;
+layout(push_constant) uniform P { uvec4 map; } pc;
 void main() {
-  uvec4 b = uvec4(clamp(texelFetch(ct, ivec2(gl_FragCoord.xy), 0), 0.0, 1.0) * 255.0 + 0.5);
-  uint d = (b.a << 16) | (b.r << 8) | b.g;
-  gl_FragDepth = float(d) / 16777215.0;
+  ivec2 p = (ivec2(gl_FragCoord.xy) * int(pc.map.y) + int(pc.map.y) / 2) / int(pc.map.z);
+  uvec4 b = uvec4(clamp(texelFetch(ct, p, 0), 0.0, 1.0) * 255.0 + 0.5);
+  float d = float((b.a << 16) | (b.r << 8) | b.g);
+  { precise float zq = d * uintBitsToFloat(0x33800000u);
+    precise float zr = zq + uintBitsToFloat(max(floatBitsToUint(zq), 0x0C000000u) - 0x0C000000u);
+    gl_FragDepth = bitCount(uint(d)) == 1u ? uintBitsToFloat(floatBitsToUint(zr) + 1u) : zr; }
 }
 ";
 
@@ -83,7 +88,8 @@ pub const ZWRITE_STENCIL_FS_GLSL: &str = "\
 layout(set = 0, binding = 0) uniform sampler2D ct;
 layout(push_constant) uniform P { uvec4 map; } pc;
 void main() {
-  uint s = uint(clamp(texelFetch(ct, ivec2(gl_FragCoord.xy), 0).b, 0.0, 1.0) * 255.0 + 0.5);
+  ivec2 p = (ivec2(gl_FragCoord.xy) * int(pc.map.y) + int(pc.map.y) / 2) / int(pc.map.z);
+  uint s = uint(clamp(texelFetch(ct, p, 0).b, 0.0, 1.0) * 255.0 + 0.5);
   if (((s >> pc.map.x) & 1u) == 0u) discard;
 }
 ";
@@ -144,6 +150,8 @@ pub struct ZWriteReq {
     pub src_id: u32,
     /// Destination depth-stencil surface ID.
     pub dst_id: u32,
+    /// When `true`, write only stencil bytes and leave depth untouched.
+    pub stencil_only: bool,
 }
 
 /// Parameters for [`ZReadPass::record_box_down`].
@@ -409,6 +417,9 @@ impl ZReadPass {
             let d = surf_pool.get_surf(req.dst_id).ok_or("missing zwrite destination")?;
             (d.vk_fmt, d.aspect.contains(vk::ImageAspectFlags::STENCIL))
         };
+        if req.stencil_only && !stencil {
+            return Err("no stencil");
+        }
         let pipe_z = self.get_zwrite_pipe(dev, compat, dst_fmt, stencil, false);
         let pipe_s = if stencil {
             self.get_zwrite_pipe(dev, compat, dst_fmt, true, true)
@@ -439,9 +450,9 @@ impl ZReadPass {
             }
             surf_pool.get_surf(req.src_id).map_or(vk::ImageView::null(), |s| s.view)
         };
-        let (src_layout, src_w, src_h) = {
+        let (src_layout, src_w, src_h, src_scale) = {
             let s = surf_pool.get_surf(req.src_id).ok_or("missing zwrite source")?;
-            (s.layout, s.scaled_w, s.scaled_h)
+            (s.layout, s.scaled_w, s.scaled_h, s.scale.max(1))
         };
         if src_view == vk::ImageView::null() {
             return Err("missing zwrite source view");
@@ -476,15 +487,16 @@ impl ZReadPass {
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             );
         }
-        let (dst_view, dst_layout, dst_w, dst_h) = {
+        let (dst_view, dst_layout, dst_w, dst_h, dst_scale) = {
             let d = surf_pool.get_surf(req.dst_id).ok_or("missing zwrite destination")?;
-            (d.view, d.layout, d.scaled_w, d.scaled_h)
+            (d.view, d.layout, d.scaled_w, d.scaled_h, d.scale.max(1))
         };
-        let fw = src_w.min(dst_w);
-        let fh = src_h.min(dst_h);
+        let fw = (src_w / src_scale).min(dst_w / dst_scale) * dst_scale;
+        let fh = (src_h / src_scale).min(dst_h / dst_scale) * dst_scale;
         if fw == 0 || fh == 0 {
             return Err("empty zwrite extent");
         }
+        let mut pc_words = [0u32, src_scale, dst_scale, 0];
 
         let za = vk::RenderingAttachmentInfo::default()
             .image_view(dst_view)
@@ -537,11 +549,16 @@ impl ZReadPass {
                 &[set],
                 &[],
             );
-            d.cmd_draw(cmd, 3, 1, 0, 0);
+            let pc_bytes = words_to_bytes(&pc_words);
+            d.cmd_push_constants(cmd, self.pl, vk::ShaderStageFlags::FRAGMENT, 0, &pc_bytes);
+            if !req.stencil_only {
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            }
             if stencil {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe_s);
                 for bit in 0u32..8 {
-                    let pc_bytes = words_to_bytes(&[bit, 0, 0, 0]);
+                    pc_words[0] = bit;
+                    let pc_bytes = words_to_bytes(&pc_words);
                     d.cmd_set_stencil_write_mask(
                         cmd,
                         vk::StencilFaceFlags::FRONT_AND_BACK,

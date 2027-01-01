@@ -37,7 +37,7 @@ use crate::vk::compat::CompatRender;
 use crate::vk::dev::{DeviceLostCallback, VkDevice, VkDeviceConfig, VkInitError};
 use crate::vk::display::{DisplayRing, NotifyFrontFn};
 use crate::vk::draw::{DrawEngine, DrawExecCtx, PipeBuildEnv, TexPrepReq};
-use crate::vk::gamma::{GammaPass, GammaPassReq, OverlayKeyReq};
+use crate::vk::gamma::{GammaPass, GammaPassReq, MixPassReq, OverlayKeyReq};
 use crate::vk::gpl::GplCache;
 use crate::vk::guest_ram::{GuestRamVk, MappedBuffer};
 use crate::vk::pcache::{GlslCompiler, PipelineCache, PipelineCacheConfig};
@@ -776,7 +776,7 @@ impl RenderWorker {
                     ds.is_some_and(|s| s.aspect.contains(vk::ImageAspectFlags::STENCIL));
                 if ds.is_some()
                     && c.nrects == 0
-                    && (c.flags & D3DCLEAR_ZBUFFER) != 0
+                    && (pend.stencil != 0 || (c.flags & D3DCLEAR_ZBUFFER) != 0)
                     && (!has_stencil || (c.flags & D3DCLEAR_STENCIL) != 0)
                 {
                     self.pending_zwrite = None;
@@ -1439,6 +1439,7 @@ impl RenderWorker {
 
         let swap_count = self.shared.swap_count.load(Ordering::Relaxed);
         self.draw_engine.drain_async(&self.pipe_async, &self.shared.pcache, swap_count);
+        self.draw_engine.set_vis_open(self.vis.active);
     }
 
     fn vis_rec_begin(&mut self, cb: vk::CommandBuffer) {
@@ -1659,6 +1660,7 @@ impl RenderWorker {
             submit_seq: self.submit_seq,
             src_id: zw.src,
             dst_id: zw.dst,
+            stencil_only: zw.stencil != 0,
         };
         // SAFETY: Recording outside a render pass on valid `cb`.
         unsafe {
@@ -2100,6 +2102,36 @@ impl RenderWorker {
                     );
                 }
             }
+        } else if c.mix != 0 {
+            let regions = self.surf_pool.copy_mix_regions(c);
+            if !regions.is_empty() {
+                let cb = self.ensure_recording();
+                let req = MixPassReq {
+                    slot: self.cur_slot,
+                    submit_seq: self.submit_seq,
+                    src_id: c.src,
+                    dst_id: c.dst,
+                    regions: &regions,
+                    mix: c.mix,
+                };
+                // SAFETY: `cb` is recording outside a render pass.
+                let ok = unsafe {
+                    self.gamma_pass
+                        .record_mix(
+                            &self.shared.dev,
+                            &self.shared.compat,
+                            self.shared.compiler.as_ref(),
+                            cb,
+                            &mut self.surf_pool,
+                            req,
+                        )
+                        .is_ok()
+                };
+                if ok {
+                    let _ = self.surf_pool.mark_written(c.dst);
+                    self.draw_engine.state_lost();
+                }
+            }
         } else {
             let cb = self.ensure_recording();
             // SAFETY: `cb` is recording outside a render pass.
@@ -2455,6 +2487,7 @@ impl RenderWorker {
 
         let swap_count = self.shared.swap_count.load(Ordering::Relaxed);
         self.draw_engine.drain_async(&self.pipe_async, &self.shared.pcache, swap_count);
+        self.draw_engine.set_vis_open(self.vis.active);
 
         // Enable local-read layout for framebuffer-fetch / signed-blend / zeq
         // draws before opening or continuing the render pass.
@@ -2578,6 +2611,7 @@ impl RenderWorker {
                     &self.shared.compat,
                     &mut self.surf_pool,
                     self.rt_id,
+                    c,
                 );
             }
         }
@@ -3130,7 +3164,14 @@ impl RenderWorker {
                 .map_or(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, |o| o.layout)
         };
         if o_scale > 1 {
-            let req = DownsampleReq { owner_id, level, layer, width: c.w, height: c.h };
+            let req = DownsampleReq {
+                owner_id,
+                level,
+                layer,
+                width: c.w,
+                height: c.h,
+                exact: c.exact != 0,
+            };
             // SAFETY: Recording outside an active render pass.
             let down = unsafe {
                 self.surf_pool.cmd_downsample_surf(
@@ -3280,8 +3321,14 @@ impl RenderWorker {
                 None => (vk::Image::null(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             };
             if scale > 1 || w != desc_w || h != desc_h {
-                let req =
-                    DownsampleReq { owner_id: c.surf, level: 0, layer: 0, width: w, height: h };
+                let req = DownsampleReq {
+                    owner_id: c.surf,
+                    level: 0,
+                    layer: 0,
+                    width: w,
+                    height: h,
+                    exact: c.exact != 0 && w == desc_w && h == desc_h,
+                };
                 // SAFETY: Recording outside a render pass.
                 img = unsafe {
                     self.surf_pool.cmd_downsample_surf(
@@ -3419,7 +3466,7 @@ impl RenderWorker {
         }
         let vsc =
             self.surf_pool.get_surf(self.rt_id).map_or(self.surf_pool.rscale(), |s| s.scale).max(1);
-        let div = c.div.max(1).saturating_mul(vsc).saturating_mul(vsc);
+        let div = vsc.saturating_mul(vsc);
         self.vis.pend.push(PendingVis {
             index: c.index,
             div,
@@ -4542,8 +4589,8 @@ fn create_frame_slots(dev: &VkDevice) -> Result<[FrameSlot; FRAMES_IN_FLIGHT], v
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vk::gamma::{GAMMA_FS_GLSL, GAMMA_VS_GLSL};
-    use crate::vk::zread::ZREAD_FS_GLSL;
+    use crate::vk::gamma::{GAMMA_FS_GLSL, GAMMA_VS_GLSL, MIX_FS_GLSL};
+    use crate::vk::zread::{ZREAD_FS_GLSL, ZWRITE_FS_GLSL};
 
     #[test]
     fn spv_compiler_compiles_gamma_and_zread_for_vk11_and_vk13() {
@@ -4559,10 +4606,20 @@ mod tests {
                 .expect("GAMMA_FS_GLSL should compile");
             assert_eq!(fs.first().copied(), Some(0x0723_0203));
 
+            let mix = compiler
+                .compile(HleShaderStage::Fragment, MIX_FS_GLSL)
+                .expect("MIX_FS_GLSL should compile");
+            assert_eq!(mix.first().copied(), Some(0x0723_0203));
+
             let zr = compiler
                 .compile(HleShaderStage::Fragment, ZREAD_FS_GLSL)
                 .expect("ZREAD_FS_GLSL should compile");
             assert_eq!(zr.first().copied(), Some(0x0723_0203));
+
+            let zw = compiler
+                .compile(HleShaderStage::Fragment, ZWRITE_FS_GLSL)
+                .expect("ZWRITE_FS_GLSL should compile");
+            assert_eq!(zw.first().copied(), Some(0x0723_0203));
         }
     }
 

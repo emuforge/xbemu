@@ -12,11 +12,12 @@
 //! global mutable statics and zero `unsafe` code.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::hle::cmd::{HLE_MIX_ALPHA, HLE_MIX_BETA};
 use crate::hle::mem::GuestMem;
 use crate::hle::title::XbeInfo;
 use crate::pb::kelvin::KvSavedState;
@@ -73,6 +74,8 @@ const SURF_MODULO: u32 = 0x7000_0000;
 
 // ---- NV2A class IDs ----
 
+/// NV2A Beta Factor class (`0x12`).
+pub const NV_CLASS_BETA: u8 = 0x12;
 /// NV2A Memory-to-Memory Format class (`0x39`).
 pub const NV_CLASS_M2MF: u8 = 0x39;
 /// NV2A Image Pattern class (`0x44`).
@@ -85,6 +88,17 @@ pub const NV_CLASS_SCALED: u8 = 0x89;
 pub const NV_CLASS_KELVIN: u8 = 0x97;
 /// NV2A Image Blit class (`0x9F`).
 pub const NV_CLASS_BLIT: u8 = 0x9F;
+
+const BLIT_BLEND_AND: u32 = 2;
+const S2D_BETA: usize = 0x3FC >> 2;
+const TRAP_KIND: u32 = 0x1F;
+const TRAP_FLIP: u32 = 1;
+const OVERLAY_QUIET: u32 = 6;
+
+#[inline]
+const fn trap_interval(v: u32) -> i64 {
+    ((v >> 5) & 7) as i64
+}
 
 // ---- Method offsets handled directly by push-buffer mode ----
 
@@ -359,6 +373,8 @@ pub struct BlitRect {
     pub w: u32,
     /// Blit height in pixels.
     pub h: u32,
+    /// `0` for copy, or `HLE_MIX_BETA` / `HLE_MIX_ALPHA` for 2D `BLEND_AND`.
+    pub mix: u32,
 }
 
 /// Parameters for a 2D memory copy (`NV_CLASS_BLIT` fallback or `NV_CLASS_M2MF`).
@@ -378,6 +394,9 @@ pub struct CopySpan {
     pub rows: u32,
     /// Destination surface base address (`0` for M2MF).
     pub dbase: u32,
+    /// `true` when the copy blends into the destination (requires destination
+    /// bytes to be landed before CPU mixing).
+    pub mix: bool,
 }
 
 /// Destination rectangle metadata passed to [`PbDrawOps::blit`] after a memory
@@ -388,6 +407,8 @@ pub struct BlitDst {
     pub dbase: u32,
     /// Destination row pitch in bytes.
     pub dp: u32,
+    /// Bytes per pixel (`1`, `2`, or `4`).
+    pub bpp: u32,
     /// Destination rectangle X origin in pixels.
     pub ox: u32,
     /// Destination rectangle Y origin in pixels.
@@ -428,6 +449,10 @@ pub trait PbDrawOps: Send {
 
     /// Applies a `PVIDEO` overlay enable (`show = true`) or hide update.
     fn overlay(&mut self, show: bool);
+
+    /// Presents the overlay frame on vblank when no GPU swap is driving output
+    /// (Far Cry Instincts).
+    fn overlay_frame(&mut self) {}
 
     /// Flushes any open submission holding timeline `value` for a waiting guest
     /// store.
@@ -846,6 +871,12 @@ pub struct PbModeShared {
     scan_req: AtomicBool,
     overlay_req: AtomicBool,
     overlay_show: AtomicBool,
+    overlay_wait: AtomicBool,
+    overlay_now: AtomicBool,
+    overlay_due: AtomicBool,
+    overlay_more: AtomicBool,
+    overlay_quiet: AtomicU32,
+    overlay_pa: AtomicU32,
     gamma_req: AtomicBool,
     gamma_set: AtomicBool,
     gamma_mu: Mutex<Box<[[u8; 256]; 3]>>,
@@ -860,6 +891,10 @@ pub struct PbModeShared {
     pace_active: AtomicBool,
     flip_stalls: AtomicU32,
     fl_flips: AtomicU32,
+    starts: AtomicU32,
+    flip_twice: AtomicU8,
+    flip_free: AtomicBool,
+    last_flip_vblank: AtomicU64,
     trap_flip_ns: AtomicI64,
     fl_flip_ns: AtomicI64,
     fl_every_ns: AtomicI64,
@@ -934,6 +969,12 @@ impl PbModeShared {
             scan_req: AtomicBool::new(false),
             overlay_req: AtomicBool::new(false),
             overlay_show: AtomicBool::new(false),
+            overlay_wait: AtomicBool::new(false),
+            overlay_now: AtomicBool::new(false),
+            overlay_due: AtomicBool::new(false),
+            overlay_more: AtomicBool::new(false),
+            overlay_quiet: AtomicU32::new(0),
+            overlay_pa: AtomicU32::new(0),
             gamma_req: AtomicBool::new(false),
             gamma_set: AtomicBool::new(false),
             gamma_mu: Mutex::new(Box::new([[0; 256]; 3])),
@@ -946,6 +987,10 @@ impl PbModeShared {
             pace_active: AtomicBool::new(false),
             flip_stalls: AtomicU32::new(0),
             fl_flips: AtomicU32::new(0),
+            starts: AtomicU32::new(0),
+            flip_twice: AtomicU8::new(0),
+            flip_free: AtomicBool::new(false),
+            last_flip_vblank: AtomicU64::new(0),
             trap_flip_ns: AtomicI64::new(0),
             fl_flip_ns: AtomicI64::new(0),
             fl_every_ns: AtomicI64::new(0),
@@ -1432,6 +1477,8 @@ struct DecoderBody<D: PbDrawOps> {
     flip_wait: bool,
     trap_wait: bool,
     trap_flips: u32,
+    trap_starts: u32,
+    flip_word: u32,
     pace_until: i64,
     pace_slot: i64,
     pace_flips: u32,
@@ -1484,6 +1531,8 @@ impl<D: PbDrawOps> DecoderBody<D> {
             flip_wait: false,
             trap_wait: false,
             trap_flips: 0,
+            trap_starts: 0,
+            flip_word: 0,
             pace_until: 0,
             pace_slot: 0,
             pace_flips: 0,
@@ -1733,11 +1782,14 @@ impl<D: PbDrawOps> DecoderBody<D> {
                         } else {
                             let ts = self.shared.host.now_ns() as u64;
                             let pixels = if self.draw.novis() { 0x0010_0000u32 } else { 0 };
-                            let mut rec = [0u8; 16];
-                            rec[0..8].copy_from_slice(&ts.to_le_bytes());
-                            rec[8..12].copy_from_slice(&pixels.to_le_bytes());
-                            rec[12..16].copy_from_slice(&0u32.to_le_bytes());
-                            let _ = self.shared.mem.write_bytes(pa, &rec);
+                            let mut head = [0u8; 12];
+                            head[0..8].copy_from_slice(&ts.to_le_bytes());
+                            head[8..12].copy_from_slice(&pixels.to_le_bytes());
+                            let _ = self.shared.mem.write_bytes(pa, &head);
+                            // Ensure timestamp and pixel count are visible before
+                            // clearing the pending status word on ARM64 hosts.
+                            fence(Ordering::Release);
+                            let _ = self.shared.mem.write_u32(pa.wrapping_add(12), 0);
                             self.shared.host.mem_set_dirty(pa, 16);
                             self.shared.host.report_written(pa);
                             self.reports = self.reports.wrapping_add(1);
@@ -1755,6 +1807,8 @@ impl<D: PbDrawOps> DecoderBody<D> {
                 }
                 if self.sem_inst != 0 {
                     let pa = self.shared.dma_base(self.sem_inst).wrapping_add(self.sem_offset);
+                    // Order prior memory writes before the semaphore value on ARM64.
+                    fence(Ordering::Release);
                     if self.shared.mem.write_u32(pa, v) {
                         self.shared.host.mem_set_dirty(pa, 4);
                         self.sem_releases = self.sem_releases.wrapping_add(1);
@@ -1766,10 +1820,67 @@ impl<D: PbDrawOps> DecoderBody<D> {
         PbStep::Go
     }
 
+    fn blit_mix(&self, r: &[u32; PB_2D_REGS], fmt: u32) -> Option<u32> {
+        let op = r[0x2FC >> 2] & 7;
+        let beta = self.s2d[S2D_BETA] & HLE_MIX_BETA;
+        if op != BLIT_BLEND_AND {
+            return Some(0);
+        }
+        if !(2..=10).contains(&fmt) || fmt == 5 {
+            return Some(0);
+        }
+        let alpha = fmt == 10; // A8R8G8B8: per-pixel alpha modulates beta
+        if beta == 0 {
+            return None;
+        }
+        if beta != HLE_MIX_BETA || alpha {
+            Some(beta | if alpha { HLE_MIX_ALPHA } else { 0 })
+        } else {
+            Some(0)
+        }
+    }
+
+    fn mix_row(dst: &mut [u8], src: &[u8], w: u32, fmt: u32, mix: u32) {
+        let beta = mix & HLE_MIX_BETA;
+        if fmt > 5 {
+            for i in 0..w as usize {
+                let o = i * 4;
+                let weight = if (mix & HLE_MIX_ALPHA) != 0 {
+                    (beta * u32::from(src[o + 3]) + 127) / 255
+                } else {
+                    beta
+                };
+                for c in 0..4usize {
+                    let v = if c < 3 { u32::from(src[o + c]) } else { 255 };
+                    dst[o + c] =
+                        ((v * weight + u32::from(dst[o + c]) * (255 - weight) + 127) / 255) as u8;
+                }
+            }
+            return;
+        }
+        let gbits = if fmt == 4 { 6u32 } else { 5u32 };
+        let gmax = (1u32 << gbits) - 1;
+        for i in 0..w as usize {
+            let o = i * 2;
+            let a = u32::from(u16::from_le_bytes([src[o], src[o + 1]]));
+            let b = u32::from(u16::from_le_bytes([dst[o], dst[o + 1]]));
+            let lo = ((a & 31) * beta + (b & 31) * (255 - beta) + 127) / 255;
+            let g = (((a >> 5) & gmax) * beta + ((b >> 5) & gmax) * (255 - beta) + 127) / 255;
+            let hi =
+                (((a >> (5 + gbits)) & 31) * beta + ((b >> (5 + gbits)) & 31) * (255 - beta) + 127)
+                    / 255;
+            let out =
+                ((if fmt == 4 { 0 } else { a & 0x8000 }) | (hi << (5 + gbits)) | (g << 5) | lo)
+                    as u16;
+            dst[o..o + 2].copy_from_slice(&out.to_le_bytes());
+        }
+    }
+
     fn blit(&mut self, subch: usize) {
         let r = self.sub_r[subch];
         let s = *self.s2d;
-        let bpp = BPP_LUT[(s[0x300 >> 2] & 0xF) as usize];
+        let fmt = s[0x300 >> 2] & 0xF;
+        let bpp = BPP_LUT[fmt as usize];
         let pin = r[0x300 >> 2];
         let pout = r[0x304 >> 2];
         let size = r[0x308 >> 2];
@@ -1804,17 +1915,43 @@ impl<D: PbDrawOps> DecoderBody<D> {
             self.copies_skipped = self.copies_skipped.wrapping_add(1);
             return;
         }
+        let Some(mix) = self.blit_mix(&r, fmt) else {
+            return;
+        };
 
-        let rect = BlitRect { sbase, sp, dbase, dp, bpp, ix, iy, ox, oy, w, h };
+        let rect = BlitRect { sbase, sp, dbase, dp, bpp, ix, iy, ox, oy, w, h, mix };
         if !self.draw.blit_images(&rect) {
             let slo = sbase.wrapping_add(iy.wrapping_mul(sp)).wrapping_add(ix.wrapping_mul(bpp));
             let dlo = dbase.wrapping_add(oy.wrapping_mul(dp)).wrapping_add(ox.wrapping_mul(bpp));
-            let dep = self.draw.copy_begin(&CopySpan { slo, sp, dlo, dp, row, rows: h, dbase });
+            let dep = self.draw.copy_begin(&CopySpan {
+                slo,
+                sp,
+                dlo,
+                dp,
+                row,
+                rows: h,
+                dbase,
+                mix: mix != 0,
+            });
             if dep == 0 {
+                let mut src_buf = if mix != 0 { vec![0u8; row as usize] } else { Vec::new() };
+                let mut dst_buf = if mix != 0 { vec![0u8; row as usize] } else { Vec::new() };
                 for y in 0..h {
                     let so = slo.wrapping_add(y.wrapping_mul(sp));
                     let d = dlo.wrapping_add(y.wrapping_mul(dp));
-                    if !self.shared.mem.memmove(d, so, row) {
+                    if mix != 0 {
+                        if !self.shared.mem.read_bytes(so, &mut src_buf)
+                            || !self.shared.mem.read_bytes(d, &mut dst_buf)
+                        {
+                            self.copies_skipped = self.copies_skipped.wrapping_add(1);
+                            return;
+                        }
+                        Self::mix_row(&mut dst_buf, &src_buf, w, fmt, mix);
+                        if !self.shared.mem.write_bytes(d, &dst_buf) {
+                            self.copies_skipped = self.copies_skipped.wrapping_add(1);
+                            return;
+                        }
+                    } else if !self.shared.mem.memmove(d, so, row) {
                         self.copies_skipped = self.copies_skipped.wrapping_add(1);
                         return;
                     }
@@ -1822,7 +1959,7 @@ impl<D: PbDrawOps> DecoderBody<D> {
                 }
             }
             self.draw.copy_done(dlo, dp, row, h, dep);
-            self.draw.blit(&BlitDst { dbase, dp, ox, oy, w, h, dep });
+            self.draw.blit(&BlitDst { dbase, dp, bpp, ox, oy, w, h, dep });
         }
         self.blits = self.blits.wrapping_add(1);
         self.blit_bytes = self.blit_bytes.wrapping_add(u64::from(row) * u64::from(h));
@@ -1850,6 +1987,7 @@ impl<D: PbDrawOps> DecoderBody<D> {
             row: len,
             rows: lines,
             dbase: 0,
+            mix: false,
         });
         if dep == 0 {
             for y in 0..lines {
@@ -1879,6 +2017,13 @@ impl<D: PbDrawOps> DecoderBody<D> {
                 let mut snap = self.shared.s2d_snap.lock().unwrap_or_else(|e| e.into_inner());
                 snap[idx] = v;
             }
+            NV_CLASS_BETA if m == 0x300 => {
+                // Signed 0.31 fixed-point beta factor: keep top 8 bits, clamp < 0 to 0.
+                let beta = if (v & 0x8000_0000) != 0 { 0 } else { v >> 23 };
+                self.s2d[S2D_BETA] = beta;
+                let mut snap = self.shared.s2d_snap.lock().unwrap_or_else(|e| e.into_inner());
+                snap[S2D_BETA] = beta;
+            }
             NV_CLASS_BLIT if m == 0x308 => {
                 self.blit(subch);
             }
@@ -1889,12 +2034,22 @@ impl<D: PbDrawOps> DecoderBody<D> {
         }
     }
 
+    fn flips_by_vblanks(&self, every: i64) -> bool {
+        let n = trap_interval(self.flip_word);
+        n != 0
+            && !self.shared.flip_free.load(Ordering::Relaxed)
+            && n * self.shared.host.vblank_period_ns() >= every - every / 16
+    }
+
     fn pace_flip(&mut self) {
         let every = self.shared.host.flip_min_ns();
         let now = self.shared.host.now_ns();
         self.pace_flips = self.shared.fl_flips.load(Ordering::Acquire);
-        if every <= 0 {
-            self.pace_slot = 0;
+        if every <= 0 || self.flips_by_vblanks(every) {
+            if self.pace_slot != 0 {
+                self.pace_slot = 0;
+                self.shared.host.flip_slot(0, 0);
+            }
             return;
         }
         let next = self.pace_slot + every;
@@ -1966,9 +2121,13 @@ impl<D: PbDrawOps> DecoderBody<D> {
         if self.shared.scan_req.swap(false, Ordering::AcqRel) {
             self.draw.scanout();
         }
+        let overlay = self.shared.overlay_now.swap(false, Ordering::AcqRel);
         if self.shared.overlay_req.swap(false, Ordering::AcqRel) {
             let show = self.shared.overlay_show.load(Ordering::Relaxed);
             self.draw.overlay(show);
+        }
+        if overlay {
+            self.draw.overlay_frame();
         }
         if self.shared.gamma_req.swap(false, Ordering::AcqRel) {
             let rgb = **self.shared.gamma_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -1983,7 +2142,9 @@ impl<D: PbDrawOps> DecoderBody<D> {
             }
             self.trap_wait = false;
             self.shared.trap_wait.store(false, Ordering::Release);
-            if self.shared.fl_flips.load(Ordering::Acquire) != self.trap_flips {
+            if self.shared.fl_flips.load(Ordering::Acquire) != self.trap_flips
+                || self.shared.starts.load(Ordering::Acquire) != self.trap_starts
+            {
                 self.pace_flip();
                 self.shared.trap_flip_ns.store(self.shared.host.now_ns(), Ordering::Relaxed);
             }
@@ -2305,6 +2466,9 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
             return PbStep::Go;
         }
         if m == NV_NO_OPERATION && v != 0 {
+            if (v & TRAP_KIND) == TRAP_FLIP {
+                self.flip_word = v;
+            }
             self.draw.trap();
             self.shared.host.gpu_reg_set(NV_PGRAPH_TRAPPED_ADDR, (u32::from(subch & 7) << 16) | m);
             self.shared.host.gpu_reg_set(NV_PGRAPH_TRAPPED_DATA_LOW, v);
@@ -2313,6 +2477,7 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
             self.trap_wait = true;
             self.shared.trap_wait.store(true, Ordering::Release);
             self.trap_flips = self.shared.fl_flips.load(Ordering::Acquire);
+            self.trap_starts = self.shared.starts.load(Ordering::Acquire);
             self.trel_held = self.cur_dma_base.wrapping_add(next_get);
             self.trel_pending = true;
             self.traps = self.traps.wrapping_add(1);
@@ -2767,6 +2932,29 @@ impl PbMode {
     /// Notifies the decoder that the guest incremented the flip read counter
     /// (vblank or trap flip handler).
     pub fn flip_read(&self) {
+        let vblanks = self.shared.host.vblank_count();
+        let prev = self.shared.last_flip_vblank.swap(vblanks, Ordering::Relaxed);
+        if self.shared.trap_wait.load(Ordering::Acquire) {
+            let bit = u8::from(vblanks == prev);
+            let mut cur = self.shared.flip_twice.load(Ordering::Relaxed);
+            loop {
+                let next = (cur << 1) | bit;
+                match self.shared.flip_twice.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if next.count_ones() >= 4 {
+                            self.shared.flip_free.store(true, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    Err(v) => cur = v,
+                }
+            }
+        }
         self.shared.fl_flips.fetch_add(1, Ordering::Release);
     }
 
@@ -2839,6 +3027,8 @@ impl PbMode {
             return;
         }
         self.shared.disp_pa.store(pa, Ordering::Relaxed);
+        // Track PCRTC_START flips in trap handlers (F1 2002 / Cerbios).
+        self.shared.starts.fetch_add(1, Ordering::Release);
         if self.shared.cached_flip_due.load(Ordering::Acquire) {
             self.shared.disp_flip.store(true, Ordering::Relaxed);
         }
@@ -2857,11 +3047,39 @@ impl PbMode {
         self.kick();
     }
 
-    /// Called on each vblank: triggers a decode-thread scanout check when no
-    /// flip has occurred recently.
+    fn overlay_take(&self, show: bool) {
+        self.shared.overlay_more.store(false, Ordering::Relaxed);
+        self.shared.overlay_show.store(show, Ordering::Relaxed);
+        self.shared.overlay_req.store(true, Ordering::Release);
+        self.shared.overlay_wait.store(show, Ordering::Release);
+        self.kick();
+    }
+
+    fn overlay_vblank(&self) -> bool {
+        if self.shared.overlay_more.load(Ordering::Relaxed)
+            && self.shared.overlay_quiet.fetch_add(1, Ordering::Relaxed) + 1 > OVERLAY_QUIET
+        {
+            self.overlay_take(true);
+        }
+        self.shared.overlay_due.store(true, Ordering::Relaxed);
+        self.shared.overlay_wait.swap(false, Ordering::AcqRel)
+    }
+
+    /// Called on each vblank: triggers overlay frame presentation and a
+    /// decode-thread scanout check when no flip has occurred recently.
     pub fn vblank(&self) {
-        if self.active() && self.shared.cached_scan_due.load(Ordering::Acquire) {
+        if !self.active() {
+            return;
+        }
+        let overlay = self.overlay_vblank();
+        let scan = self.shared.cached_scan_due.load(Ordering::Acquire);
+        if overlay {
+            self.shared.overlay_now.store(true, Ordering::Release);
+        }
+        if scan {
             self.shared.scan_req.store(true, Ordering::Release);
+        }
+        if overlay || scan {
             self.kick();
         }
     }
@@ -2871,9 +3089,22 @@ impl PbMode {
         if !self.active() {
             return;
         }
-        self.shared.overlay_show.store(show, Ordering::Relaxed);
-        self.shared.overlay_req.store(true, Ordering::Release);
-        self.kick();
+        if show {
+            let pa =
+                self.shared.host.gpu_reg(0x008900).wrapping_add(self.shared.host.gpu_reg(0x008920));
+            if !self.shared.overlay_due.swap(false, Ordering::Relaxed)
+                && pa != 0
+                && pa == self.shared.overlay_pa.load(Ordering::Relaxed)
+            {
+                self.shared.overlay_quiet.store(0, Ordering::Relaxed);
+                self.shared.overlay_more.store(true, Ordering::Relaxed);
+                return;
+            }
+            self.shared.overlay_pa.store(pa, Ordering::Relaxed);
+        } else {
+            self.shared.overlay_pa.store(0, Ordering::Relaxed);
+        }
+        self.overlay_take(show);
     }
 
     /// Called when the guest writes `PFIFO CACHE1 DMA_SUBROUTINE`.

@@ -24,7 +24,7 @@ use crate::tex::{
 };
 use crate::vk::compat::CompatRender;
 use crate::vk::dev::VkDevice;
-use crate::vk::quirks::{GpuCaps, any_read_access, any_write_access};
+use crate::vk::quirks::{GpuCaps, GpuQuirks, any_read_access, any_write_access};
 use crate::vk::retire::{RETIRE_PARKED, RetireQueue, RetiredResource};
 
 /// Maximum side length of small swizzled render-to-texture targets kept at 1x
@@ -44,6 +44,9 @@ pub const DRAW_ORD_RGBA: u32 = 3;
 pub const DRAW_ORD_A8: u32 = 1;
 /// 8-bit surface reinterpretation code: `AL8` (`(byte, byte, byte, byte)`).
 pub const DRAW_ORD_AL8: u32 = 2;
+/// Bit flag ORed onto `DRAW_ORD_*` (including `0`) to force alpha to `1.0`
+/// when an `X8R8G8B8` texture views a 32-bit render target.
+pub const SURF_ORD_XA: u32 = 4;
 
 /// Vulkan format, aspect, and component mapping derived from an `X_D3DFORMAT`
 /// code.
@@ -165,38 +168,18 @@ pub const fn vk_format_for_xfmt(
             texel_bytes: 2,
             compressed: false,
         },
-        XFMT_L16 | XFMT_LIN_L16 => {
-            if render_target {
-                if !caps.r16_color_attach {
-                    return None;
-                }
-                VkFormatInfo {
-                    format: vk::Format::R16_UNORM,
-                    aspect: color,
-                    swizzle: swizzle(
-                        vk::ComponentSwizzle::R,
-                        vk::ComponentSwizzle::R,
-                        vk::ComponentSwizzle::R,
-                        vk::ComponentSwizzle::ONE,
-                    ),
-                    texel_bytes: 2,
-                    compressed: false,
-                }
-            } else {
-                VkFormatInfo {
-                    format: vk::Format::R8G8_UNORM,
-                    aspect: color,
-                    swizzle: swizzle(
-                        vk::ComponentSwizzle::ONE,
-                        vk::ComponentSwizzle::G,
-                        vk::ComponentSwizzle::R,
-                        vk::ComponentSwizzle::ONE,
-                    ),
-                    texel_bytes: 2,
-                    compressed: false,
-                }
-            }
-        }
+        XFMT_L16 | XFMT_LIN_L16 => VkFormatInfo {
+            format: vk::Format::R8G8_UNORM,
+            aspect: color,
+            swizzle: swizzle(
+                vk::ComponentSwizzle::ONE,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::ONE,
+            ),
+            texel_bytes: 2,
+            compressed: false,
+        },
         XFMT_D24S8 | XFMT_LIN_D24S8 => VkFormatInfo {
             format: if caps.d24s8 {
                 vk::Format::D24_UNORM_S8_UINT
@@ -527,6 +510,9 @@ pub struct VkSurf {
     pub general: bool,
     /// `true` once read via framebuffer-fetch local read.
     pub local_read: bool,
+    /// `true` for depth buffers created with `INPUT_ATTACHMENT` usage for
+    /// `EQUAL` depth-band reads (`GpuQuirks::EQ_DEPTH_STEP`).
+    pub zin: bool,
     /// Bitmask of owner subresources written since the last read barrier.
     pub dirty: u64,
     /// Highest mip level + 1 rendered on an owner surface.
@@ -592,6 +578,14 @@ impl VkSurf {
                 self.desc.xfmt,
                 XFMT_X8R8G8B8 | XFMT_LIN_X8R8G8B8 | XFMT_X1R5G5B5 | XFMT_LIN_X1R5G5B5
             )
+    }
+
+    /// Returns `true` when this color surface is `L16` (stored as `R8G8_UNORM`
+    /// and sampled as NV2A `Y16`: `(1, G, R, 1)`).
+    #[inline]
+    #[must_use]
+    pub const fn is_l16(&self) -> bool {
+        matches!(self.desc.xfmt, XFMT_L16 | XFMT_LIN_L16)
     }
 
     /// Returns `true` when this surface is a view of a parent owner surface.
@@ -697,6 +691,9 @@ pub struct DownsampleReq {
     pub width: u32,
     /// Destination guest height in pixels.
     pub height: u32,
+    /// When `true`, pick a single exact texel (`NEAREST` with even-scale
+    /// offset) instead of averaging across scaled pixels.
+    pub exact: bool,
 }
 
 /// Subresource range description for [`cmd_transition_subrange`].
@@ -1217,6 +1214,7 @@ impl SurfPool {
         }
 
         let depth = !aspect.contains(vk::ImageAspectFlags::COLOR);
+        let zin = depth && dev.caps().fbfetch && dev.quirks().contains(GpuQuirks::EQ_DEPTH_STEP);
         let mut usage = if depth {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
         } else {
@@ -1224,7 +1222,7 @@ impl SurfPool {
         } | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED;
-        if dev.caps().fbfetch {
+        if dev.caps().fbfetch && (!depth || zin) {
             usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
         }
         let flags = if nfaces == 6 {
@@ -1288,6 +1286,7 @@ impl SurfPool {
             s.view = view;
             s.view_gen = vg;
             s.layout = vk::ImageLayout::UNDEFINED;
+            s.zin = zin;
             s.dirty = 0;
             s.rendered_levels = 0;
             s.sview_levels = 0;
@@ -1589,11 +1588,19 @@ impl SurfPool {
         };
         let nfaces = s.nfaces;
         let x_alpha = s.is_x_alpha();
+        let l16 = s.is_l16();
 
         let components = if fmt == vk::Format::R8_UNORM || fmt == vk::Format::R16_UNORM {
             swizzle(
                 vk::ComponentSwizzle::R,
                 vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::ONE,
+            )
+        } else if fmt == vk::Format::R8G8_UNORM && l16 {
+            swizzle(
+                vk::ComponentSwizzle::ONE,
+                vk::ComponentSwizzle::G,
                 vk::ComponentSwizzle::R,
                 vk::ComponentSwizzle::ONE,
             )
@@ -1677,9 +1684,11 @@ impl SurfPool {
             return vk::ImageView::null();
         };
         let b8 = s.vk_fmt == vk::Format::R8_UNORM;
+        let xa = (ord & SURF_ORD_XA) != 0 && !b8;
+        let o = ord & !SURF_ORD_XA;
         let max_ord = if b8 { DRAW_ORD_AL8 } else { DRAW_ORD_RGBA };
-        if ord == 0
-            || ord > max_ord
+        if (o == 0 && !xa)
+            || o > max_ord
             || s.desc.parent != 0
             || s.image == vk::Image::null()
             || (s.vk_fmt != vk::Format::B8G8R8A8_UNORM && !b8)
@@ -1696,14 +1705,14 @@ impl SurfPool {
         let mut c = [vk::ComponentSwizzle::IDENTITY; 4];
         for (i, slot) in c.iter_mut().enumerate() {
             if b8 {
-                *slot = if ord == DRAW_ORD_A8 && i < 3 {
+                *slot = if o == DRAW_ORD_A8 && i < 3 {
                     vk::ComponentSwizzle::ONE
                 } else {
                     vk::ComponentSwizzle::R
                 };
             } else {
-                let sw = CHAN[BYTE_MAP[ord as usize][i]];
-                *slot = if sw == vk::ComponentSwizzle::A && x_alpha {
+                let sw = CHAN[BYTE_MAP[o as usize][i]];
+                *slot = if (sw == vk::ComponentSwizzle::A && x_alpha) || (xa && i == 3) {
                     vk::ComponentSwizzle::ONE
                 } else {
                     sw
@@ -2191,7 +2200,7 @@ impl SurfPool {
         req: DownsampleReq,
         retire: &mut RetireQueue,
     ) -> vk::Image {
-        let DownsampleReq { owner_id, level, layer, width: w, height: h } = req;
+        let DownsampleReq { owner_id, level, layer, width: w, height: h, exact } = req;
         // Resolve view -> owner so source extents use the owner's dimensions.
         let (eff_owner_id, eff_level, eff_layer) = match self.surfs.get(&owner_id) {
             Some(s) if s.desc.parent != 0 => {
@@ -2233,14 +2242,17 @@ impl SurfPool {
         // SAFETY: `dev.instance()` and `dev.physical()` are valid handles.
         let fp =
             unsafe { dev.instance().get_physical_device_format_properties(dev.physical(), fmt) };
-        let filter = if fp
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        let filter = if !exact
+            && fp
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
         {
             vk::Filter::LINEAR
         } else {
             vk::Filter::NEAREST
         };
+        let cx = u32::from(exact && (sw / w.max(1)).is_multiple_of(2));
+        let cy = u32::from(exact && (sh / h.max(1)).is_multiple_of(2));
 
         // SAFETY: `cmd` is recording and `src_img` / `dst` are valid images.
         unsafe {
@@ -2261,7 +2273,7 @@ impl SurfPool {
                     layer_count: 1,
                 })
                 .src_offsets([
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D { x: cx as i32, y: cy as i32, z: 0 },
                     vk::Offset3D { x: sw as i32, y: sh as i32, z: 1 },
                 ])
                 .dst_subresource(vk::ImageSubresourceLayers {
@@ -2474,6 +2486,16 @@ impl SurfPool {
 
         let k = src_scale;
         let kd = dst_scale;
+        if k != kd && !src_aspect.contains(vk::ImageAspectFlags::COLOR) {
+            // SAFETY: `dev.instance()` and `dev.physical()` are valid handles.
+            let fp = unsafe {
+                dev.instance().get_physical_device_format_properties(dev.physical(), src_fmt)
+            };
+            let need = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST;
+            if !fp.optimal_tiling_features.contains(need) {
+                return false;
+            }
+        }
         let s_guest_w = (sw as i32) / k;
         let s_guest_h = (sh as i32) / k;
         let d_guest_w = (dw as i32) / kd;
@@ -2570,6 +2592,78 @@ impl SurfPool {
         true
     }
 
+    /// Computes clipped scaled `VkImageBlit2` regions for a blended 2D copy
+    /// (`HleCmdCopy.mix != 0`) between color surfaces `c.src` and `c.dst`.
+    #[must_use]
+    pub fn copy_mix_regions(
+        &self,
+        c: &crate::hle::cmd::HleCmdCopy,
+    ) -> Vec<vk::ImageBlit2<'static>> {
+        let (Some(s), Some(d)) = (self.surfs.get(&c.src), self.surfs.get(&c.dst)) else {
+            return Vec::new();
+        };
+        if s.image == vk::Image::null()
+            || d.image == vk::Image::null()
+            || s.image == d.image
+            || !s.aspect.contains(vk::ImageAspectFlags::COLOR)
+            || !d.aspect.contains(vk::ImageAspectFlags::COLOR)
+        {
+            return Vec::new();
+        }
+        let so_layout = if s.desc.parent != 0 {
+            self.surfs.get(&s.desc.parent).map_or(vk::ImageLayout::UNDEFINED, |o| o.layout)
+        } else {
+            s.layout
+        };
+        if so_layout == vk::ImageLayout::UNDEFINED {
+            return Vec::new();
+        }
+        let k = s.scale.max(1) as i32;
+        let kd = d.scale.max(1) as i32;
+        let s_gw = (s.scaled_w as i32) / k;
+        let s_gh = (s.scaled_h as i32) / k;
+        let d_gw = (d.scaled_w as i32) / kd;
+        let d_gh = (d.scaled_h as i32) / kd;
+        let ss = vk::ImageSubresourceLayers {
+            aspect_mask: s.aspect,
+            mip_level: if s.desc.parent != 0 { u32::from(s.desc.level) } else { 0 },
+            base_array_layer: if s.desc.parent != 0 { u32::from(s.desc.face) } else { 0 },
+            layer_count: 1,
+        };
+        let ds = vk::ImageSubresourceLayers {
+            aspect_mask: d.aspect,
+            mip_level: if d.desc.parent != 0 { u32::from(d.desc.level) } else { c.dst_level },
+            base_array_layer: if d.desc.parent != 0 { u32::from(d.desc.face) } else { 0 },
+            layer_count: 1,
+        };
+        let count = (c.nrects as usize).min(c.rect.len());
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let r = c.rect[i];
+            let dx = c.x[i];
+            let dy = c.y[i];
+            let w = (r.x2.min(s_gw) - r.x1).min(d_gw - dx);
+            let h = (r.y2.min(s_gh) - r.y1).min(d_gh - dy);
+            if r.x1 < 0 || r.y1 < 0 || dx < 0 || dy < 0 || w <= 0 || h <= 0 {
+                continue;
+            }
+            out.push(
+                vk::ImageBlit2::default()
+                    .src_subresource(ss)
+                    .src_offsets([
+                        vk::Offset3D { x: r.x1 * k, y: r.y1 * k, z: 0 },
+                        vk::Offset3D { x: (r.x1 + w) * k, y: (r.y1 + h) * k, z: 1 },
+                    ])
+                    .dst_subresource(ds)
+                    .dst_offsets([
+                        vk::Offset3D { x: dx * kd, y: dy * kd, z: 0 },
+                        vk::Offset3D { x: (dx + w) * kd, y: (dy + h) * kd, z: 1 },
+                    ]),
+            );
+        }
+        out
+    }
+
     /// Blits the full extent of surface `src_id` onto mip `dst_level` of
     /// surface `dst_id` (filtered resolve copy).
     ///
@@ -2590,6 +2684,7 @@ impl SurfPool {
             dst: dst_id,
             resolve: 1,
             dst_level,
+            mix: 0,
             nrects: 0,
             rect: [crate::hle::cmd::HleRect::default(); crate::hle::cmd::HLE_CMD_MAX_RECTS],
             x: [0; crate::hle::cmd::HLE_CMD_MAX_RECTS],
@@ -2908,6 +3003,7 @@ fn make_surf_entry(desc: &SurfDesc, caps: &GpuCaps, scale: u32) -> VkSurf {
         layout: vk::ImageLayout::UNDEFINED,
         general,
         local_read: false,
+        zin: false,
         dirty: 0,
         rendered_levels: 0,
         sview_levels: 0,

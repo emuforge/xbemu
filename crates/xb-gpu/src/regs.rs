@@ -47,6 +47,8 @@ pub mod reg {
     pub const PTIMER_TIME_1: u32 = 0x00_9410;
     /// PTIMER alarm: compared with the time's low word.
     pub const PTIMER_ALARM_0: u32 = 0x00_9420;
+    /// Memory partition configuration (pbkit expects 3 at boot).
+    pub const PFB_CFG0: u32 = 0x10_0200;
     /// Installed memory size in bytes.
     pub const PFB_CSTATUS: u32 = 0x10_020C;
     /// Write-combine flush state; reads as 0.
@@ -70,6 +72,8 @@ pub mod reg {
     pub const PCRTC_START: u32 = 0x60_0800;
     /// PCRTC: current scanline.
     pub const PCRTC_RASTER: u32 = 0x60_0808;
+    /// PRAMDAC core clock PLL coefficients (pbkit expects 233.33 MHz).
+    pub const PRAMDAC_NVPLL_COEFF: u32 = 0x68_0500;
     /// DAC palette: index of the entry to write (a byte register).
     pub const PRMDIO_WRITE_INDEX: u32 = 0x68_13C8;
     /// DAC palette: R, G, B bytes of the entry, auto-incrementing.

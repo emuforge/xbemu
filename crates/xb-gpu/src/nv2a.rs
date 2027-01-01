@@ -220,6 +220,10 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
     fn power_on(regs: &RegFile, ram_size: u32) {
         regs.store(reg::PMC_BOOT_0, 0x02A0_00A1);
         regs.store(reg::PFB_CSTATUS, ram_size);
+        // Boot defaults expected by homebrew that programs NV2A directly
+        // (nxdk/pbkit checks both memory partitions and the 233.33 MHz PLL).
+        regs.store(reg::PFB_CFG0, 3);
+        regs.store(reg::PRAMDAC_NVPLL_COEFF, 0x0001_1C01);
     }
 
     /// The console restarts: `stop` ends the decoder, with the vertical
@@ -826,14 +830,15 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
         self.last_vblank_ns.store(due, Ordering::Release);
         self.regs.fetch_or(reg::PCRTC_INTR_0, reg::PCRTC_VBLANK);
         self.vblanks.fetch_add(1, Ordering::Relaxed);
-        self.update_irq();
         {
             let _not_restarting = lock(&self.decoder_mu);
             if self.pb_mode() {
-                // The scanout shows the memory, flipped or not.
+                // Run the decoder's vblank scanout/overlay update before
+                // raising the vblank IRQ (Far Cry Instincts).
                 self.decoder.vblank();
             }
         }
+        self.update_irq();
         let step = if due > prev { due - prev } else { self.frame_ns.load(Ordering::Relaxed) };
         self.late_skip(due, step)
     }
@@ -1073,6 +1078,8 @@ pub(crate) mod tests {
         let r = rig();
         assert_eq!(r.nv.mmio_read(reg::PMC_BOOT_0, 4), 0x02A0_00A1);
         assert_eq!(r.nv.mmio_read(reg::PFB_CSTATUS, 4), 64 << 20);
+        assert_eq!(r.nv.mmio_read(reg::PFB_CFG0, 4), 3);
+        assert_eq!(r.nv.mmio_read(reg::PRAMDAC_NVPLL_COEFF, 4), 0x0001_1C01);
         assert_eq!(r.nv.mmio_read(reg::PMC_INTR_0, 4), 0);
     }
 
@@ -1415,7 +1422,7 @@ pub(crate) mod tests {
         r.nv.state(&mut io);
         assert_eq!(
             io.shape_hash(),
-            0xE064_155F_BEEF_2521,
+            0xFD3F_9DD8_9A8F_1EF9,
             "the saved layout changed. Older states would be misread: give the section a new version, \
              read the old one where it differs, then record {:#018x} here",
             io.shape_hash()

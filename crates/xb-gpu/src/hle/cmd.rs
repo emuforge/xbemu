@@ -23,6 +23,15 @@ pub const HLE_CMD_MAX_SURF: usize = 6;
 /// Maximum number of rectangles carried in clear, copy, and upload commands.
 pub const HLE_CMD_MAX_RECTS: usize = 8;
 
+/// Maximum number of exclusive window clip rectangles in [`HleCmdViewport`].
+pub const HLE_XCLIP_MAX: usize = 8;
+
+/// Beta weight mask in [`HleCmdCopy::mix`] for 2D `BLEND_AND` blits (`0..=255`).
+pub const HLE_MIX_BETA: u32 = 0xFF;
+
+/// Flag in [`HleCmdCopy::mix`] multiplying beta by source pixel alpha.
+pub const HLE_MIX_ALPHA: u32 = 0x100;
+
 /// `resolve` value in [`HleCmdCopy`] selecting a whole-surface raw byte copy
 /// between format-twinned linear surfaces at guest resolution.
 pub const HLE_COPY_BYTES: u32 = 2;
@@ -78,6 +87,30 @@ pub const HLE_DRAW_ORD_A8: u32 = 1;
 /// `tex_ord` code for `AL8` (byte replicated to all four channels) over an
 /// 8-bit target.
 pub const HLE_DRAW_ORD_AL8: u32 = 2;
+
+/// Bit in [`HleCmdDraw::tex_ord`] indicating stage `s` has no alpha channel
+/// over an `A8R8G8B8` target (sampled alpha reads as `1.0`).
+#[inline]
+#[must_use]
+pub const fn hle_draw_ord_xa(stage: usize) -> u32 {
+    1u32 << (8 + stage)
+}
+
+/// Bit in [`HleCmdDraw::taps`] indicating stage `s` is a quad's sole tap of a
+/// colour target.
+#[inline]
+#[must_use]
+pub const fn hle_draw_tap1(stage: usize) -> u32 {
+    16u32 << stage
+}
+
+/// Bit in [`HleCmdDraw::taps`] indicating stage `s` reads a colour target with
+/// the NV2A Gaussian convolution filter.
+#[inline]
+#[must_use]
+pub const fn hle_draw_soft(stage: usize) -> u32 {
+    256u32 << stage
+}
 
 /// Total `u32` words in the serialized view of [`HleCmdState`].
 pub const HLE_STATE_WORDS: usize = HLE_RS_COUNT + HLE_TSS_STAGES * HLE_TSS_COUNT + 16 + 7;
@@ -260,6 +293,14 @@ pub struct HleCmdViewport {
     pub cx2: i32,
     /// Clip bottom Y.
     pub cy2: i32,
+    /// Nonzero when rendering is clipped outside exclusive window clip rects.
+    pub xclip: u32,
+    /// Number of valid keep-rectangles in [`Self::xr`] (`0` with `xclip != 0`
+    /// discards all pixels).
+    pub xn: u32,
+    /// Keep-rectangles `[x1, y1, x2, y2)` in render-target pixels outside the
+    /// exclusive window clip regions.
+    pub xr: [[i32; 4]; HLE_XCLIP_MAX],
 }
 
 /// Render-target clear payload.
@@ -292,6 +333,9 @@ pub struct HleCmdCopy {
     pub resolve: u32,
     /// Destination mipmap level when `dst` owns multiple levels.
     pub dst_level: u32,
+    /// `0` for plain copy, or [`HLE_MIX_BETA`] / [`HLE_MIX_ALPHA`] for 2D
+    /// `BLEND_AND` colour blending into the destination.
+    pub mix: u32,
     /// Number of valid rectangles in [`Self::rect`].
     pub nrects: u32,
     /// Source rectangles in pixels.
@@ -386,6 +430,9 @@ pub struct HleCmdReadback {
     pub need_pa: u32,
     /// Byte length of the required subrange when `keep_hot != 0` (`0` = none).
     pub need_len: u32,
+    /// Nonzero for CPU readbacks requiring exact nearest texel sampling at
+    /// render scales above 1x.
+    pub exact: u32,
 }
 
 /// Full GPU draw state (render states, texture-stage states, fixed-function
@@ -635,8 +682,11 @@ pub struct HleCmdDraw {
     pub tex_unset: u32,
     /// Bit `s`: stage `s` uses linear (texel-coordinate) addressing.
     pub tex_lin: u32,
+    /// Bit `s`: linear `D24S8` stage aliasing a 32-bit colour target's memory
+    /// (depth stored in bytes A, R, G from high to low and stencil in B).
+    pub tex_zcol: u32,
     /// Two bits per stage (`2*s..2*s+2`): byte-order / 8-bit channel swizzle
-    /// (`HLE_DRAW_ORD_*`).
+    /// (`HLE_DRAW_ORD_*`); bit `8 + s` is [`hle_draw_ord_xa`].
     pub tex_ord: u32,
     /// Linear stage `IMAGE_RECT` dimensions (`width << 16 | height`), `0` if
     /// unused.
@@ -650,6 +700,10 @@ pub struct HleCmdDraw {
     /// Constant vertex depth in `0..=1` for `MinZ == MaxZ` viewports (`< 0` =
     /// none).
     pub zconst: f32,
+    /// Per-draw depth clip minimum in `0..=1` (`SET_CLIP_MIN`, `0.0` = full).
+    pub zmin: f32,
+    /// Per-draw depth clip maximum in `0..=1` (`SET_CLIP_MAX`, `1.0` = full).
+    pub zmax: f32,
     /// Bit `i`: binding `i` is read in place from guest RAM; bit 31 is
     /// [`HLE_DRAW_GUEST_FVF`].
     pub guest_vb: u32,
@@ -677,14 +731,31 @@ pub struct HleCmdDraw {
     pub fog_carry_on: u32,
     /// Last 6 carried fog values indexed by `vertex_index % 6` (`NaN` = unset).
     pub fog_carry: [f32; 6],
-    /// Nonzero for perspective-free 2D draws (console-pixel snapping above 1x).
+    /// Nonzero for perspective-free 2D draws (`1` in front of scene, `2` at a
+    /// depth without a depth test; console-pixel snapping above 1x).
     pub flat2d: u32,
+    /// Nonzero when all vertices share a single `w` (no perspective; depths
+    /// reach the buffer directly).
+    pub one_w: u32,
+    /// Nonzero when an antialiased draw aligns sample positions with a shared
+    /// non-AA depth buffer or depth-only pass.
+    pub aa_corner: u32,
     /// Bit `s`: stage `s` is one of a multi-tap filter's taps reading a colour
-    /// target.
+    /// target; [`hle_draw_tap1`] and [`hle_draw_soft`] mark single-tap and
+    /// Gaussian-blur stages.
     pub taps: u32,
+    /// Bit `s`: stage `s` wraps along X while sampling only within `[0, 1]`
+    /// (clamped at edges); bit `4 + s`: same along Y.
+    pub tex_edge: u32,
+    /// Point size register (`SET_POINT_SIZE`, in `1/8` pixels) used for point
+    /// lists when a vertex program does not write `oPts` (`0` = 1 pixel).
+    pub psize: u32,
     /// Non-zero when the color target is bound as `X8R8G8B8` over an `A8R8G8B8`
     /// image (alpha blended as `1.0` and target alpha writes masked off).
     pub rt_xa: u32,
+    /// Guest address of the draw's vertex positions (`0` = inline/unknown) so
+    /// multi-pass draws over the same mesh can be correlated.
+    pub mesh: u32,
 }
 
 impl Default for HleCmdDraw {
@@ -701,12 +772,15 @@ impl Default for HleCmdDraw {
             tex: [0; HLE_TSS_STAGES],
             tex_unset: 0,
             tex_lin: 0,
+            tex_zcol: 0,
             tex_ord: 0,
             tex_rect: [0; HLE_TSS_STAGES],
             vsh: 0,
             consts_off: 0,
             zscale: 0.0,
             zconst: -1.0,
+            zmin: 0.0,
+            zmax: 1.0,
             guest_vb: 0,
             nbind: 0,
             bind_off: [0; HLE_DRAW_MAX_BIND],
@@ -720,8 +794,13 @@ impl Default for HleCmdDraw {
             fog_carry_on: 0,
             fog_carry: [f32::NAN; 6],
             flat2d: 0,
+            one_w: 0,
+            aa_corner: 0,
             taps: 0,
+            tex_edge: 0,
+            psize: 0,
             rt_xa: 0,
+            mesh: 0,
         }
     }
 }
@@ -818,6 +897,8 @@ pub struct HleCmdZWrite {
     pub dst: u32,
     /// Source 32-bit colour surface object ID.
     pub src: u32,
+    /// Nonzero to copy only the low byte into stencil while preserving depth.
+    pub stencil: u32,
 }
 
 /// Typed command sent from the decoder front end to the render back end.

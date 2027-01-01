@@ -22,8 +22,8 @@ use ash::vk;
 
 use crate::hle::cmd::{
     HLE_DRAW_ATTRS, HLE_DRAW_GUEST_FVF, HLE_DRAW_LIT_DATA, HLE_DRAW_MAX_BIND, HLE_DRAW_NO_UBO,
-    HLE_TSS_STAGES, HleCmdDraw, HleCmdDrawMore, HleCmdState, HleCmdStatePart, HleCmdViewport,
-    HleCmdVsh,
+    HLE_TSS_STAGES, HLE_XCLIP_MAX, HleCmdDraw, HleCmdDrawMore, HleCmdState, HleCmdStatePart,
+    HleCmdViewport, HleCmdVsh, hle_draw_ord_xa, hle_draw_soft, hle_draw_tap1,
 };
 use crate::hle::hash::{FastHashMap, FastHashSet};
 use crate::hle::ring::ArenaReader;
@@ -31,38 +31,42 @@ use crate::pb::kelvin::{
     PS_C0, PS_C1, PS_FINAL_C0, PS_FINAL_C1, RS_ALPHABLENDENABLE, RS_ALPHAFUNC, RS_ALPHAREF,
     RS_ALPHATESTENABLE, RS_BLENDCOLOR, RS_BLENDOP, RS_COLORWRITEENABLE, RS_CULLMODE, RS_DESTBLEND,
     RS_DITHERENABLE, RS_FOGCOLOR, RS_FOGDENSITY, RS_FOGENABLE, RS_FOGEND, RS_FOGSTART,
-    RS_FOGTABLEMODE, RS_FRONTFACE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_NV_LINEWIDTH,
-    RS_POINTSPRITEENABLE, RS_SHADEMODE, RS_SHADOWFUNC, RS_SOLIDOFFSETENABLE, RS_SRCBLEND,
-    RS_STENCILENABLE, RS_STENCILFAIL, RS_STENCILFUNC, RS_STENCILMASK, RS_STENCILPASS,
-    RS_STENCILREF, RS_STENCILWRITEMASK, RS_STENCILZFAIL, RS_ZENABLE, RS_ZFUNC, RS_ZOFFSET,
-    RS_ZSLOPESCALE, RS_ZWRITEENABLE, TSS_ADDRESSU, TSS_ADDRESSV, TSS_ADDRESSW, TSS_ALPHAKILL,
-    TSS_BORDERCOLOR, TSS_BUMPENVMAT00, TSS_COLORKEYCOLOR, TSS_COLORKEYOP, TSS_COLORSIGN,
-    TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MAXMIPLEVEL, TSS_MINFILTER, TSS_MIPFILTER,
-    TSS_MIPMAPLODBIAS,
+    RS_FOGTABLEMODE, RS_FRONTFACE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_NV_LINEWIDTH, RS_NV_LOGICOP,
+    RS_NV_YUV, RS_POINTSPRITEENABLE, RS_SHADEMODE, RS_SHADOWFUNC, RS_SOLIDOFFSETENABLE,
+    RS_SRCBLEND, RS_STENCILENABLE, RS_STENCILFAIL, RS_STENCILFUNC, RS_STENCILMASK, RS_STENCILPASS,
+    RS_STENCILREF, RS_STENCILWRITEMASK, RS_STENCILZFAIL, RS_TWOSIDEDLIGHTING, RS_ZENABLE, RS_ZFUNC,
+    RS_ZOFFSET, RS_ZSLOPESCALE, RS_ZWRITEENABLE, TSS_ADDRESSU, TSS_ADDRESSV, TSS_ADDRESSW,
+    TSS_ALPHAKILL, TSS_BORDERCOLOR, TSS_BUMPENVMAT00, TSS_COLORKEYCOLOR, TSS_COLORKEYOP,
+    TSS_COLORSIGN, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MAXMIPLEVEL, TSS_MINFILTER, TSS_MIPFILTER,
+    TSS_MIPMAPLODBIAS, TSS_NV_CYLWRAP,
 };
 use crate::pb::kvfmt::blend_factor_forced_alpha;
 use crate::shader::ff::{
     FF_LIGHTS, FF_SPRITE_STAGE, FF_STAGES, FFU_COUNT, FOG_SRC_OFF, FOG_SRC_PLANAR, FOG_SRC_RADIAL,
     FOG_SRC_SPEC_ALPHA, FVF_DIFFUSE, FVF_NORMAL, FVF_POSITION_MASK, FVF_PSIZE, FVF_SPECULAR,
     FVF_TEXCOUNT_MASK, FVF_TEXCOUNT_SHIFT, FVF_XYZRHW, FfPsKey, FfVsKey, TCI_SPHEREMAP, ff_gen_fs,
-    ff_gen_vs, ffhw_gen_vs, ffhw_is, fvf_tex_size,
+    ff_gen_vs, ffhw_gen_vs_pts, ffhw_is, fvf_tex_size,
 };
 use crate::shader::psh::{
-    PSH_RECT, PSH_RECT4, PSH_ZCUT, PST_BRDF, PST_BUMPENVMAP, PST_BUMPENVMAP_LUM, PST_CLIPPLANE,
-    PST_CUBEMAP, PST_DOT_RFLCT_DIFF, PST_DOT_RFLCT_SPEC, PST_DOT_RFLCT_SPEC_CONST, PST_DOT_ST,
-    PST_DOT_STR_3D, PST_DOT_STR_CUBE, PST_DOT_ZW, PST_DOTPRODUCT, PST_DPNDNT_AR, PST_DPNDNT_GB,
-    PST_NONE, PST_PASSTHRU, PST_PROJECT2D, PST_PROJECT3D, PshKey, psh_ckey_bits, psh_gen_fs,
+    PSH_CONV, PSH_CYLWRAP, PSH_RECT, PSH_RECT4, PSH_ZCUT, PST_BRDF, PST_BUMPENVMAP,
+    PST_BUMPENVMAP_LUM, PST_CLIPPLANE, PST_CUBEMAP, PST_DOT_RFLCT_DIFF, PST_DOT_RFLCT_SPEC,
+    PST_DOT_RFLCT_SPEC_CONST, PST_DOT_ST, PST_DOT_STR_3D, PST_DOT_STR_CUBE, PST_DOT_ZW,
+    PST_DOTPRODUCT, PST_DPNDNT_AR, PST_DPNDNT_GB, PST_NONE, PST_PASSTHRU, PST_PROJECT2D,
+    PST_PROJECT3D, PshKey, psh_2d_mix, psh_border_bit, psh_ckey_bits, psh_gen_fs, psh_tex_used,
     psh_tkind_bit,
 };
 use crate::shader::uber::{
-    UBER_BYTES, UberCfg, UberFsCfg, UberVsCfg, uber_ff_ok, uber_fs_depth, uber_fs_full,
-    uber_gen_fs, uber_gen_vs, uber_ps_ok, uber_vs_ok,
+    UBER_BYTES, UBER_FULL, UBER_NONE, UberCfg, UberVsCfg, uber_ff_ok, uber_fs_depth, uber_fs_form,
+    uber_gen_fs_empty, uber_gen_fs_with_form, uber_gen_vs, uber_ps_drops, uber_ps_ok, uber_vs_ok,
 };
-use crate::shader::vsh::{VSH_CONSTANTS, VSH_CUR_REGS, VshKey, vsh_fog_table, vsh_gen_vs};
+use crate::shader::vsh::{
+    VSH_CONSTANTS, VSH_CUR_REGS, VshKey, vsh_fog_table, vsh_gen_vs_pts, vsh_writes_back,
+};
 use crate::shader::{
-    DITHER_GLSL, FB_ZEQ16, FB_ZEQ24, FLAT2D_FLAG, HleShaderStage, PUSH_CONSTANTS_SIZE,
-    PushConstants, TEXEL_EDGE_FLAG, VAT_CMP, VAT_F, VAT_S1, VAT_S32K, VAT_UB_D3D, VAT_UB_OGL,
-    vat_count, vat_type,
+    AA_X2_FLAG, AA_Y2_FLAG, DITHER_GLSL, FB_ZEQ16, FB_ZEQ24, FLAT2D_FLAG, HleShaderStage, LODB_MAX,
+    LODB_SHIFT, PUSH_CONSTANTS_SIZE, PushConstants, TEX_CONV_MASK, TEX_CONV_SHIFT, TEX_NEAREST,
+    TEXEL_EDGE_FLAG, VAT_CMP, VAT_F, VAT_S1, VAT_S32K, VAT_UB_D3D, VAT_UB_OGL, WCUT_F16, WCUT_F24,
+    WCUT_INT, WCUT_NONE, vat_count, vat_type,
 };
 use crate::vk::batch::{BatchStats, StripBatcher};
 use crate::vk::compat::CompatRender;
@@ -73,7 +77,7 @@ use crate::vk::pcache::{GlslCompiler, PipelineCache, PipelineRecipe, xxh64};
 use crate::vk::pipeasync::{PipeAsync, PipeJob};
 use crate::vk::quirks::{FRAMES_IN_FLIGHT, GpuCaps, GpuQuirks, MAX_IMAGES, MAX_SAMPLERS};
 use crate::vk::retire::RetireQueue;
-use crate::vk::surf::{ImageSubRange, SurfPool, VkSurf, cmd_transition_subrange};
+use crate::vk::surf::{ImageSubRange, SURF_ORD_XA, SurfPool, VkSurf, cmd_transition_subrange};
 use crate::vk::zread::{BoxDownReq, ZReadEnv, ZReadPass};
 
 /// Number of texture slots per stage in fixed-slot (non-bindless) mode.
@@ -95,7 +99,7 @@ const FIXED_MAX_POOLS: usize = 16;
 const SNAP_MAX: usize = 8;
 
 /// Maximum cached guest-resolution multi-tap downsample copies.
-const GCOPY_MAX: usize = 4;
+const GCOPY_MAX: usize = 8;
 
 /// Per-frame transient arena copy staging size (32 MiB per frame in flight).
 const STAGE_BUF_SLOT_BYTES: u64 = 32 << 20;
@@ -154,8 +158,10 @@ pub struct SamplerKey {
     pub d16: bool,
     /// Game-requested anisotropy when `min_filter == 3`, else `0`.
     pub own_aniso: u8,
-    /// Active forced host anisotropy (`1..=16`).
+    /// Active forced host anisotropy (`0` when suppressed on vector stages, else `1..=16`).
     pub forced_aniso: u8,
+    /// `true` when paired with a white-border twin sampler (`caps.border_two`).
+    pub border_two: bool,
 }
 
 impl Default for SamplerKey {
@@ -174,6 +180,7 @@ impl Default for SamplerKey {
             d16: false,
             own_aniso: 0,
             forced_aniso: 1,
+            border_two: false,
         }
     }
 }
@@ -256,6 +263,10 @@ pub struct PipeKey {
     pub imm: bool,
     /// Unlit FVF current-diffuse binding 1 flag (false when `caps.vids`).
     pub cur_diffuse: bool,
+    /// Hardware color logic op (`0x1500..=0x150F` when `!blend_enable`, else `0`).
+    pub logic_op: u16,
+    /// Default point size in 1/8 pixels for point primitives (`0..=511`).
+    pub psize: u16,
 }
 
 impl Default for PipeKey {
@@ -297,17 +308,18 @@ impl Default for PipeKey {
             fvf_stride: 0,
             imm: false,
             cur_diffuse: false,
+            logic_op: 0,
+            psize: 0,
         }
     }
 }
 
 impl PipeKey {
     /// Serializes this pipeline key deterministically for disk recipes and
-    /// background worker threads.
-    #[must_use]
-    /// Serializes this pipeline key into a fixed stack buffer without heap
+    /// background worker threads into a fixed stack buffer without heap
     /// allocation and returns the written prefix.
-    pub fn serialize_into<'a>(&self, buf: &'a mut [u8; 640]) -> &'a [u8] {
+    #[must_use]
+    pub fn serialize_into<'a>(&self, buf: &'a mut [u8; 704]) -> &'a [u8] {
         struct Writer<'b> {
             buf: &'b mut [u8],
             pos: usize,
@@ -430,6 +442,8 @@ impl PipeKey {
         w.u8(self.psh_key.sblend);
         w.u8(self.psh_key.two_d);
         w.u8(self.psh_key.dither);
+        w.u8(self.psh_key.shadow_col);
+        w.u8(self.psh_key.two_side);
 
         // Fixed pipeline state & attachments
         w.slice(&(self.color_fmt.as_raw() as u32).to_le_bytes());
@@ -459,6 +473,8 @@ impl PipeKey {
         w.slice(&self.fvf_stride.to_le_bytes());
         w.u8(u8::from(self.imm));
         w.u8(u8::from(self.cur_diffuse));
+        w.slice(&self.logic_op.to_le_bytes());
+        w.slice(&self.psize.to_le_bytes());
         for &a in &self.vattr {
             w.slice(&a.to_le_bytes());
         }
@@ -472,7 +488,7 @@ impl PipeKey {
     /// Serializes this pipeline key to a canonical little-endian byte vector.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = [0u8; 640];
+        let mut buf = [0u8; 704];
         self.serialize_into(&mut buf).to_vec()
     }
 
@@ -592,6 +608,8 @@ impl PipeKey {
         k.psh_key.sblend = cur.u8()?;
         k.psh_key.two_d = cur.u8()?;
         k.psh_key.dither = cur.u8()?;
+        k.psh_key.shadow_col = cur.u8()?;
+        k.psh_key.two_side = cur.u8()?;
 
         k.color_fmt = vk::Format::from_raw(cur.u32()? as i32);
         k.depth_fmt = vk::Format::from_raw(cur.u32()? as i32);
@@ -620,6 +638,8 @@ impl PipeKey {
         k.fvf_stride = cur.u16()?;
         k.imm = cur.bool()?;
         k.cur_diffuse = cur.bool()?;
+        k.logic_op = cur.u16()?;
+        k.psize = cur.u16()?;
         for a in &mut k.vattr {
             *a = cur.u32()?;
         }
@@ -776,6 +796,30 @@ fn dither_text(src: &str, mode: u8) -> Option<String> {
     Some(out)
 }
 
+/// Appends cylinder-wrap varying outputs (`vCyl0..3` at locations 24..27) to a
+/// generated vertex shader by renaming its `main()` to `xbmn()`.
+fn cylwrap_text(vs_src: &str, input_tex: u32) -> Option<String> {
+    use std::fmt::Write as _;
+    let pos = vs_src.find("void main()")?;
+    let mut out = String::with_capacity(vs_src.len() + 512);
+    out.push_str(&vs_src[..pos]);
+    out.push_str("void xbmn()");
+    out.push_str(&vs_src[pos + "void main()".len()..]);
+    for s in 0..4u32 {
+        if ((input_tex >> (22 + 2 * s)) & 3) != 0 {
+            let _ = writeln!(out, "layout(location = {}) out vec4 vCyl{s};", 24 + s);
+        }
+    }
+    out.push_str("void main() {\n  xbmn();\n");
+    for s in 0..4u32 {
+        if ((input_tex >> (22 + 2 * s)) & 3) != 0 {
+            let _ = writeln!(out, "  vCyl{s} = vec4(fract(vTex{s}.xy), fract(vTex{s}.xy + 0.5));");
+        }
+    }
+    out.push_str("}\n");
+    Some(out)
+}
+
 /// Converts a command primitive topology to `(vk::PrimitiveTopology,
 /// expand_fan_to_list)`.
 ///
@@ -921,7 +965,7 @@ impl DrawPipeBuilder {
 
         // Set 0: bindless or fixed-slot textures & samplers.
         let (tex_cnt, smp_cnt) = if caps.bindless {
-            (MAX_IMAGES, MAX_SAMPLERS)
+            (MAX_IMAGES, if caps.border_two { 2 * MAX_SAMPLERS } else { MAX_SAMPLERS })
         } else {
             (FIXED_TEX_SLOTS, FIXED_SMP_SLOTS)
         };
@@ -1333,12 +1377,19 @@ impl DrawPipeBuilder {
         let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
 
         // Generate vertex and fragment GLSL source.
-        let vs_src = if key.use_vsh {
+        let pts = if key.topology == vk::PrimitiveTopology::POINT_LIST {
+            i32::from(key.psize)
+        } else if key.fill_mode == 2 {
+            0
+        } else {
+            -1
+        };
+        let mut vs_src = if key.use_vsh {
             let slots: Vec<[u32; 4]> = vsh_tokens.as_chunks::<4>().0.to_vec();
             let generated = if ffhw_is(&slots) {
-                ffhw_gen_vs(&slots, &key.vsh_key, opts)
+                ffhw_gen_vs_pts(&slots, &key.vsh_key, pts >= 0, opts)
             } else {
-                vsh_gen_vs(&slots, &key.vsh_key, opts)
+                vsh_gen_vs_pts(&slots, &key.vsh_key, pts, opts)
             };
             match generated {
                 Some(src) => src,
@@ -1353,11 +1404,25 @@ impl DrawPipeBuilder {
         } else {
             ff_gen_fs(&key.ff_ps, opts)
         };
+        if key.use_psh && (key.psh_key.input_tex & PSH_CYLWRAP) != 0 {
+            let Some(wrapped) = cylwrap_text(&vs_src, key.psh_key.input_tex) else {
+                return (PipeBuildResult::Failed, vk::Pipeline::null());
+            };
+            vs_src = wrapped;
+        }
         if key.psh_key.dither != 0 {
             let Some(dithered) = dither_text(&fs_src, key.psh_key.dither) else {
                 return (PipeBuildResult::Failed, vk::Pipeline::null());
             };
             fs_src = dithered;
+        }
+        // Draws writing no color and neither discarding nor writing fragment
+        // depth use an empty fragment shader (avoids Intel color-mask-0 leaks).
+        if (key.color_write_mask == 0 || key.color_fmt == vk::Format::UNDEFINED)
+            && !fs_src.contains("discard")
+            && !fs_src.contains("gl_FragDepth")
+        {
+            fs_src = "#version 450\nvoid main() {}\n".to_owned();
         }
 
         self.compile_and_create_pipeline(CompilePipeArgs {
@@ -1383,7 +1448,7 @@ impl DrawPipeBuilder {
         key: &PipeKey,
         fixed_function_vs: bool,
         fs_depth: u32,
-        fs_full: bool,
+        fs_form: u32,
     ) -> vk::Pipeline {
         let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
         let vs_src = uber_gen_vs(&UberVsCfg {
@@ -1391,12 +1456,11 @@ impl DrawPipeBuilder {
             fixed_function: fixed_function_vs,
             opts,
         });
-        let fs_src = uber_gen_fs(&UberFsCfg {
-            set: self.uber_set_index,
-            depth: fs_depth,
-            full: fs_full,
-            opts,
-        });
+        let fs_src = if fs_form == UBER_NONE {
+            uber_gen_fs_empty(opts)
+        } else {
+            uber_gen_fs_with_form(self.uber_set_index, fs_depth, fs_form, opts)
+        };
         let key_hash = key.key_hash() ^ 0x5542_4552;
         let (_, pipe) = self.compile_and_create_pipeline(CompilePipeArgs {
             compat: env.compat,
@@ -1429,11 +1493,11 @@ impl DrawPipeBuilder {
             let _ = env.pcache.compile_cached(env.compiler, HleShaderStage::Vertex, &src);
         }
         for depth in [0u32, 1u32] {
-            for full in [false, true] {
+            for form in [0u32, UBER_FULL] {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let src = uber_gen_fs(&UberFsCfg { set: self.uber_set_index, depth, full, opts });
+                let src = uber_gen_fs_with_form(self.uber_set_index, depth, form, opts);
                 let _ = env.pcache.compile_cached(env.compiler, HleShaderStage::Fragment, &src);
             }
         }
@@ -1443,7 +1507,7 @@ impl DrawPipeBuilder {
         if !gpl.is_enabled() || !self.dev.caps().dyn_render {
             return;
         }
-        // Build the 4 VS (fixed_fn x zclamp) and 4 FS (depth x full) GPL shader
+        // Build the 4 VS (fixed_fn x zclamp) and 4 FS (depth x form) GPL shader
         // libraries once in the background, destroying the temporary dummy
         // linked pipelines while keeping the cached GPL library parts live.
         let mut dummy = PipeKey {
@@ -1458,19 +1522,19 @@ impl DrawPipeBuilder {
         };
         let d = self.dev.device();
         let variants = [
-            (false, false, 0u32, false),
-            (false, true, 0u32, true),
-            (true, false, 1u32, false),
-            (true, true, 1u32, true),
+            (false, false, 0u32, 0u32),
+            (false, true, 0u32, UBER_FULL),
+            (true, false, 1u32, 0u32),
+            (true, true, 1u32, UBER_FULL),
         ];
-        for (fixed_fn_vs, zclamp, fs_depth, fs_full) in variants {
+        for (fixed_fn_vs, zclamp, fs_depth, fs_form) in variants {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             dummy.use_vsh = !fixed_fn_vs;
             dummy.vsh_key.zclamp = u8::from(zclamp);
             dummy.ff_vs.zclamp = u8::from(zclamp);
-            let p = self.build_uber(env, &dummy, fixed_fn_vs, fs_depth, fs_full);
+            let p = self.build_uber(env, &dummy, fixed_fn_vs, fs_depth, fs_form);
             if p != vk::Pipeline::null() {
                 // SAFETY: Temporary dummy pipeline was never submitted to any
                 // command buffer; its GPL library parts remain cached in `gpl`.
@@ -1621,7 +1685,17 @@ impl DrawPipeBuilder {
                 args.key.color_write_mask,
             )))];
         let color_atts = if args.key.color_fmt != vk::Format::UNDEFINED { &cba[..] } else { &[] };
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(color_atts);
+        let logic_en =
+            !args.key.blend_enable && (args.key.logic_op & !0xFu16) == 0x1500 && caps.logic_op;
+        let logic_op = if logic_en {
+            vk::LogicOp::from_raw(i32::from(args.key.logic_op & 0xF))
+        } else {
+            vk::LogicOp::COPY
+        };
+        let cb = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(logic_en)
+            .logic_op(logic_op)
+            .attachments(color_atts);
 
         let mut dyn_states = vec![
             vk::DynamicState::VIEWPORT,
@@ -1731,6 +1805,8 @@ impl DrawPipeBuilder {
                     args.key.blend_op,
                     args.key.color_write_mask,
                     args.key.has_stencil as u8,
+                    u8::from(logic_en),
+                    (args.key.logic_op & 0xF) as u8,
                 ],
                 (args.key.color_fmt.as_raw() as u64) ^ ((args.key.depth_fmt.as_raw() as u64) << 16),
             );
@@ -2117,7 +2193,7 @@ fn build_fvf_attrs(fvf: u32) -> (Vec<vk::VertexInputAttributeDescription>, u32) 
 struct UberPipeKey {
     fixed_fn_vs: bool,
     fs_depth: u32,
-    fs_full: bool,
+    fs_form: u32,
     color_fmt: vk::Format,
     depth_fmt: vk::Format,
     has_stencil: bool,
@@ -2347,6 +2423,7 @@ struct LastPipeKey {
     has_snap: bool,
     has_zsnap: bool,
     rt_xa: bool,
+    vis_open: bool,
     vsh: u64,
     prim: u32,
     nbind: u32,
@@ -2359,12 +2436,24 @@ struct LastPipeKey {
     tex_unset: u32,
     tex_lin: u32,
     tex_ord: u32,
+    tex_zcol: u32,
+    tex_edge: u32,
     tex_rect: [u32; HLE_TSS_STAGES],
     taps: u32,
+    flat2d: u8,
+    psize: u16,
+    one_w: u8,
+    aa_corner: u8,
     flags: u8,
     ff_lights: u32,
     wscale_bits: u32,
     zscale_bits: u32,
+    zconst_bits: u32,
+    zmin_bits: u32,
+    zmax_bits: u32,
+    border_own_mask: u8,
+    border_cols: [u32; 4],
+    tex_filter_bits: [u32; 4],
 }
 
 struct LastPipeCache {
@@ -2495,10 +2584,10 @@ pub struct DrawEngine {
     white_view_3d: vk::ImageView,
     dummies_ready: bool,
     default_sampler: vk::Sampler,
-    samplers: FastHashMap<SamplerKey, (u32, vk::Sampler, u64)>,
+    samplers: FastHashMap<SamplerKey, (u32, vk::Sampler, vk::Sampler, i32, u64)>,
     smp_clock: u64,
     free_smp_slots: Vec<u32>,
-    retiring_smps: VecDeque<(u64, u32, vk::Sampler)>,
+    retiring_smps: VecDeque<(u64, u32, vk::Sampler, vk::Sampler)>,
     next_sampler_slot: u32,
     tex_slots: FastHashMap<u32, u32>,
     surf_slots: FastHashMap<(u32, u32), SurfSlotEntry>,
@@ -2506,6 +2595,7 @@ pub struct DrawEngine {
     retiring_tex_slots: VecDeque<(u64, u32)>,
     next_tex_slot: u32,
     vsh_progs: FastHashMap<u64, Vec<[u32; 4]>>,
+    vsh_back: FastHashMap<u64, bool>,
     pipelines: FastHashMap<u64, vk::Pipeline>,
     uber_pipelines: FastHashMap<UberPipeKey, vk::Pipeline>,
     pending_async: FastHashMap<u64, u64>,
@@ -2516,7 +2606,8 @@ pub struct DrawEngine {
     state: HleCmdState,
     st_valid: bool,
     state_gen: u64,
-    stage_smp_cache: [(u64, u16, bool, u32, vk::Sampler); HLE_TSS_STAGES],
+    stage_smp_cache: [(u64, u64, u32, vk::Sampler, i32); HLE_TSS_STAGES],
+    vis_open: bool,
     decl_cache: Option<(bool, u32, [u32; HLE_DRAW_ATTRS], DeclAttrs)>,
     pipe_cache: [Option<Box<LastPipeCache>>; 8],
     last_draw: Option<HleCmdDraw>,
@@ -2591,6 +2682,7 @@ impl DrawEngine {
 
         // Set 0 descriptor pool (bindless or per-slot fixed).
         let (bindless_pool, bindless_set) = if caps.bindless {
+            let smp_pool_cnt = if caps.border_two { 2 * MAX_SAMPLERS } else { MAX_SAMPLERS };
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -2598,7 +2690,7 @@ impl DrawEngine {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLER,
-                    descriptor_count: MAX_SAMPLERS,
+                    descriptor_count: smp_pool_cnt,
                 },
             ];
             let pci = vk::DescriptorPoolCreateInfo::default()
@@ -2786,6 +2878,7 @@ impl DrawEngine {
             retiring_tex_slots: VecDeque::new(),
             next_tex_slot: 1,
             vsh_progs: FastHashMap::default(),
+            vsh_back: FastHashMap::default(),
             pipelines: FastHashMap::default(),
             uber_pipelines: FastHashMap::default(),
             pending_async: FastHashMap::default(),
@@ -2796,7 +2889,8 @@ impl DrawEngine {
             state: HleCmdState::default(),
             st_valid: false,
             state_gen: 1,
-            stage_smp_cache: [(0, 0, false, 0, default_sampler); HLE_TSS_STAGES],
+            stage_smp_cache: [(0, 0, 0, default_sampler, 0); HLE_TSS_STAGES],
+            vis_open: false,
             decl_cache: None,
             pipe_cache: [const { None }; 8],
             last_draw: None,
@@ -2835,7 +2929,7 @@ impl DrawEngine {
             white_view_3d,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        engine.write_sampler_slot(0, default_sampler);
+        engine.write_sampler_slot(0, default_sampler, vk::Sampler::null());
 
         Ok(engine)
     }
@@ -2893,7 +2987,15 @@ impl DrawEngine {
 
     /// Registers decoded vertex shader microcode for `vsh.hash`.
     pub fn cmd_vsh(&mut self, vsh: &HleCmdVsh) {
+        let writes_back = !ffhw_is(&vsh.slots) && vsh_writes_back(&vsh.slots);
+        self.vsh_back.insert(vsh.hash, writes_back);
         self.vsh_progs.insert(vsh.hash, vsh.slots.to_vec());
+    }
+
+    /// Updates whether a hardware visibility-test occlusion query is currently open.
+    #[inline]
+    pub fn set_vis_open(&mut self, open: bool) {
+        self.vis_open = open;
     }
 
     /// Resets per-frame-slot cursors for frame `slot`.
@@ -2941,18 +3043,176 @@ impl DrawEngine {
     }
 
     /// Returns the NV2A signed blend equation mode (`1` = `ADDSIGNED`, `2` =
+    /// `REVSUBTRACTSIGNED`, `0` = none) regardless of `fbfetch` support.
+    #[inline]
+    #[must_use]
+    pub fn signed_eq(&self) -> u8 {
+        let op = self.state.rs[RS_BLENDOP];
+        if self.state.rs[RS_ALPHABLENDENABLE] == 0 || (op != 0xF005 && op != 0xF006) {
+            return 0;
+        }
+        if op == 0xF006 { 1 } else { 2 }
+    }
+
+    /// Returns the NV2A signed blend equation mode (`1` = `ADDSIGNED`, `2` =
     /// `REVSUBTRACTSIGNED`, `0` = none) when `fbfetch` is available.
     #[inline]
     #[must_use]
     pub fn signed_blend(&self) -> u8 {
-        let op = self.state.rs[RS_BLENDOP];
-        if !self.fbfetch_ready()
-            || self.state.rs[RS_ALPHABLENDENABLE] == 0
-            || (op != 0xF005 && op != 0xF006)
+        if self.fbfetch_ready() { self.signed_eq() } else { 0 }
+    }
+
+    fn passes_ok(&self, draw: &HleCmdDraw, rt_id: u32) -> bool {
+        let rs = &self.state.rs;
+        if rs[RS_ZENABLE] != 0 && rs[RS_ZWRITEENABLE] != 0 {
+            return false;
+        }
+        if rs[RS_STENCILENABLE] != 0
+            && (rs[RS_STENCILWRITEMASK] & 0xFF) != 0
+            && (d3d_stencil_op(rs[RS_STENCILFAIL]) != vk::StencilOp::KEEP
+                || d3d_stencil_op(rs[RS_STENCILZFAIL]) != vk::StencilOp::KEEP
+                || d3d_stencil_op(rs[RS_STENCILPASS]) != vk::StencilOp::KEEP)
+        {
+            return false;
+        }
+        for &tid in draw.tex.iter().take(HLE_TSS_STAGES) {
+            if tid == rt_id {
+                return false;
+            }
+        }
+        !self.dev.quirks().contains(GpuQuirks::STATE_AFTER_PIPELINE)
+            && !self.dev.quirks().contains(GpuQuirks::VI_AFTER_PIPELINE)
+            && !self.vis_open
+    }
+
+    fn sblend_two_pass(&self, surf_pool: &SurfPool, draw: &HleCmdDraw, rt_id: u32) -> bool {
+        let Some(rt) = (rt_id != 0).then(|| surf_pool.get_surf(rt_id)).flatten() else {
+            return false;
+        };
+        if !rt.aspect.contains(vk::ImageAspectFlags::COLOR)
+            || !matches!(
+                rt.vk_fmt,
+                vk::Format::B8G8R8A8_UNORM
+                    | vk::Format::R8G8B8A8_UNORM
+                    | vk::Format::R8_UNORM
+                    | vk::Format::R8G8_UNORM
+            )
+        {
+            return false;
+        }
+        self.passes_ok(draw, rt_id)
+    }
+
+    fn fade_two_pass(&self, surf_pool: &SurfPool, draw: &HleCmdDraw, rt_id: u32) -> u8 {
+        let rs = &self.state.rs;
+        let sf = rs[RS_SRCBLEND];
+        let df = rs[RS_DESTBLEND];
+        let Some(rt) = (rt_id != 0).then(|| surf_pool.get_surf(rt_id)).flatten() else {
+            return 0;
+        };
+        if rs[RS_BLENDOP] != 0x8006
+            || !(0x8001..=0x8004).contains(&df)
+            || (sf > 1 && !(0x300..=0x303).contains(&sf) && !(0x8001..=0x8004).contains(&sf))
+            || draw.count > 6
+            || !matches!(
+                rt.vk_fmt,
+                vk::Format::R5G6B5_UNORM_PACK16 | vk::Format::A1R5G5B5_UNORM_PACK16
+            )
         {
             return 0;
         }
-        if op == 0xF006 { 1 } else { 2 }
+        if !self.passes_ok(draw, rt_id) {
+            return 0;
+        }
+        if rt.vk_fmt == vk::Format::R5G6B5_UNORM_PACK16 { 5 } else { 7 }
+    }
+
+    fn volume_faces(rs: &[u32]) -> bool {
+        if rs[RS_STENCILENABLE] == 0 || rs[RS_COLORWRITEENABLE] != 0 {
+            return false;
+        }
+        for op_reg in [rs[RS_STENCILPASS], rs[RS_STENCILZFAIL]] {
+            if matches!(
+                d3d_stencil_op(op_reg),
+                vk::StencilOp::INCREMENT_AND_CLAMP
+                    | vk::StencilOp::DECREMENT_AND_CLAMP
+                    | vk::StencilOp::INCREMENT_AND_WRAP
+                    | vk::StencilOp::DECREMENT_AND_WRAP
+                    | vk::StencilOp::INVERT
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn vector_stages(rs: &[u32]) -> u32 {
+        let modes = rs[crate::pb::kelvin::PS_TEXMODES];
+        let inp = rs[crate::pb::kelvin::PS_INPUTTEX];
+        let mut vec = 0u32;
+        for s in 1..4usize {
+            let m = (modes >> (5 * s)) & 0x1F;
+            if matches!(
+                m,
+                PST_BUMPENVMAP | PST_BUMPENVMAP_LUM | PST_DOTPRODUCT | PST_DOT_ST
+                    ..=PST_DPNDNT_GB | PST_DOT_RFLCT_SPEC_CONST
+            ) {
+                let src = match s {
+                    3 => (inp >> 20) & 3,
+                    2 => (inp >> 16) & 1,
+                    _ => 0,
+                };
+                vec |= 1u32 << src;
+            }
+        }
+        vec
+    }
+
+    fn tex_nearest(tss: &[u32]) -> u32 {
+        let mut conv = 0u32;
+        if (tss[TSS_MINFILTER] & 7) == 7 {
+            let k = (tss[TSS_MINFILTER] >> 4) & 7;
+            conv = (if k == 1 { 1u32 } else { 2u32 }) << TEX_CONV_SHIFT;
+        }
+        let near = if (tss[TSS_MAGFILTER] & 7) < 2 || (tss[TSS_MINFILTER] & 7) < 2 {
+            TEX_NEAREST
+        } else {
+            0
+        };
+        near | conv
+    }
+
+    fn tex_noalpha(surf_pool: &SurfPool, id: u32) -> bool {
+        let xf = surf_pool
+            .get_tex(id)
+            .map(|t| t.src_xfmt)
+            .or_else(|| surf_pool.get_surf(id).map(|sf| sf.desc.xfmt))
+            .unwrap_or(0);
+        matches!(
+            xf,
+            crate::tex::XFMT_X8R8G8B8
+                | crate::tex::XFMT_LIN_X8R8G8B8
+                | crate::tex::XFMT_X1R5G5B5
+                | crate::tex::XFMT_LIN_X1R5G5B5
+        )
+    }
+
+    fn border_own(&self, surf_pool: &SurfPool, tss: &[u32], id: u32, depth: bool) -> Option<u32> {
+        if !self.dev.caps().border_two
+            || id == 0
+            || depth
+            || (tss[TSS_COLORKEYOP] & 3) != 0
+            || ((tss[TSS_ADDRESSU] & 7) != 4
+                && (tss[TSS_ADDRESSV] & 7) != 4
+                && (tss[TSS_ADDRESSW] & 7) != 4)
+        {
+            return None;
+        }
+        let bc = tss[TSS_BORDERCOLOR];
+        if bc == 0 || bc == 0xFF00_0000 || bc == 0xFFFF_FFFF {
+            return None;
+        }
+        Some(if Self::tex_noalpha(surf_pool, id) { bc | 0xFF00_0000 } else { bc })
     }
 
     fn tex_surface(surf_pool: &SurfPool, id: u32, rt_id: u32) -> Option<&VkSurf> {
@@ -2991,11 +3251,30 @@ impl DrawEngine {
             1
         } else if s.is_x_alpha() {
             2
+        } else if s.is_l16() {
+            4
         } else if s.vk_fmt == vk::Format::R8G8_UNORM {
             3
         } else {
             0
         }
+    }
+
+    fn stage_swz(draw: &HleCmdDraw, st: usize, s: &VkSurf) -> u32 {
+        let swz = Self::sample_swz(s);
+        if swz == 0
+            && (draw.tex_ord & hle_draw_ord_xa(st)) != 0
+            && s.vk_fmt == vk::Format::B8G8R8A8_UNORM
+        {
+            2
+        } else {
+            swz
+        }
+    }
+
+    fn stage_ord(draw: &HleCmdDraw, st: usize) -> u32 {
+        ((draw.tex_ord >> (2 * st)) & 3)
+            | if (draw.tex_ord & hle_draw_ord_xa(st)) != 0 { SURF_ORD_XA } else { 0 }
     }
 
     fn swz_components(swz: u32) -> vk::ComponentMapping {
@@ -3018,8 +3297,19 @@ impl DrawEngine {
                 b: vk::ComponentSwizzle::R,
                 a: vk::ComponentSwizzle::G,
             },
+            4 => vk::ComponentMapping {
+                r: vk::ComponentSwizzle::ONE,
+                g: vk::ComponentSwizzle::G,
+                b: vk::ComponentSwizzle::R,
+                a: vk::ComponentSwizzle::ONE,
+            },
             _ => vk::ComponentMapping::default(),
         }
+    }
+
+    #[inline]
+    fn tapped(draw: &HleCmdDraw, st: usize) -> bool {
+        ((draw.taps >> st) & 1) != 0 || (draw.taps & hle_draw_tap1(st)) != 0
     }
 
     fn tap_source<'a>(
@@ -3029,11 +3319,12 @@ impl DrawEngine {
         st: usize,
         rt_id: u32,
     ) -> Option<&'a VkSurf> {
-        if ((draw.taps >> st) & 1) == 0 || ((draw.tex_ord >> (2 * st)) & 3) != 0 {
+        if !Self::tapped(draw, st) || ((draw.tex_ord >> (2 * st)) & 3) != 0 {
             return None;
         }
         let rt = surf_pool.get_surf(rt_id)?;
         let own = draw.tex[st] == rt_id
+            && ((draw.taps >> st) & 1) != 0
             && surf_pool.get_tex(rt_id).is_none()
             && self.st_valid
             && (self.state.rs[RS_COLORWRITEENABLE] & 0x00FF_FFFF) == 0;
@@ -3053,10 +3344,9 @@ impl DrawEngine {
         Some(ts)
     }
 
-    fn gc_find(&self, ts: &VkSurf) -> Option<usize> {
+    fn gc_find(&self, ts: &VkSurf, swz: u32) -> Option<usize> {
         let gw = ts.scaled_w / ts.scale;
         let gh = ts.scaled_h / ts.scale;
-        let swz = Self::sample_swz(ts);
         self.gcopies.iter().position(|g| {
             g.src == ts.id
                 && g.image != vk::Image::null()
@@ -3075,7 +3365,7 @@ impl DrawEngine {
         rt_id: u32,
     ) -> Option<usize> {
         let ts = self.tap_source(surf_pool, draw, st, rt_id)?;
-        let idx = self.gc_find(ts)?;
+        let idx = self.gc_find(ts, Self::stage_swz(draw, st, ts))?;
         (self.gcopies[idx].wgen == ts.written_gen).then_some(idx)
     }
 
@@ -3088,13 +3378,12 @@ impl DrawEngine {
         }
     }
 
-    fn gc_entry(&mut self, ts: &VkSurf, retire: &mut RetireQueue) -> Option<usize> {
-        if let Some(i) = self.gc_find(ts) {
+    fn gc_entry(&mut self, ts: &VkSurf, swz: u32, retire: &mut RetireQueue) -> Option<usize> {
+        if let Some(i) = self.gc_find(ts, swz) {
             return Some(i);
         }
         let w = ts.scaled_w / ts.scale;
         let h = ts.scaled_h / ts.scale;
-        let swz = Self::sample_swz(ts);
         let fmt = ts.vk_fmt;
 
         // Reuse an unused entry of matching (fmt, w, h, swz).
@@ -3199,7 +3488,7 @@ impl DrawEngine {
                     return true;
                 }
             }
-            if ((draw.taps >> st) & 1) != 0
+            if Self::tapped(draw, st)
                 && self.tap_source(surf_pool, draw, st, rt_id).is_some()
                 && self.gc_cur(surf_pool, draw, st, rt_id).is_none()
             {
@@ -3229,7 +3518,7 @@ impl DrawEngine {
                 .filter(|ts| ts.layout != vk::ImageLayout::UNDEFINED)
                 .cloned();
             if let Some(ts) = ts_info
-                && let Some(idx) = self.gc_entry(&ts, req.retire)
+                && let Some(idx) = self.gc_entry(&ts, Self::stage_swz(draw, st, &ts), req.retire)
                 && self.gcopies[idx].wgen != ts.written_gen
             {
                 let (g_img, g_old, g_view, g_fmt, g_w, g_h) = {
@@ -3450,7 +3739,7 @@ impl DrawEngine {
         if !self.fbfetch_ready() || rt_id == 0 || !self.st_valid {
             return 0;
         }
-        if self.signed_blend() != 0 {
+        if self.signed_blend() != 0 && !self.sblend_two_pass(surf_pool, draw, rt_id) {
             let is_color = surf_pool
                 .get_surf(rt_id)
                 .is_some_and(|rt| rt.aspect.contains(vk::ImageAspectFlags::COLOR));
@@ -3517,7 +3806,7 @@ impl DrawEngine {
             || !self.st_valid
             || !self.dev.quirks().contains(GpuQuirks::EQ_DEPTH_STEP)
             || ds_id == 0
-            || rs[RS_ZENABLE] != 1
+            || rs[RS_ZENABLE] == 0
             || rs[RS_ZWRITEENABLE] != 0
             || rs[RS_ZFUNC] != 0x0202
             || rs[RS_SOLIDOFFSETENABLE] != 0
@@ -3528,7 +3817,7 @@ impl DrawEngine {
         let Some(ds) = surf_pool.get_surf(ds_id) else {
             return 0;
         };
-        if ds.desc.parent != 0 || !ds.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+        if ds.desc.parent != 0 || !ds.aspect.contains(vk::ImageAspectFlags::DEPTH) || !ds.zin {
             return 0;
         }
         match ds.vk_fmt {
@@ -3910,7 +4199,7 @@ impl DrawEngine {
                 *after = value;
             }
         }
-        for (after, _, _) in &mut self.retiring_smps {
+        for (after, _, _, _) in &mut self.retiring_smps {
             if *after == 0 {
                 *after = value;
             }
@@ -3928,7 +4217,7 @@ impl DrawEngine {
             self.free_tex_slots.push(slot);
         }
         let d = self.dev.device();
-        while let Some(&(after, slot, smp)) = self.retiring_smps.front() {
+        while let Some(&(after, slot, smp, white)) = self.retiring_smps.front() {
             if after == 0 || after > completed {
                 break;
             }
@@ -3938,6 +4227,13 @@ impl DrawEngine {
                 // no longer referenced by any in-flight command buffer.
                 unsafe {
                     d.destroy_sampler(smp, None);
+                }
+            }
+            if white != vk::Sampler::null() {
+                // SAFETY: Submission `after` completed on the GPU, so `white` is
+                // no longer referenced by any in-flight command buffer.
+                unsafe {
+                    d.destroy_sampler(white, None);
                 }
             }
             self.free_smp_slots.push(slot);
@@ -4107,39 +4403,294 @@ impl DrawEngine {
             }
         }
         let (topology, _) = resolve_topology(draw.prim, self.dev.quirks());
+        let dry_zeq = self.zeq_mode(surf_pool, draw, ds_id);
         let built = self.build_draw_state(
             surf_pool,
             draw,
             (rt_id, rt_fmt, rt_scale, ds_id, ds_fmt, has_stencil, ds_xfmt),
             topology,
             &tex_words,
+            0,
+            (0, [0; 4]),
+            dry_zeq,
             (decl.in_mask, decl.int_mask, decl.cmp_mask, decl.w1_mask),
         );
-        let mut key_buf = [0u8; 640];
-        let key_slice = built.pipe_key.serialize_into(&mut key_buf);
+        let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
+        let mut queued_any = false;
+        let keys: [Option<&PipeKey>; 2] = [Some(&built.pipe_key), built.pipe_key2.as_deref()];
+        for pk in keys.into_iter().flatten() {
+            let mut key_buf = [0u8; 704];
+            let key_slice = pk.serialize_into(&mut key_buf);
+            let key_hash = xxh64(key_slice, 0x5842_504B);
+            if self.pipelines.contains_key(&key_hash)
+                || self.pending_async.contains_key(&key_hash)
+                || self.failed_pipes.contains(&key_hash)
+            {
+                continue;
+            }
+            let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+            if pipe_async.queue(PipeJob {
+                hash: key_hash,
+                key_bytes: key_slice.to_vec(),
+                vsh_hash: draw.vsh,
+                vsh_tokens,
+            }) {
+                self.pending_async.insert(key_hash, vsh_tag);
+                if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
+                    *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+                }
+                queued_any = true;
+            }
+        }
+        queued_any
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal pipeline resolver")]
+    fn resolve_pipeline(
+        &mut self,
+        ctx: &mut DrawExecCtx<'_>,
+        draw: &HleCmdDraw,
+        pipe_key: &PipeKey,
+        topo_class: u8,
+        decl_ad: &[vk::VertexInputAttributeDescription2EXT<'static>],
+        rt_target_redrawn: bool,
+        vsh_has_pending: bool,
+    ) -> Option<(vk::Pipeline, u64, bool)> {
+        let prog = draw.vsh != 0;
+        let use_psh = self.state.psh != 0;
+        let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
+        let mut key_buf = [0u8; 704];
+        let key_slice = pipe_key.serialize_into(&mut key_buf);
         let key_hash = xxh64(key_slice, 0x5842_504B);
 
-        if self.pipelines.contains_key(&key_hash)
-            || self.pending_async.contains_key(&key_hash)
-            || self.failed_pipes.contains(&key_hash)
-        {
-            return false;
-        }
-        let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
-        let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-        if pipe_async.queue(PipeJob {
-            hash: key_hash,
-            key_bytes: key_slice.to_vec(),
-            vsh_hash: draw.vsh,
-            vsh_tokens,
-        }) {
-            self.pending_async.insert(key_hash, vsh_tag);
-            if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
-                *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+        let uber_can_cover = self.interpreters_available(ctx.gpl)
+            && prog
+            && use_psh
+            && pipe_key.logic_op == 0
+            && topo_class != 3
+            && self.builder.uber_vi_ok(draw, decl_ad)
+            && self.vsh_progs.get(&pipe_key.vsh_hash).is_some_and(|slots| {
+                let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
+                if ffhw_is(slots) {
+                    uber_ff_ok(&pipe_key.vsh_key, slots, opts)
+                } else {
+                    uber_vs_ok(&pipe_key.vsh_key, slots, opts)
+                }
+            })
+            && uber_ps_ok(&pipe_key.psh_key);
+        let uber_allowed =
+            ctx.pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid && uber_can_cover;
+
+        let mut using_uber = false;
+        let pipe = if !vsh_has_pending && let Some(&p) = self.pipelines.get(&key_hash) {
+            p
+        } else if self.failed_pipes.contains(&key_hash) {
+            if uber_can_cover {
+                let up = self.get_or_create_uber(ctx, pipe_key, topo_class);
+                if up != vk::Pipeline::null() {
+                    self.uber_only.insert(key_hash);
+                    self.failed_pipes.remove(&key_hash);
+                    using_uber = true;
+                    up
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
             }
-            return true;
-        }
-        false
+        } else if let Some(&p) = self.pipelines.get(&key_hash)
+            && !(uber_allowed && vsh_has_pending)
+        {
+            p
+        } else if (uber_allowed && vsh_has_pending)
+            || (uber_can_cover && self.uber_only.contains(&key_hash))
+        {
+            let up = self.get_or_create_uber(ctx, pipe_key, topo_class);
+            if up != vk::Pipeline::null() {
+                using_uber = true;
+                up
+            } else if let Some(&p) = self.pipelines.get(&key_hash) {
+                p
+            } else {
+                let key_bytes = key_slice.to_vec();
+                let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+                let env = PipeBuildEnv {
+                    compat: ctx.compat,
+                    pcache: ctx.pcache,
+                    gpl: Some(ctx.gpl),
+                    compiler: ctx.compiler,
+                };
+                let (res, p) = self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                    self.pipelines.insert(key_hash, p);
+                    ctx.pcache.record_recipe(PipelineRecipe {
+                        key_hash,
+                        key_bytes,
+                        vsh_hash: draw.vsh,
+                        vsh_tokens,
+                    });
+                    p
+                } else {
+                    self.failed_pipes.insert(key_hash);
+                    return None;
+                }
+            }
+        } else {
+            let key_bytes = key_slice.to_vec();
+            let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+            let env = PipeBuildEnv {
+                compat: ctx.compat,
+                pcache: ctx.pcache,
+                gpl: Some(ctx.gpl),
+                compiler: ctx.compiler,
+            };
+            let try_uber_instead =
+                |this: &mut Self, ctx: &DrawExecCtx<'_>| -> Option<vk::Pipeline> {
+                    if uber_can_cover {
+                        let up = this.get_or_create_uber(ctx, pipe_key, topo_class);
+                        if up != vk::Pipeline::null() {
+                            this.uber_only.insert(key_hash);
+                            return Some(up);
+                        }
+                    }
+                    this.failed_pipes.insert(key_hash);
+                    None
+                };
+            match ctx.pipe_async.mode() {
+                crate::vk::pipeasync::PipeMode::Sync => {
+                    let (res, p) =
+                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                    if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                        self.pipelines.insert(key_hash, p);
+                        ctx.pcache.record_recipe(PipelineRecipe {
+                            key_hash,
+                            key_bytes,
+                            vsh_hash: draw.vsh,
+                            vsh_tokens,
+                        });
+                        p
+                    } else {
+                        let up = try_uber_instead(self, ctx)?;
+                        using_uber = true;
+                        up
+                    }
+                }
+                crate::vk::pipeasync::PipeMode::Async => {
+                    let (res, p) =
+                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
+                    if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                        self.pipelines.insert(key_hash, p);
+                        ctx.pcache.record_recipe(PipelineRecipe {
+                            key_hash,
+                            key_bytes,
+                            vsh_hash: draw.vsh,
+                            vsh_tokens,
+                        });
+                        p
+                    } else if res == PipeBuildResult::CompileRequired && rt_target_redrawn {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            self.pending_async.entry(key_hash)
+                        {
+                            if ctx.pipe_async.queue(PipeJob {
+                                hash: key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            }) {
+                                e.insert(vsh_tag);
+                                self.need_ahead = true;
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                        let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+                        let key_bytes = key_slice.to_vec();
+                        let (res2, p2) =
+                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                        if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
+                            self.pipelines.insert(key_hash, p2);
+                            ctx.pcache.record_recipe(PipelineRecipe {
+                                key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            });
+                            p2
+                        } else {
+                            let up = try_uber_instead(self, ctx)?;
+                            using_uber = true;
+                            up
+                        }
+                    } else {
+                        let (res2, p2) =
+                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                        if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
+                            self.pipelines.insert(key_hash, p2);
+                            ctx.pcache.record_recipe(PipelineRecipe {
+                                key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            });
+                            p2
+                        } else {
+                            let up = try_uber_instead(self, ctx)?;
+                            using_uber = true;
+                            up
+                        }
+                    }
+                }
+                crate::vk::pipeasync::PipeMode::Hybrid => {
+                    let up = if uber_allowed {
+                        self.get_or_create_uber(ctx, pipe_key, topo_class)
+                    } else {
+                        vk::Pipeline::null()
+                    };
+                    if up != vk::Pipeline::null() {
+                        if !self.pending_async.contains_key(&key_hash)
+                            && ctx.pipe_async.queue(PipeJob {
+                                hash: key_hash,
+                                key_bytes: key_bytes.clone(),
+                                vsh_hash: draw.vsh,
+                                vsh_tokens: vsh_tokens.clone(),
+                            })
+                        {
+                            self.pending_async.insert(key_hash, vsh_tag);
+                            *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+                            self.need_ahead = true;
+                        }
+                        ctx.pcache.record_recipe(PipelineRecipe {
+                            key_hash,
+                            key_bytes,
+                            vsh_hash: draw.vsh,
+                            vsh_tokens,
+                        });
+                        using_uber = true;
+                        up
+                    } else {
+                        self.need_ahead = true;
+                        let (res, p) =
+                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                        if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                            self.pipelines.insert(key_hash, p);
+                            ctx.pcache.record_recipe(PipelineRecipe {
+                                key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            });
+                            p
+                        } else {
+                            let up2 = try_uber_instead(self, ctx)?;
+                            using_uber = true;
+                            up2
+                        }
+                    }
+                }
+            }
+        };
+        Some((pipe, key_hash, using_uber))
     }
 
     /// Records a draw call into the currently open render pass on `cmd`.
@@ -4229,22 +4780,39 @@ impl DrawEngine {
         // Resolve per-stage textures, samplers, and stage flags before key build
         // so `pc.tex` slots determine `lin_rect` eligibility (matching reference).
         let use_psh = self.state.psh != 0;
+        let vec_mask = if use_psh { Self::vector_stages(&self.state.rs) } else { 0 };
         let mut tex_words = [0u32; 4];
         let mut tex_sig = [0u32; HLE_TSS_STAGES];
         let mut stage_slots = [0u32; 4];
         let mut stage_smps = [self.default_sampler; 4];
         let mut stage_flags = 0u32;
+        let mut border_own_mask = 0u8;
+        let mut border_cols = [0u32; 4];
+        let mut tex_filter_bits = [0u32; 4];
         if use_psh {
             for s in 0..HLE_TSS_STAGES {
-                let (slot, smp_idx, smp_handle, sig) =
-                    self.resolve_stage(ctx, draw, s, rt_id, false, &mut stage_flags);
+                let (slot, smp_idx, smp_handle, lodb, sig, bcol, fbits) = self.resolve_stage(
+                    ctx,
+                    draw,
+                    s,
+                    rt_id,
+                    false,
+                    ((vec_mask >> s) & 1) != 0,
+                    &mut stage_flags,
+                );
                 tex_sig[s] = sig;
                 stage_slots[s] = slot;
                 stage_smps[s] = smp_handle;
+                tex_filter_bits[s] = fbits;
+                if let Some(c) = bcol {
+                    border_own_mask |= 1u8 << s;
+                    border_cols[s] = c;
+                }
                 tex_words[s] = if self.dev.caps().bindless {
-                    slot | (smp_idx << 16)
+                    slot | (smp_idx << 16) | fbits
                 } else {
-                    (s as u32) | ((1 + s as u32) << 16)
+                    let si = (1 + s as u32) | (((lodb as u32) << LODB_SHIFT) & 0x0FFF);
+                    (s as u32) | (si << 16) | fbits
                 };
             }
         } else {
@@ -4256,18 +4824,20 @@ impl DrawEngine {
                 }
                 let ki = s - ff_first;
                 let mut lin = 0u32;
-                let (slot, smp_idx, smp_handle, sig) =
-                    self.resolve_stage(ctx, draw, s, rt_id, true, &mut lin);
+                let (slot, smp_idx, smp_handle, lodb, sig, _, fbits) =
+                    self.resolve_stage(ctx, draw, s, rt_id, true, false, &mut lin);
                 tex_sig[s] = sig;
                 stage_flags |= (((lin >> s) & 1) << ki)
                     | (((lin >> (s + 4)) & 1) << (ki + 4))
                     | (((lin >> (s + 8)) & 1) << (ki + 8));
                 stage_slots[ki] = slot;
                 stage_smps[ki] = smp_handle;
+                tex_filter_bits[ki] = fbits;
                 tex_words[ki] = if self.dev.caps().bindless {
-                    slot | (smp_idx << 16)
+                    slot | (smp_idx << 16) | fbits
                 } else {
-                    (ki as u32) | ((1 + ki as u32) << 16)
+                    let si = (1 + ki as u32) | (((lodb as u32) << LODB_SHIFT) & 0x0FFF);
+                    (ki as u32) | (si << 16) | fbits
                 };
             }
         }
@@ -4277,7 +4847,6 @@ impl DrawEngine {
             let c = self.dev.caps();
             (c.vk13, c.eds1, c.eds2, c.bindless, c.push, c.vids)
         };
-        let mut using_uber = false;
         let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
         let vsh_has_pending =
             !self.uber_vpend.is_empty() && self.uber_vpend.get(&vsh_tag).copied().unwrap_or(0) > 0;
@@ -4311,6 +4880,7 @@ impl DrawEngine {
             has_snap: self.active_snap.is_some(),
             has_zsnap: self.active_zsnap.is_some(),
             rt_xa: draw.rt_xa != 0,
+            vis_open: self.vis_open,
             vsh: draw.vsh,
             prim: draw.prim,
             nbind: draw.nbind,
@@ -4323,12 +4893,24 @@ impl DrawEngine {
             tex_unset: draw.tex_unset,
             tex_lin: draw.tex_lin,
             tex_ord: draw.tex_ord,
+            tex_zcol: draw.tex_zcol,
+            tex_edge: draw.tex_edge,
             tex_rect: if has_surf_tex { draw.tex_rect } else { [0; HLE_TSS_STAGES] },
             taps: draw.taps,
+            flat2d: draw.flat2d as u8,
+            psize: draw.psize.min(0x1FF) as u16,
+            one_w: draw.one_w as u8,
+            aa_corner: draw.aa_corner as u8,
             flags: fast_flags,
             ff_lights: draw.ff_lights,
             wscale_bits: draw.wscale.to_bits(),
             zscale_bits: draw.zscale.to_bits(),
+            zconst_bits: draw.zconst.to_bits(),
+            zmin_bits: draw.zmin.to_bits(),
+            zmax_bits: draw.zmax.to_bits(),
+            border_own_mask,
+            border_cols,
+            tex_filter_bits,
         };
 
         let cache_hit = if !vsh_has_pending {
@@ -4337,280 +4919,94 @@ impl DrawEngine {
             None
         };
 
-        let (built, key_hash, pipe) = if let Some(hit_idx) = cache_hit {
-            if hit_idx > 0 {
-                self.pipe_cache.swap(0, hit_idx);
-            }
-            let entry = self.pipe_cache[0].as_ref().expect("cache hit");
-            (Arc::clone(&entry.built), entry.key_hash, entry.pipe)
-        } else {
-            let built = self.build_draw_state(
-                ctx.surf_pool,
-                draw,
-                (rt_id, rt_fmt, rt_scale, ds_id, ds_fmt, has_stencil, ds_xfmt),
-                topology,
-                &tex_words,
-                (decl_in, decl_ints, decl_cmps, decl_w1s),
-            );
-            let pipe_key = &built.pipe_key;
-            let mut key_buf = [0u8; 640];
-            let key_slice = pipe_key.serialize_into(&mut key_buf);
-            let key_hash = xxh64(key_slice, 0x5842_504B);
-
-            let uber_can_cover = self.interpreters_available(ctx.gpl)
-                && prog
-                && use_psh
-                && built.topo_class != 3
-                && self.builder.uber_vi_ok(draw, decl_ad)
-                && self.vsh_progs.get(&pipe_key.vsh_hash).is_some_and(|slots| {
-                    let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
-                    if ffhw_is(slots) {
-                        uber_ff_ok(&pipe_key.vsh_key, slots, opts)
-                    } else {
-                        uber_vs_ok(&pipe_key.vsh_key, slots, opts)
-                    }
-                })
-                && uber_ps_ok(&pipe_key.psh_key);
-            let uber_allowed =
-                ctx.pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid && uber_can_cover;
-
-            let pipe = if !vsh_has_pending && let Some(&p) = self.pipelines.get(&key_hash) {
-                p
-            } else if self.failed_pipes.contains(&key_hash) {
-                if uber_can_cover {
-                    let up = self.get_or_create_uber(ctx, pipe_key, built.topo_class);
-                    if up != vk::Pipeline::null() {
-                        self.uber_only.insert(key_hash);
-                        self.failed_pipes.remove(&key_hash);
-                        using_uber = true;
-                        up
-                    } else {
+        let (built, key_hash, mut pipe, mut using_uber, mut pipe2, key_hash2, mut using_uber2) =
+            if let Some(hit_idx) = cache_hit {
+                if hit_idx > 0 {
+                    self.pipe_cache.swap(0, hit_idx);
+                }
+                let entry = self.pipe_cache[0].as_ref().expect("cache hit");
+                (
+                    Arc::clone(&entry.built),
+                    entry.key_hash,
+                    entry.pipe,
+                    false,
+                    vk::Pipeline::null(),
+                    0u64,
+                    false,
+                )
+            } else {
+                let built = self.build_draw_state(
+                    ctx.surf_pool,
+                    draw,
+                    (rt_id, rt_fmt, rt_scale, ds_id, ds_fmt, has_stencil, ds_xfmt),
+                    topology,
+                    &tex_words,
+                    stage_flags,
+                    (border_own_mask, border_cols),
+                    self.active_zeq,
+                    (decl_in, decl_ints, decl_cmps, decl_w1s),
+                );
+                let Some((p1, h1, u1)) = self.resolve_pipeline(
+                    ctx,
+                    draw,
+                    &built.pipe_key,
+                    built.topo_class,
+                    decl_ad,
+                    rt_target_redrawn,
+                    vsh_has_pending,
+                ) else {
+                    return;
+                };
+                let (p2, h2, u2) = if let Some(k2) = built.pipe_key2.as_deref() {
+                    let Some(res2) = self.resolve_pipeline(
+                        ctx,
+                        draw,
+                        k2,
+                        built.topo_class,
+                        decl_ad,
+                        rt_target_redrawn,
+                        vsh_has_pending,
+                    ) else {
                         return;
-                    }
+                    };
+                    res2
                 } else {
+                    (vk::Pipeline::null(), 0u64, false)
+                };
+                let built = Arc::new(built);
+                if !u1 && !vsh_has_pending && p2 == vk::Pipeline::null() {
+                    self.pipe_cache.rotate_right(1);
+                    self.pipe_cache[0] = Some(Box::new(LastPipeCache {
+                        key: fast_key,
+                        built: Arc::clone(&built),
+                        key_hash: h1,
+                        pipe: p1,
+                    }));
+                }
+                (built, h1, p1, u1, p2, h2, u2)
+            };
+        if pipe2 != vk::Pipeline::null() && using_uber != using_uber2 {
+            // Both passes of a two-pass draw must share the same vertex-input
+            // convention (either both specialized or both uber).
+            if using_uber {
+                let Some(k2) = built.pipe_key2.as_deref() else {
+                    return;
+                };
+                let up2 = self.get_or_create_uber(ctx, k2, built.topo_class);
+                if up2 == vk::Pipeline::null() {
                     return;
                 }
-            } else if let Some(&p) = self.pipelines.get(&key_hash)
-                && !(uber_allowed && vsh_has_pending)
-            {
-                p
-            } else if (uber_allowed && vsh_has_pending)
-                || (uber_can_cover && self.uber_only.contains(&key_hash))
-            {
-                let up = self.get_or_create_uber(ctx, pipe_key, built.topo_class);
-                if up != vk::Pipeline::null() {
-                    using_uber = true;
-                    up
-                } else if let Some(&p) = self.pipelines.get(&key_hash) {
-                    p
-                } else {
-                    let key_bytes = key_slice.to_vec();
-                    let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                    let env = PipeBuildEnv {
-                        compat: ctx.compat,
-                        pcache: ctx.pcache,
-                        gpl: Some(ctx.gpl),
-                        compiler: ctx.compiler,
-                    };
-                    let (res, p) =
-                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
-                    if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                        self.pipelines.insert(key_hash, p);
-                        ctx.pcache.record_recipe(PipelineRecipe {
-                            key_hash,
-                            key_bytes,
-                            vsh_hash: draw.vsh,
-                            vsh_tokens,
-                        });
-                        p
-                    } else {
-                        self.failed_pipes.insert(key_hash);
-                        return;
-                    }
-                }
+                pipe2 = up2;
+                using_uber2 = true;
             } else {
-                let key_bytes = key_slice.to_vec();
-                let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                let env = PipeBuildEnv {
-                    compat: ctx.compat,
-                    pcache: ctx.pcache,
-                    gpl: Some(ctx.gpl),
-                    compiler: ctx.compiler,
-                };
-                let try_uber_instead =
-                    |this: &mut Self, ctx: &DrawExecCtx<'_>| -> Option<vk::Pipeline> {
-                        if uber_can_cover {
-                            let up = this.get_or_create_uber(ctx, pipe_key, built.topo_class);
-                            if up != vk::Pipeline::null() {
-                                this.uber_only.insert(key_hash);
-                                return Some(up);
-                            }
-                        }
-                        this.failed_pipes.insert(key_hash);
-                        None
-                    };
-                match ctx.pipe_async.mode() {
-                    crate::vk::pipeasync::PipeMode::Sync => {
-                        let (res, p) =
-                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
-                        if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                            self.pipelines.insert(key_hash, p);
-                            ctx.pcache.record_recipe(PipelineRecipe {
-                                key_hash,
-                                key_bytes,
-                                vsh_hash: draw.vsh,
-                                vsh_tokens,
-                            });
-                            p
-                        } else if let Some(up) = try_uber_instead(self, ctx) {
-                            using_uber = true;
-                            up
-                        } else {
-                            return;
-                        }
-                    }
-                    crate::vk::pipeasync::PipeMode::Async => {
-                        let (res, p) =
-                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
-                        if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                            self.pipelines.insert(key_hash, p);
-                            ctx.pcache.record_recipe(PipelineRecipe {
-                                key_hash,
-                                key_bytes,
-                                vsh_hash: draw.vsh,
-                                vsh_tokens,
-                            });
-                            p
-                        } else if res == PipeBuildResult::CompileRequired && rt_target_redrawn {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                self.pending_async.entry(key_hash)
-                            {
-                                if ctx.pipe_async.queue(PipeJob {
-                                    hash: key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                }) {
-                                    e.insert(vsh_tag);
-                                    self.need_ahead = true;
-                                    return;
-                                }
-                            } else {
-                                return;
-                            }
-                            let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                            let key_bytes = key_slice.to_vec();
-                            let (res2, p2) = self.builder.build_specialized(
-                                &env,
-                                &key_bytes,
-                                &vsh_tokens,
-                                false,
-                            );
-                            if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
-                                self.pipelines.insert(key_hash, p2);
-                                ctx.pcache.record_recipe(PipelineRecipe {
-                                    key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                });
-                                p2
-                            } else if let Some(up) = try_uber_instead(self, ctx) {
-                                using_uber = true;
-                                up
-                            } else {
-                                return;
-                            }
-                        } else {
-                            let (res2, p2) = self.builder.build_specialized(
-                                &env,
-                                &key_bytes,
-                                &vsh_tokens,
-                                false,
-                            );
-                            if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
-                                self.pipelines.insert(key_hash, p2);
-                                ctx.pcache.record_recipe(PipelineRecipe {
-                                    key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                });
-                                p2
-                            } else if let Some(up) = try_uber_instead(self, ctx) {
-                                using_uber = true;
-                                up
-                            } else {
-                                return;
-                            }
-                        }
-                    }
-                    crate::vk::pipeasync::PipeMode::Hybrid => {
-                        let up = if uber_allowed {
-                            self.get_or_create_uber(ctx, pipe_key, built.topo_class)
-                        } else {
-                            vk::Pipeline::null()
-                        };
-                        if up != vk::Pipeline::null() {
-                            if !self.pending_async.contains_key(&key_hash)
-                                && ctx.pipe_async.queue(PipeJob {
-                                    hash: key_hash,
-                                    key_bytes: key_bytes.clone(),
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens: vsh_tokens.clone(),
-                                })
-                            {
-                                self.pending_async.insert(key_hash, vsh_tag);
-                                *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
-                                self.need_ahead = true;
-                            }
-                            ctx.pcache.record_recipe(PipelineRecipe {
-                                key_hash,
-                                key_bytes,
-                                vsh_hash: draw.vsh,
-                                vsh_tokens,
-                            });
-                            using_uber = true;
-                            up
-                        } else {
-                            self.need_ahead = true;
-                            let (res, p) = self.builder.build_specialized(
-                                &env,
-                                &key_bytes,
-                                &vsh_tokens,
-                                false,
-                            );
-                            if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                                self.pipelines.insert(key_hash, p);
-                                ctx.pcache.record_recipe(PipelineRecipe {
-                                    key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                });
-                                p
-                            } else if let Some(up2) = try_uber_instead(self, ctx) {
-                                using_uber = true;
-                                up2
-                            } else {
-                                return;
-                            }
-                        }
-                    }
+                let up1 = self.get_or_create_uber(ctx, &built.pipe_key, built.topo_class);
+                if up1 == vk::Pipeline::null() {
+                    return;
                 }
-            };
-            let built = Arc::new(built);
-            if !using_uber && !vsh_has_pending {
-                self.pipe_cache.rotate_right(1);
-                self.pipe_cache[0] = Some(Box::new(LastPipeCache {
-                    key: fast_key,
-                    built: Arc::clone(&built),
-                    key_hash,
-                    pipe,
-                }));
+                pipe = up1;
+                using_uber = true;
             }
-            (built, key_hash, pipe)
-        };
+        }
         let pipe_key = &built.pipe_key;
 
         // Prepare vertex bindings & attributes (plus cur_diffuse / uber_vi dummy).
@@ -4630,7 +5026,7 @@ impl DrawEngine {
         let voffs = &vi.voffs[..vi.nbinds];
         let vstrides = &vi.vstrides[..vi.nbinds];
 
-        let pc = self.build_push_constants(PushConstInput {
+        let (pc, min_depth, max_depth) = self.build_push_constants(PushConstInput {
             surf_pool: ctx.surf_pool,
             draw,
             pipe_key,
@@ -4654,6 +5050,17 @@ impl DrawEngine {
         };
         let uber_off = if using_uber {
             let Some(off) = self.upload_uber_cfg(draw, pipe_key, key_hash) else {
+                return;
+            };
+            Some(off)
+        } else {
+            None
+        };
+        let uber_off2 = if using_uber2 && pipe2 != vk::Pipeline::null() {
+            let Some(k2) = built.pipe_key2.as_deref() else {
+                return;
+            };
+            let Some(off) = self.upload_uber_cfg(draw, k2, key_hash2) else {
                 return;
             };
             Some(off)
@@ -4710,13 +5117,6 @@ impl DrawEngine {
 
             // Full render-target viewport with Y-flip matching shader epilogue.
             let full_vp = vp.w == 0 || vp.h == 0;
-            let (min_depth, max_depth) = if built.zconst {
-                (draw.zconst, draw.zconst)
-            } else if !prog && !built.rhw && !full_vp {
-                (vp.minz, vp.maxz)
-            } else {
-                (0.0, 1.0)
-            };
             let vp_key = [
                 0.0f32.to_bits(),
                 (rt_h as f32).to_bits(),
@@ -4741,7 +5141,7 @@ impl DrawEngine {
                 );
                 self.bound_dyn.vp = vp_key;
             }
-            let sc = if vp.clip != 0 {
+            let mut sc = if vp.clip != 0 {
                 let x1 = vp.cx1.max(0);
                 let y1 = vp.cy1.max(0);
                 let x2 = vp.cx2.min(rt_guest_w as i32);
@@ -4781,6 +5181,40 @@ impl DrawEngine {
                     extent: vk::Extent2D { width: rt_w, height: rt_h },
                 }
             };
+            // Exclusive window clip: split the scissor into rectangles outside
+            // the excluded regions and issue the draw once per rectangle.
+            let mut xs = [vk::Rect2D::default(); HLE_XCLIP_MAX];
+            let mut nx = 0usize;
+            if vp.xclip != 0 {
+                let r = rt_scale as i32;
+                let sc_x2 = sc.offset.x.saturating_add(sc.extent.width as i32);
+                let sc_y2 = sc.offset.y.saturating_add(sc.extent.height as i32);
+                let count = (vp.xn as usize).min(HLE_XCLIP_MAX);
+                for xr in vp.xr.iter().take(count) {
+                    let x1 = xr[0].saturating_mul(r).max(sc.offset.x);
+                    let y1 = xr[1].saturating_mul(r).max(sc.offset.y);
+                    let x2 = xr[2].saturating_mul(r).min(sc_x2);
+                    let y2 = xr[3].saturating_mul(r).min(sc_y2);
+                    if x2 > x1 && y2 > y1 {
+                        xs[nx] = vk::Rect2D {
+                            offset: vk::Offset2D { x: x1, y: y1 },
+                            extent: vk::Extent2D {
+                                width: (x2 - x1) as u32,
+                                height: (y2 - y1) as u32,
+                            },
+                        };
+                        nx += 1;
+                    }
+                }
+                sc = if nx > 0 {
+                    xs[0]
+                } else {
+                    vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width: 0, height: 0 },
+                    }
+                };
+            }
             let sc_key = (sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
             if dirty || self.bound_dyn.sc != sc_key {
                 before_cmd!();
@@ -4961,6 +5395,18 @@ impl DrawEngine {
             if crate::vk::surf::surf_out_bgra(pipe_key.color_fmt) {
                 bc.swap(0, 2);
             }
+            let bf = built.orig_blend;
+            if pipe_key.blend_enable
+                && (bf.0 == 0x8003 || bf.0 == 0x8004 || bf.1 == 0x8003 || bf.1 == 0x8004)
+                && bf.0 != 0x8001
+                && bf.0 != 0x8002
+                && bf.1 != 0x8001
+                && bf.1 != 0x8002
+            {
+                bc[0] = bc[3];
+                bc[1] = bc[3];
+                bc[2] = bc[3];
+            }
             let bc_bits = [bc[0].to_bits(), bc[1].to_bits(), bc[2].to_bits(), bc[3].to_bits()];
             if self.bc_lost && pipe_key.color_fmt != vk::Format::UNDEFINED {
                 before_cmd!();
@@ -5121,7 +5567,11 @@ impl DrawEngine {
             }
             self.state_dirty = false;
 
-            // Emit draw (indexed, fan-to-list expanded, batched strip, or plain).
+            // Emit draw (indexed, fan-to-list expanded, batched strip, or plain),
+            // then replay across any remaining exclusive-clip rectangles and
+            // optional second pass for 2-pass signed blend or 16-bit fade.
+            let mut replay_indexed: Option<u32> = None;
+            let two_pass = pipe2 != vk::Pipeline::null();
             if draw.ib_off != u32::MAX {
                 before_cmd!();
                 let ib_bytes = (draw.count as usize).saturating_mul(2);
@@ -5143,28 +5593,81 @@ impl DrawEngine {
                             vfirst as i32,
                             0,
                         );
+                        replay_indexed = Some(tri_indices);
                     }
                 } else if let Some((buf, off)) =
                     self.stage_arena_range(ctx.arena, draw.ib_off, ib_bytes as u32, 4)
                 {
                     self.dev.device().cmd_bind_index_buffer(cmd, buf, off, vk::IndexType::UINT16);
                     self.dev.device().cmd_draw_indexed(cmd, draw.count, 1, 0, vfirst as i32, 0);
+                    replay_indexed = Some(draw.count);
                 }
             } else if expand_fan {
                 before_cmd!();
                 if let Some((buf, off, tri_indices)) = self.stage_expanded_linear_fan(draw.count) {
                     self.dev.device().cmd_bind_index_buffer(cmd, buf, off, vk::IndexType::UINT32);
                     self.dev.device().cmd_draw_indexed(cmd, tri_indices, 1, 0, vfirst as i32, 0);
+                    replay_indexed = Some(tri_indices);
                 }
             } else {
-                if !self.batcher.try_join(&self.dev, cmd, topology, vfirst, draw.count) {
+                let can_batch = nx <= 1 && !two_pass;
+                if !(can_batch
+                    && self.batcher.try_join(&self.dev, cmd, topology, vfirst, draw.count))
+                {
                     before_cmd!();
                     self.dev.device().cmd_draw(cmd, draw.count, 1, vfirst, 0);
                 }
-                self.last_draw = Some(*draw);
-                self.more_valid = true;
-                self.more_vfirst = vfirst;
-                self.more_cb = cmd;
+                if can_batch {
+                    self.last_draw = Some(*draw);
+                    self.more_valid = true;
+                    self.more_vfirst = vfirst;
+                    self.more_cb = cmd;
+                }
+            }
+            let draw_valid = replay_indexed.is_some() || (draw.ib_off == u32::MAX && !expand_fan);
+            if draw_valid && nx > 1 {
+                for &xsc in &xs[1..nx] {
+                    self.dev.device().cmd_set_scissor(cmd, 0, &[xsc]);
+                    self.bound_dyn.sc =
+                        (xsc.offset.x, xsc.offset.y, xsc.extent.width, xsc.extent.height);
+                    if let Some(cnt) = replay_indexed {
+                        self.dev.device().cmd_draw_indexed(cmd, cnt, 1, 0, vfirst as i32, 0);
+                    } else {
+                        self.dev.device().cmd_draw(cmd, draw.count, 1, vfirst, 0);
+                    }
+                }
+            }
+            if draw_valid && two_pass {
+                self.dev.device().cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe2);
+                self.bound_pipe = pipe2;
+                self.pipes_bound += 1;
+                if let Some(uoff2) = uber_off2 {
+                    self.dev.device().cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        layout,
+                        self.builder.uber_set_index,
+                        &[self.uber_set],
+                        &[uoff2],
+                    );
+                }
+                if let Some(cnt) = replay_indexed {
+                    self.dev.device().cmd_draw_indexed(cmd, cnt, 1, 0, vfirst as i32, 0);
+                } else {
+                    self.dev.device().cmd_draw(cmd, draw.count, 1, vfirst, 0);
+                }
+                if nx > 1 {
+                    for &xsc in xs[..nx - 1].iter().rev() {
+                        self.dev.device().cmd_set_scissor(cmd, 0, &[xsc]);
+                        self.bound_dyn.sc =
+                            (xsc.offset.x, xsc.offset.y, xsc.extent.width, xsc.extent.height);
+                        if let Some(cnt) = replay_indexed {
+                            self.dev.device().cmd_draw_indexed(cmd, cnt, 1, 0, vfirst as i32, 0);
+                        } else {
+                            self.dev.device().cmd_draw(cmd, draw.count, 1, vfirst, 0);
+                        }
+                    }
+                }
             }
             self.verts_drawn += u64::from(draw.count);
         }
@@ -5262,13 +5765,22 @@ impl DrawEngine {
         compat: &CompatRender,
         surf_pool: &mut SurfPool,
         rt_id: u32,
+        draw: &HleCmdDraw,
     ) -> bool {
         let Some((rt_img, w, h, fmt, swz)) = surf_pool
             .get_surf(rt_id)
             .filter(|s| {
                 !s.is_depth() && s.image != vk::Image::null() && s.scaled_w > 0 && s.scaled_h > 0
             })
-            .map(|s| (s.image, s.scaled_w, s.scaled_h, s.vk_fmt, Self::sample_swz(s)))
+            .map(|s| {
+                let mut swz = Self::sample_swz(s);
+                for st in 0..HLE_TSS_STAGES {
+                    if draw.tex[st] == rt_id {
+                        swz = swz.max(Self::stage_swz(draw, st, s));
+                    }
+                }
+                (s.image, s.scaled_w, s.scaled_h, s.vk_fmt, swz)
+            })
         else {
             self.active_snap = None;
             return false;
@@ -5560,14 +6072,20 @@ impl DrawEngine {
                     d.destroy_pipeline(p, None);
                 }
             }
-            for (_, (_, smp, _)) in self.samplers.drain() {
+            for (_, (_, smp, white, _, _)) in self.samplers.drain() {
                 if smp != vk::Sampler::null() {
                     d.destroy_sampler(smp, None);
                 }
+                if white != vk::Sampler::null() {
+                    d.destroy_sampler(white, None);
+                }
             }
-            for (_, _, smp) in self.retiring_smps.drain(..) {
+            for (_, _, smp, white) in self.retiring_smps.drain(..) {
                 if smp != vk::Sampler::null() {
                     d.destroy_sampler(smp, None);
+                }
+                if white != vk::Sampler::null() {
+                    d.destroy_sampler(white, None);
                 }
             }
             if self.default_sampler != vk::Sampler::null() {
@@ -5651,6 +6169,23 @@ impl DrawEngine {
         flat
     }
 
+    fn dither_mode(rs: &[u32], rt: Option<&VkSurf>) -> u8 {
+        let Some(rt) = rt else {
+            return 0;
+        };
+        if rs[RS_DITHERENABLE] == 0 || !rt.aspect.contains(vk::ImageAspectFlags::COLOR) {
+            return 0;
+        }
+        match rt.vk_fmt {
+            vk::Format::R5G6B5_UNORM_PACK16 | vk::Format::B5G6R5_UNORM_PACK16 => 1,
+            vk::Format::A1R5G5B5_UNORM_PACK16
+            | vk::Format::R5G5B5A1_UNORM_PACK16
+            | vk::Format::B5G5R5A1_UNORM_PACK16 => 2,
+            _ => 0,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal draw-state builder")]
     fn build_draw_state(
         &self,
         surf_pool: &SurfPool,
@@ -5658,9 +6193,13 @@ impl DrawEngine {
         rt_ds: (u32, vk::Format, u32, u32, vk::Format, bool, u32),
         topology: vk::PrimitiveTopology,
         tex_words: &[u32; 4],
+        stage_flags: u32,
+        border_own: (u8, [u32; 4]),
+        active_zeq: u8,
         decl: (u32, u16, u16, u16),
     ) -> BuiltDrawState {
         let (rt_id, color_fmt, rt_scale, _ds_id, depth_fmt, has_stencil, ds_xfmt) = rt_ds;
+        let (border_own_mask, border_cols) = border_own;
         let (decl_in, decl_ints, decl_cmps, decl_w1s) = decl;
         let rs = &self.state.rs;
         let caps = self.dev.caps();
@@ -5806,20 +6345,23 @@ impl DrawEngine {
             ff_vs.fvf |= FVF_DIFFUSE;
         }
 
-        // Depth mode, W-buffering, zclamp, zconst.
+        // Depth mode, W-buffering, zclamp (disabled under W-buf), and constant depth.
         let wff = !use_vsh && !rhw && draw.wscale > 0.0;
         let wbuf_bool = (use_vsh || rhw || wff)
             && has_ds
             && rs[RS_ZENABLE] == 2
             && !quirks.contains(GpuQuirks::NO_WBUF);
         let wbuf = u8::from(wbuf_bool);
-        let zclamp = u8::from(has_ds && rs[RS_ZENABLE] != 0 && self.state.zclamp != 0);
+        let zclamp =
+            u8::from(has_ds && rs[RS_ZENABLE] != 0 && !wbuf_bool && self.state.zclamp != 0);
+        let zcint = draw.zscale == 2.0f32.powi(-24) || draw.zscale == 2.0f32.powi(-16);
         let zconst = use_vsh
             && has_ds
             && rs[RS_ZENABLE] != 0
             && !wbuf_bool
             && draw.zconst >= 0.0
-            && rs[RS_SOLIDOFFSETENABLE] == 0;
+            && (rs[RS_SOLIDOFFSETENABLE] == 0 || zcint);
+        let mut zcv = draw.zconst;
 
         let mut vsh_key = VshKey::default();
         if use_vsh {
@@ -5854,19 +6396,56 @@ impl DrawEngine {
         }
 
         let fb_mask = self.fb_stages(surf_pool, draw, rt_id);
-        let sblend = self.signed_blend();
-        let mut blend_enable = rs[RS_ALPHABLENDENABLE] != 0;
-        let mut blend_op_raw = rs[RS_BLENDOP];
-        let mut sblend_eff = 0u8;
-        if blend_enable && (blend_op_raw == 0xF005 || blend_op_raw == 0xF006) {
-            if sblend != 0
-                && surf_pool
-                    .get_surf(rt_id)
-                    .is_some_and(|rt| rt.aspect.contains(vk::ImageAspectFlags::COLOR))
+        let lop = rs[RS_NV_LOGICOP];
+        let mut blend_enable = lop == 0 && rs[RS_ALPHABLENDENABLE] != 0;
+        let logic_op: u16 = if lop != 0 && caps.logic_op { lop as u16 } else { 0 };
+        let mut src_raw = if lop != 0 { 0 } else { rs[RS_SRCBLEND] };
+        let mut dst_raw = if lop != 0 { 0 } else { rs[RS_DESTBLEND] };
+        let mut blend_op_raw = if lop != 0 { 0x8006 } else { rs[RS_BLENDOP] };
+
+        let rt_surf = (rt_id != 0).then(|| surf_pool.get_surf(rt_id)).flatten();
+        if blend_enable
+            && (draw.rt_xa != 0
+                || rt_surf.is_some_and(|rt| {
+                    matches!(
+                        rt.desc.xfmt,
+                        crate::tex::XFMT_X8R8G8B8
+                            | crate::tex::XFMT_LIN_X8R8G8B8
+                            | crate::tex::XFMT_X1R5G5B5
+                            | crate::tex::XFMT_LIN_X1R5G5B5
+                    )
+                }))
+        {
+            src_raw = blend_factor_forced_alpha(src_raw);
+            dst_raw = blend_factor_forced_alpha(dst_raw);
+        }
+
+        let orig_blend = (src_raw, dst_raw, blend_op_raw);
+        let fade = if blend_enable { self.fade_two_pass(surf_pool, draw, rt_id) } else { 0 };
+        let mut two: u8 = 0;
+        let mut sblend_eff: u8 = 0;
+        if fade != 0 {
+            sblend_eff = fade;
+            two = fade + 1;
+            blend_op_raw = 0x800B;
+            src_raw = 1;
+        } else if blend_enable
+            && (blend_op_raw == 0xF005 || blend_op_raw == 0xF006)
+            && self.signed_eq() != 0
+            && self.sblend_two_pass(surf_pool, draw, rt_id)
+        {
+            sblend_eff = if blend_op_raw == 0xF006 { 3 } else { 4 };
+            two = if blend_op_raw == 0xF006 { 4 } else { 3 };
+            blend_op_raw = 0x8006;
+            src_raw = 1;
+            dst_raw = 1;
+        } else if blend_enable && (blend_op_raw == 0xF005 || blend_op_raw == 0xF006) {
+            let sb = self.signed_blend();
+            if sb != 0 && rt_surf.is_some_and(|rt| rt.aspect.contains(vk::ImageAspectFlags::COLOR))
             {
                 blend_enable = false;
                 blend_op_raw = 0x8006;
-                sblend_eff = sblend;
+                sblend_eff = sb;
             } else {
                 blend_op_raw = if blend_op_raw == 0xF005 { 0x800B } else { 0x8006 };
             }
@@ -5883,6 +6462,16 @@ impl DrawEngine {
             let mut ps_regs = [0u32; crate::shader::psh::PS_REGS];
             ps_regs.copy_from_slice(&rs[..crate::shader::psh::PS_REGS]);
             psh_key = PshKey::from_regs(&ps_regs);
+            psh_key.set_yuv(rs[RS_NV_YUV]);
+            for (s, &col) in border_cols.iter().enumerate() {
+                if ((border_own_mask >> s) & 1) != 0 {
+                    psh_key.compare |= psh_border_bit(s as u32);
+                    psh_key.ckey[s] = col;
+                }
+            }
+            if ((tex_words[0] | tex_words[1] | tex_words[2] | tex_words[3]) & TEX_CONV_MASK) != 0 {
+                psh_key.vol |= PSH_CONV;
+            }
             psh_key.alpha_test = alpha_test;
             psh_key.alpha_func = alpha_func;
             psh_key.fog = fog_mode;
@@ -5892,6 +6481,11 @@ impl DrawEngine {
             psh_key.out_bgra = out_bgra;
             psh_key.specular = spec_on;
             psh_key.point_sprite = u8::from(draw.prim == 0 && rs[RS_POINTSPRITEENABLE] != 0);
+            psh_key.two_side = u8::from(
+                rs[RS_TWOSIDEDLIGHTING] != 0
+                    && draw.prim >= 3
+                    && self.vsh_back.get(&draw.vsh).copied().unwrap_or(false),
+            );
             psh_key.fbfetch = fb_mask & 0x0F;
             psh_key.sblend = sblend_eff;
 
@@ -5913,28 +6507,34 @@ impl DrawEngine {
                         psh_key.dot_map |= cs << (16 + 4 * s);
                     }
                 }
+                let tm_cw = (psh_key.tex_modes >> (5 * s)) & 0x1F;
+                if matches!(
+                    tm_cw,
+                    PST_PROJECT2D | PST_PROJECT3D | PST_BUMPENVMAP | PST_BUMPENVMAP_LUM
+                ) {
+                    let cw_bits = tss[TSS_NV_CYLWRAP];
+                    if (cw_bits & 1) != 0 && tss[TSS_ADDRESSU] == 1 {
+                        psh_key.input_tex |= 1u32 << (22 + 2 * s);
+                    }
+                    if (cw_bits & 2) != 0 && tss[TSS_ADDRESSV] == 1 {
+                        psh_key.input_tex |= 1u32 << (23 + 2 * s);
+                    }
+                }
                 if ((psh_key.tsign() >> (4 * s)) & 0xF) != 0 && tss[TSS_MAGFILTER] == 1 {
                     psh_key.dot_map |= 1u32 << (12 + s);
                 }
-                let sfmt = Self::shadow_fmt(surf_pool, tid);
+                let mut sfmt = Self::shadow_fmt(surf_pool, tid);
+                if sfmt == 0 && tid != 0 && ((draw.tex_zcol >> s) & 1) != 0 {
+                    sfmt = 1;
+                    psh_key.shadow_col |= 1u8 << s;
+                }
                 if sfmt != 0 {
                     psh_key.shadow |= 1u8 << s;
                     psh_key.shadow_fmt |= sfmt << (2 * s);
                 }
                 let ko = tss[TSS_COLORKEYOP] & 3;
                 if ko != 0 && tid != 0 {
-                    let xf = surf_pool
-                        .get_tex(tid)
-                        .map(|t| t.src_xfmt)
-                        .or_else(|| surf_pool.get_surf(tid).map(|sf| sf.desc.xfmt))
-                        .unwrap_or(0);
-                    let noalpha = matches!(
-                        xf,
-                        crate::tex::XFMT_X8R8G8B8
-                            | crate::tex::XFMT_LIN_X8R8G8B8
-                            | crate::tex::XFMT_X1R5G5B5
-                            | crate::tex::XFMT_LIN_X1R5G5B5
-                    );
+                    let noalpha = Self::tex_noalpha(surf_pool, tid);
                     psh_key.tex_modes |= psh_ckey_bits(s as u32, ko, noalpha);
                     psh_key.ckey[s] =
                         tss[TSS_COLORKEYCOLOR] & if noalpha { 0x00FF_FFFF } else { 0xFFFF_FFFF };
@@ -5968,13 +6568,15 @@ impl DrawEngine {
                     {
                         psh_key.compare |= psh_tkind_bit(s as u32);
                     }
+                    let sh = ((psh_key.shadow >> s) & 1) != 0;
                     let samp2d = matches!(tm_eff, PST_DOT_ST | PST_BRDF | PST_DOT_ZW)
+                        || (tm_eff == PST_DOT_STR_3D && psh_key.tkind(s as u32))
                         || tm_eff > PST_DOT_RFLCT_SPEC_CONST
                         || (matches!(tm_eff, PST_PROJECT2D | PST_BUMPENVMAP | PST_BUMPENVMAP_LUM)
                             && !is_vol)
                         || (matches!(tm_eff, PST_DPNDNT_AR | PST_DPNDNT_GB) && s == 0);
-                    if samp2d
-                        && ((psh_key.shadow >> s) & 1) == 0
+                    let shadow2d = sh && !is_vol && matches!(tm_eff, PST_PROJECT2D | PST_PROJECT3D);
+                    if ((samp2d && !sh) || shadow2d)
                         && ((psh_key.fbfetch >> s) & 1) == 0
                         && (tex_words[s] & 0xFFFF) != 0
                     {
@@ -5996,36 +6598,24 @@ impl DrawEngine {
             }
         }
 
-        // 16-bit target ordered dithering (stored in `psh_key.dither` for both PSH & FF).
-        if sblend_eff == 0
-            && rs[RS_DITHERENABLE] != 0
-            && surf_pool
-                .get_surf(rt_id)
-                .is_some_and(|rt| rt.aspect.contains(vk::ImageAspectFlags::COLOR))
-        {
-            psh_key.dither = match color_fmt {
-                vk::Format::R5G6B5_UNORM_PACK16 | vk::Format::B5G6R5_UNORM_PACK16 => 1,
-                vk::Format::A1R5G5B5_UNORM_PACK16
-                | vk::Format::R5G5B5A1_UNORM_PACK16
-                | vk::Format::B5G5R5A1_UNORM_PACK16 => 2,
-                _ => 0,
-            };
+        // Color write mask (computed before 2D blend check).
+        let mut cw = nv2a_color_write_mask(rs[RS_COLORWRITEENABLE]);
+        if draw.rt_xa != 0 {
+            cw &= !8;
+        }
+        if out_bgra != 0 {
+            let r = (cw & 1) != 0;
+            let b = (cw & 4) != 0;
+            cw = (cw & !5) | u8::from(b) | (u8::from(r) << 2);
+        }
+
+        // 16-bit target ordered dithering (none when shader blends or logic op writes).
+        if sblend_eff == 0 && lop == 0 {
+            psh_key.dither = Self::dither_mode(rs, rt_surf);
         }
 
         // 2D draw at resolution scale > 1.
-        let mut console_tex = false;
-        for s in 0..HLE_TSS_STAGES {
-            if draw.tex[s] != 0
-                && ((draw.tex_unset >> s) & 1) == 0
-                && surf_pool.get_tex(draw.tex[s]).is_some()
-            {
-                console_tex = true;
-                break;
-            }
-        }
-        let two_d = rt_scale > 1
-            && console_tex
-            && (!has_ds || rs[RS_ZENABLE] == 0 || rs[RS_ZFUNC] == 0x207)
+        let flat_2d = rt_scale > 1
             && if use_vsh {
                 draw.flat2d != 0
             } else {
@@ -6033,9 +6623,39 @@ impl DrawEngine {
                     && self.state.mvp[7] == 0.0
                     && self.state.mvp[11] == 0.0)
             };
-        if use_psh {
-            psh_key.two_d = u8::from(two_d);
-        } else {
+        let used_tex = if flat_2d && use_psh { psh_tex_used(&psh_key) } else { 0x0F };
+        let mut console_tex = false;
+        for s in 0..HLE_TSS_STAGES {
+            if ((used_tex >> s) & 1) != 0
+                && draw.tex[s] != 0
+                && ((draw.tex_unset >> s) & 1) == 0
+                && (surf_pool.get_tex(draw.tex[s]).is_some()
+                    || ((tex_words[s] & TEX_NEAREST) != 0 && (stage_flags & (16u32 << s)) != 0))
+            {
+                console_tex = true;
+                break;
+            }
+        }
+        let own_read = rt_surf.is_some() && self.active_snap.is_some_and(|(sid, _)| sid == rt_id);
+        let two_d = flat_2d
+            && ((console_tex
+                && (!has_ds || rs[RS_ZENABLE] == 0 || rs[RS_ZFUNC] == 0x207 || draw.flat2d == 1))
+                || own_read);
+        if use_psh && two_d {
+            psh_key.two_d = 1;
+            for s in 0..HLE_TSS_STAGES {
+                if ((used_tex >> s) & 1) == 0 {
+                    psh_key.tex_modes &= !(0x1Fu32 << (5 * s));
+                }
+            }
+            if blend_enable && (cw & 7) != 0 && (fade != 0 || psh_key.sblend == 0) {
+                psh_key.two_d |= psh_2d_mix(
+                    orig_blend.0,
+                    orig_blend.1,
+                    if fade != 0 { 0x8006 } else { blend_op_raw },
+                );
+            }
+        } else if !use_psh {
             ff_ps.two_d = u8::from(two_d);
         }
 
@@ -6050,7 +6670,8 @@ impl DrawEngine {
             psh_key.vol |= PSH_ZCUT;
         }
 
-        // Polygon offset / depth bias + LESSEQUAL/GREATEREQUAL nudge + EQ_DEPTH_STEP.
+        // Polygon offset / depth bias, float depth zmove, constant-depth fold,
+        // and redraw tolerance (dropped on zinv GPUs and shadow volume faces).
         let depth_test = has_ds && rs[RS_ZENABLE] != 0;
         let depth_write = depth_test && rs[RS_ZWRITEENABLE] != 0;
         let tri = draw.prim >= 3;
@@ -6062,31 +6683,72 @@ impl DrawEngine {
             && zslope.is_finite()
             && zofs.is_finite()
             && (zslope != 0.0 || zofs != 0.0);
-        if depth_test
-            && tri
-            && rs[RS_ZWRITEENABLE] == 0
-            && (rs[RS_ZFUNC] == 0x203 || rs[RS_ZFUNC] == 0x206)
-        {
-            let d16 = matches!(ds_xfmt, crate::tex::XFMT_D16 | crate::tex::XFMT_LIN_D16);
-            let steps = if d16 { 1.0f32 } else { 16.0f32 };
-            zslope = if bias { zslope } else { 0.0 };
-            zofs = (if bias { zofs } else { 0.0 })
-                + if rs[RS_ZFUNC] == 0x203 { -steps } else { steps };
-            bias = true;
+
+        let mut zmove = 0.0f32;
+        if !zcint && draw.zscale > 1e-6 && bias && !wbuf_bool {
+            zmove = (zofs * draw.zscale).clamp(-1.0, 1.0);
+            zofs = 0.0;
+            bias = zslope != 0.0;
         }
-        let eq_tol = depth_test
-            && tri
-            && rs[RS_ZWRITEENABLE] == 0
-            && rs[RS_ZFUNC] == 0x202
-            && quirks.contains(GpuQuirks::EQ_DEPTH_STEP);
-        if eq_tol {
-            zslope = if bias { zslope } else { 0.0 };
-            zofs = (if bias { zofs } else { 0.0 }) - 1.0;
-            bias = true;
-            if use_psh {
-                psh_key.fbfetch |= self.active_zeq;
+        if zconst && bias && !(use_psh && (psh_key.vol & PSH_ZCUT) != 0) {
+            let st =
+                if draw.zscale == 2.0f32.powi(-24) { 1.0 / 16_777_215.0 } else { 1.0 / 65_535.0 };
+            zcv = (f64::from(draw.zconst) + f64::from(zofs) * st).clamp(0.0, 1.0) as f32;
+            zslope = 0.0;
+            zofs = 0.0;
+            bias = false;
+        }
+
+        let wfloat = wbuf_bool && !zcint;
+        let wapart = wbuf_bool && !caps.zinv;
+        let f16 = wfloat && matches!(ds_xfmt, crate::tex::XFMT_F16 | crate::tex::XFMT_LIN_F16);
+        let zsteps: u32 = if caps.zinv { 0 } else { 1 };
+        let zfunc = rs[RS_ZFUNC];
+        let redraw = if zfunc == 0x202 {
+            wapart || active_zeq != 0
+        } else {
+            (zfunc == 0x203 || zfunc == 0x206)
+                && if wbuf_bool { wapart } else { zsteps != 0 && !Self::volume_faces(rs) }
+        };
+        let mut eq_band = false;
+        let mut zrel = 0.0f32;
+        if depth_test && tri && rs[RS_ZWRITEENABLE] == 0 && redraw {
+            let d16 = matches!(ds_xfmt, crate::tex::XFMT_D16 | crate::tex::XFMT_LIN_D16);
+            let away = if zfunc == 0x206 { 1.0f32 } else { -1.0f32 };
+            let steps = if d16 {
+                1.0f32
+            } else if wbuf_bool {
+                2.0f32
+            } else if active_zeq != 0 && zfunc == 0x202 {
+                1.0f32
             } else {
-                ff_ps.fbfetch |= self.active_zeq;
+                zsteps as f32
+            };
+            eq_band = zfunc == 0x202;
+            if !bias {
+                zslope = 0.0;
+                zofs = 0.0;
+            }
+            if wfloat {
+                zrel = away * if f16 { 2.0f32.powi(-12) } else { 2.0f32.powi(-16) };
+            } else {
+                zofs += away * steps;
+                if wbuf_bool {
+                    zrel = away * 2.0f32.powi(-20);
+                }
+                if wbuf_bool || !eq_band {
+                    let sub_bits = self.dev.props().limits.sub_pixel_precision_bits.min(31);
+                    let redraw_slope = 2.0f32 / ((1u32 << sub_bits) as f32);
+                    zslope += away * redraw_slope / (rt_scale as f32);
+                }
+            }
+            bias = true;
+            if eq_band && active_zeq != 0 {
+                if use_psh {
+                    psh_key.fbfetch |= active_zeq;
+                } else {
+                    ff_ps.fbfetch |= active_zeq;
+                }
             }
         }
         zslope *= rt_scale as f32;
@@ -6102,15 +6764,6 @@ impl DrawEngine {
             (0.0, 0.0, bias)
         };
 
-        let mut cw = nv2a_color_write_mask(rs[RS_COLORWRITEENABLE]);
-        if draw.rt_xa != 0 {
-            cw &= !8;
-        }
-        if out_bgra != 0 {
-            let r = (cw & 1) != 0;
-            let b = (cw & 4) != 0;
-            cw = (cw & !5) | u8::from(b) | (u8::from(r) << 2);
-        }
         let ff_ccw = rs[RS_FRONTFACE] == 0x0901;
         let cull_mode = if rs[RS_CULLMODE] == 0 {
             0
@@ -6145,8 +6798,9 @@ impl DrawEngine {
         } else {
             0
         };
+        let psize: u16 = if topo_class == 0 { draw.psize.min(0x1FF) as u16 } else { 0 };
 
-        let depth_op = if eq_tol {
+        let depth_op = if eq_band {
             vk::CompareOp::LESS_OR_EQUAL.as_raw() as u8
         } else {
             d3d_compare_op(rs[RS_ZFUNC]).as_raw() as u8
@@ -6156,24 +6810,6 @@ impl DrawEngine {
         let stencil_fail = d3d_stencil_op(rs[RS_STENCILFAIL]).as_raw() as u8;
         let stencil_zfail = d3d_stencil_op(rs[RS_STENCILZFAIL]).as_raw() as u8;
         let stencil_pass = d3d_stencil_op(rs[RS_STENCILPASS]).as_raw() as u8;
-
-        let mut src_raw = rs[RS_SRCBLEND];
-        let mut dst_raw = rs[RS_DESTBLEND];
-        if blend_enable
-            && (draw.rt_xa != 0
-                || surf_pool.get_surf(rt_id).is_some_and(|rt| {
-                    matches!(
-                        rt.desc.xfmt,
-                        crate::tex::XFMT_X8R8G8B8
-                            | crate::tex::XFMT_LIN_X8R8G8B8
-                            | crate::tex::XFMT_X1R5G5B5
-                            | crate::tex::XFMT_LIN_X1R5G5B5
-                    )
-                }))
-        {
-            src_raw = blend_factor_forced_alpha(src_raw);
-            dst_raw = blend_factor_forced_alpha(dst_raw);
-        }
 
         // Only bake vertex input / dynamic state into `PipeKey` when the
         // corresponding dynamic state extension is absent.
@@ -6227,11 +6863,13 @@ impl DrawEngine {
             src_blend: d3d_blend_factor(src_raw).as_raw() as u8,
             dst_blend: d3d_blend_factor(dst_raw).as_raw() as u8,
             blend_op: d3d_blend_op(blend_op_raw).as_raw() as u8,
+            logic_op,
             color_write_mask: cw,
             cull_mode: if caps.eds1 { 0 } else { cull_mode },
             front_face_ccw: !caps.eds1 && ff_ccw,
             fill_mode,
             line_width_8,
+            psize,
             depth_bias_enable: !caps.eds2 && raster_bias,
             depth_test: !caps.eds1 && depth_test,
             depth_write: !caps.eds1 && depth_write,
@@ -6250,16 +6888,44 @@ impl DrawEngine {
             cur_diffuse: cur_diffuse_k,
         };
 
+        let pipe_key2 = if two != 0 {
+            let mut k2 = pipe_key.clone();
+            k2.psh_key.sblend = two;
+            k2.ff_ps.sblend = two;
+            k2.blend_op = d3d_blend_op(0x800B).as_raw() as u8;
+            if fade != 0 {
+                k2.blend_op = d3d_blend_op(0x8006).as_raw() as u8;
+                k2.src_blend = d3d_blend_factor(orig_blend.0).as_raw() as u8;
+                k2.dst_blend = d3d_blend_factor(1).as_raw() as u8;
+                k2.psh_key.dither = Self::dither_mode(rs, rt_surf);
+                if k2.psh_key.dither != 0 {
+                    k2.psh_key.sblend = 0;
+                    k2.ff_ps.sblend = 0;
+                }
+            }
+            Some(Box::new(k2))
+        } else {
+            None
+        };
+
         BuiltDrawState {
             pipe_key,
+            pipe_key2,
             topo_class,
             rhw,
             ff_ubo,
             cur_diffuse,
             wff,
             wbuf: wbuf_bool,
+            wfloat,
+            f16,
+            zcint,
             zconst,
+            zcv,
+            zmove,
+            zrel,
             two_d,
+            orig_blend,
             cull_mode,
             front_face_ccw: ff_ccw,
             depth_test,
@@ -6291,11 +6957,18 @@ impl DrawEngine {
             && self.vsh_progs.get(&pipe_key.vsh_hash).is_some_and(|slots| ffhw_is(slots));
         let fixed_fn_vs = !pipe_key.use_vsh || is_ffhw;
         let fs_depth = uber_fs_depth(&pipe_key.psh_key);
-        let fs_full = uber_fs_full(&pipe_key.psh_key);
+        let fs_form = if (pipe_key.color_write_mask == 0
+            || pipe_key.color_fmt == vk::Format::UNDEFINED)
+            && !uber_ps_drops(&pipe_key.psh_key)
+        {
+            UBER_NONE
+        } else {
+            uber_fs_form(&pipe_key.psh_key)
+        };
         let uk = UberPipeKey {
             fixed_fn_vs,
             fs_depth,
-            fs_full,
+            fs_form,
             color_fmt: pipe_key.color_fmt,
             depth_fmt: pipe_key.depth_fmt,
             has_stencil: pipe_key.has_stencil,
@@ -6322,7 +6995,7 @@ impl DrawEngine {
             gpl: Some(ctx.gpl),
             compiler: ctx.compiler,
         };
-        let p = self.builder.build_uber(&env, pipe_key, fixed_fn_vs, fs_depth, fs_full);
+        let p = self.builder.build_uber(&env, pipe_key, fixed_fn_vs, fs_depth, fs_form);
         if p != vk::Pipeline::null() {
             self.uber_pipelines.insert(uk, p);
         }
@@ -6387,7 +7060,6 @@ impl DrawEngine {
                 s.general
                     || !s.aspect.contains(vk::ImageAspectFlags::COLOR)
                     || s.vk_fmt == vk::Format::R8_UNORM
-                    || s.vk_fmt == vk::Format::R16_UNORM
                     || s.vk_fmt == vk::Format::R8G8_UNORM
                     || s.is_x_alpha()
             });
@@ -6437,6 +7109,7 @@ impl DrawEngine {
     }
 
     #[inline]
+    #[expect(clippy::too_many_arguments, reason = "internal per-stage texture/sampler resolver")]
     fn resolve_stage(
         &mut self,
         ctx: &mut DrawExecCtx<'_>,
@@ -6444,13 +7117,19 @@ impl DrawEngine {
         stage: usize,
         rt_id: u32,
         ff_mode: bool,
+        vec_stage: bool,
         flags: &mut u32,
-    ) -> (u32, u32, vk::Sampler, u32) {
+    ) -> (u32, u32, vk::Sampler, i32, u32, Option<u32>, u32) {
         let tid = draw.tex[stage];
-        let ord = (draw.tex_ord >> (2 * stage)) & 3;
+        let ord = Self::stage_ord(draw, stage);
         let is_lin = ((draw.tex_lin >> stage) & 1) != 0;
         let mut lod_down = 0u16;
-        let mut d16 = false;
+        let sfmt = if tid != 0 && ctx.surf_pool.get_tex(tid).is_none() {
+            Self::shadow_fmt(ctx.surf_pool, tid)
+        } else {
+            0
+        };
+        let d16 = !ff_mode && sfmt == 2;
         let (slot, tex_sig) = if tid == 0 {
             (0, 0)
         } else if let Some(t) = ctx.surf_pool.get_tex(tid) {
@@ -6486,13 +7165,11 @@ impl DrawEngine {
             (sl, sig)
         } else {
             lod_down = self.stage_lod_down(ctx.surf_pool, draw, stage, rt_id);
-            let sfmt = Self::shadow_fmt(ctx.surf_pool, tid);
             let force_white = ff_mode && sfmt != 0;
-            d16 = !ff_mode && sfmt == 2;
             let sl = if force_white {
                 0
             } else if tid == rt_id
-                && ((draw.taps >> stage) & 1) != 0
+                && Self::tapped(draw, stage)
                 && let Some(gidx) = self.gc_cur(ctx.surf_pool, draw, stage, rt_id)
             {
                 if is_lin {
@@ -6534,7 +7211,7 @@ impl DrawEngine {
                     (ts.scale, ts.general || ts.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
             {
-                if ((draw.taps >> stage) & 1) != 0
+                if Self::tapped(draw, stage)
                     && let Some(gidx) = self.gc_cur(ctx.surf_pool, draw, stage, rt_id)
                 {
                     if is_lin {
@@ -6563,39 +7240,77 @@ impl DrawEngine {
             (sl, tid | 0x8000_0000)
         };
 
+        let edge_u = ((draw.tex_edge >> stage) & 1) != 0;
+        let edge_v = ((draw.tex_edge >> (4 + stage)) & 1) != 0;
+        let mut tss_local = self.state.tss[stage];
+        if edge_u {
+            tss_local[TSS_ADDRESSU] = 3;
+        }
+        if edge_v {
+            tss_local[TSS_ADDRESSV] = 3;
+        }
+        let is_depth_stage = sfmt != 0 || ((draw.tex_zcol >> stage) & 1) != 0;
+        let mut border_own_col = if ff_mode {
+            None
+        } else {
+            self.border_own(ctx.surf_pool, &tss_local, tid, is_depth_stage)
+        };
+        let mut bc_override_kind = 0u64;
+        if let Some(col) = border_own_col
+            && (col == 0xFF00_0000 || col == 0xFFFF_FFFF)
+        {
+            tss_local[TSS_BORDERCOLOR] = col;
+            bc_override_kind = if col == 0xFF00_0000 { 1 } else { 2 };
+            border_own_col = None;
+        }
+        let border_two = border_own_col.is_some();
+        let filter_bits = Self::tex_nearest(&self.state.tss[stage])
+            | if (draw.taps & hle_draw_soft(stage)) != 0 { 2u32 << TEX_CONV_SHIFT } else { 0 };
+
+        let cache_key = u64::from(lod_down)
+            | (u64::from(d16) << 16)
+            | (u64::from(vec_stage) << 17)
+            | (u64::from(border_two) << 18)
+            | (u64::from(edge_u) << 19)
+            | (u64::from(edge_v) << 20)
+            | (bc_override_kind << 21);
         let cached = self.stage_smp_cache[stage];
-        if cached.0 == self.state_gen && cached.1 == lod_down && cached.2 == d16 {
-            return (slot, cached.3, cached.4, tex_sig);
+        if cached.0 == self.state_gen && cached.1 == cache_key {
+            return (slot, cached.2, cached.3, cached.4, tex_sig, border_own_col, filter_bits);
         }
 
-        let tss = &self.state.tss[stage];
-        let min_filter = (tss[TSS_MINFILTER] & 7) as u8;
+        let min_filter = (tss_local[TSS_MINFILTER] & 7) as u8;
         let sk = SamplerKey {
-            mag_filter: (tss[TSS_MAGFILTER] & 7) as u8,
+            mag_filter: (tss_local[TSS_MAGFILTER] & 7) as u8,
             min_filter,
-            mip_filter: (tss[TSS_MIPFILTER] & 7) as u8,
-            addr_u: (tss[TSS_ADDRESSU] & 7) as u8,
-            addr_v: (tss[TSS_ADDRESSV] & 7) as u8,
-            addr_w: (tss[TSS_ADDRESSW] & 7) as u8,
-            max_mip_level: tss[TSS_MAXMIPLEVEL].min(15) as u8,
-            border_color: tss[TSS_BORDERCOLOR],
-            lod_bias_bits: tss[TSS_MIPMAPLODBIAS],
+            mip_filter: (tss_local[TSS_MIPFILTER] & 7) as u8,
+            addr_u: (tss_local[TSS_ADDRESSU] & 7) as u8,
+            addr_v: (tss_local[TSS_ADDRESSV] & 7) as u8,
+            addr_w: (tss_local[TSS_ADDRESSW] & 7) as u8,
+            max_mip_level: tss_local[TSS_MAXMIPLEVEL].min(15) as u8,
+            border_color: tss_local[TSS_BORDERCOLOR],
+            lod_bias_bits: tss_local[TSS_MIPMAPLODBIAS],
             lod_down,
             d16,
-            own_aniso: if min_filter == 3 { tss[TSS_MAXANISOTROPY].min(255) as u8 } else { 0 },
-            forced_aniso: self.anisotropy,
+            own_aniso: if min_filter == 3 {
+                tss_local[TSS_MAXANISOTROPY].min(255) as u8
+            } else {
+                0
+            },
+            forced_aniso: if vec_stage { 0 } else { self.anisotropy },
+            border_two,
         };
-        let (smp_idx, smp_handle) = self.get_or_create_sampler(sk);
-        self.stage_smp_cache[stage] = (self.state_gen, lod_down, d16, smp_idx, smp_handle);
-        (slot, smp_idx, smp_handle, tex_sig)
+        let (smp_idx, smp_handle, lodb) = self.get_or_create_sampler(sk);
+        self.stage_smp_cache[stage] = (self.state_gen, cache_key, smp_idx, smp_handle, lodb);
+        (slot, smp_idx, smp_handle, lodb, tex_sig, border_own_col, filter_bits)
     }
 
-    fn get_or_create_sampler(&mut self, key: SamplerKey) -> (u32, vk::Sampler) {
+    fn get_or_create_sampler(&mut self, key: SamplerKey) -> (u32, vk::Sampler, i32) {
         self.smp_clock = self.smp_clock.wrapping_add(1);
         let cur = self.smp_clock;
         if let Some(entry) = self.samplers.get_mut(&key) {
-            entry.2 = cur;
-            return (entry.0, entry.1);
+            entry.4 = cur;
+            return (entry.0, entry.1, entry.3);
         }
         if self.next_sampler_slot >= MAX_SAMPLERS && self.free_smp_slots.is_empty() {
             // Table is full: retire the least-recently-used sampler (its slot
@@ -6604,11 +7319,11 @@ impl DrawEngine {
             if let Some((&evict_key, _)) = self
                 .samplers
                 .iter()
-                .filter(|&(_, &(slot, _, used))| slot != 0 && used < cur)
-                .min_by_key(|&(_, &(_, _, used))| used)
-                && let Some((slot, old_smp, _)) = self.samplers.remove(&evict_key)
+                .filter(|&(_, &(slot, _, _, _, used))| slot != 0 && used < cur)
+                .min_by_key(|&(_, &(_, _, _, _, used))| used)
+                && let Some((slot, old_smp, old_white, _, _)) = self.samplers.remove(&evict_key)
             {
-                self.retiring_smps.push_back((0, slot, old_smp));
+                self.retiring_smps.push_back((0, slot, old_smp, old_white));
             }
             return self.nearest_sampler(key, cur);
         }
@@ -6640,7 +7355,7 @@ impl DrawEngine {
             } else {
                 vk::BorderColor::FLOAT_OPAQUE_WHITE
             }
-        } else if bc_rgba[3] < 0.5 {
+        } else if bc_rgba[3] < 0.5 || key.border_two {
             vk::BorderColor::FLOAT_TRANSPARENT_BLACK
         } else if bc_rgba[0] + bc_rgba[1] + bc_rgba[2] < 1.5 {
             vk::BorderColor::FLOAT_OPAQUE_BLACK
@@ -6660,6 +7375,11 @@ impl DrawEngine {
         bias -= f32::from(key.lod_down) / 16.0;
         let lim = caps.max_lod_bias;
         bias = bias.clamp(-lim, lim);
+        let mut lodb = 0i32;
+        if !caps.lod_bias {
+            lodb = (bias * 16.0).round().clamp(-LODB_MAX as f32, LODB_MAX as f32) as i32;
+            bias = 0.0;
+        }
 
         let min_lod = f32::from(key.max_mip_level);
         let max_lod = if mip != 0 { vk::LOD_CLAMP_NONE } else { min_lod + 0.25 };
@@ -6685,7 +7405,15 @@ impl DrawEngine {
         }
         // SAFETY: Valid sampler create info on `self.dev`.
         let Ok(smp) = (unsafe { self.dev.device().create_sampler(&sci, None) }) else {
-            return (0, self.default_sampler);
+            return (0, self.default_sampler, 0);
+        };
+        let white = if key.border_two {
+            let sci_white = sci.border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE);
+            // SAFETY: Valid sampler create info on `self.dev`.
+            unsafe { self.dev.device().create_sampler(&sci_white, None) }
+                .unwrap_or(vk::Sampler::null())
+        } else {
+            vk::Sampler::null()
         };
         let idx = if let Some(recycled) = self.free_smp_slots.pop() {
             recycled
@@ -6694,12 +7422,12 @@ impl DrawEngine {
             self.next_sampler_slot += 1;
             slot
         };
-        self.samplers.insert(key, (idx, smp, cur));
-        self.write_sampler_slot(idx, smp);
-        (idx, smp)
+        self.samplers.insert(key, (idx, smp, white, lodb, cur));
+        self.write_sampler_slot(idx, smp, white);
+        (idx, smp, lodb)
     }
 
-    fn nearest_sampler(&mut self, key: SamplerKey, cur: u64) -> (u32, vk::Sampler) {
+    fn nearest_sampler(&mut self, key: SamplerKey, cur: u64) -> (u32, vk::Sampler, i32) {
         let best_key = self.samplers.keys().copied().max_by_key(|k| {
             let mut score = 0u32;
             if k.addr_u == key.addr_u && k.addr_v == key.addr_v && k.addr_w == key.addr_w {
@@ -6722,10 +7450,10 @@ impl DrawEngine {
         if let Some(bk) = best_key
             && let Some(entry) = self.samplers.get_mut(&bk)
         {
-            entry.2 = cur;
-            return (entry.0, entry.1);
+            entry.4 = cur;
+            return (entry.0, entry.1, entry.3);
         }
-        (0, self.default_sampler)
+        (0, self.default_sampler, 0)
     }
 
     fn write_image_slot(
@@ -6791,24 +7519,39 @@ impl DrawEngine {
         }
     }
 
-    fn write_sampler_slot(&self, slot: u32, smp: vk::Sampler) {
+    fn write_sampler_slot(&self, slot: u32, smp: vk::Sampler, white: vk::Sampler) {
         if !self.dev.caps().bindless || self.bindless_set == vk::DescriptorSet::null() {
             return;
         }
-        let info = [vk::DescriptorImageInfo {
+        let white_s = if white != vk::Sampler::null() { white } else { smp };
+        let i0 = [vk::DescriptorImageInfo {
             sampler: smp,
             image_view: vk::ImageView::null(),
             image_layout: vk::ImageLayout::UNDEFINED,
         }];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(self.bindless_set)
-            .dst_binding(1)
-            .dst_array_element(slot)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
-            .image_info(&info)];
-        // SAFETY: `self.bindless_set` is valid and `smp` is live.
+        let i1 = [vk::DescriptorImageInfo {
+            sampler: white_s,
+            image_view: vk::ImageView::null(),
+            image_layout: vk::ImageLayout::UNDEFINED,
+        }];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.bindless_set)
+                .dst_binding(1)
+                .dst_array_element(slot)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&i0),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.bindless_set)
+                .dst_binding(1)
+                .dst_array_element(MAX_SAMPLERS + slot)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&i1),
+        ];
+        let count = if self.dev.caps().border_two { 2 } else { 1 };
+        // SAFETY: `self.bindless_set` is valid and `smp`/`white_s` are live.
         unsafe {
-            self.dev.device().update_descriptor_sets(&writes, &[]);
+            self.dev.device().update_descriptor_sets(&writes[..count], &[]);
         }
     }
 
@@ -6962,7 +7705,7 @@ impl DrawEngine {
             | (((st as u32) >> 1) << 31)
     }
 
-    fn build_push_constants(&self, input: PushConstInput<'_>) -> PushConstants {
+    fn build_push_constants(&self, input: PushConstInput<'_>) -> (PushConstants, f32, f32) {
         let PushConstInput {
             surf_pool,
             draw,
@@ -6982,11 +7725,20 @@ impl DrawEngine {
         let guest_w = guest_w_u.max(1) as f32;
         let guest_h = guest_h_u.max(1) as f32;
 
+        let by_2d = built.two_d;
+        let corner = draw.aa_corner != 0
+            && self.state.aa != 0
+            && !by_2d
+            && draw.prim > vk::PrimitiveTopology::LINE_STRIP.as_raw() as u32;
+        let keep_place = ((aa_x > 1.0 || aa_y > 1.0) && !corner)
+            || (by_2d && draw.prim <= vk::PrimitiveTopology::LINE_STRIP.as_raw() as u32);
         let flags = stage_flags
             | (rt_scale.min(255) << 16)
             | (surf_pool.rscale().min(255) << 24)
-            | if aa_x > 1.0 || aa_y > 1.0 { TEXEL_EDGE_FLAG } else { 0 }
-            | if built.two_d { FLAT2D_FLAG } else { 0 };
+            | if keep_place { TEXEL_EDGE_FLAG } else { 0 }
+            | if by_2d { FLAT2D_FLAG } else { 0 }
+            | if aa_x > 1.0 { AA_X2_FLAG } else { 0 }
+            | if aa_y > 1.0 { AA_Y2_FLAG } else { 0 };
 
         let mut psc = [0u32; 20];
         if self.state.psh != 0 {
@@ -7030,6 +7782,7 @@ impl DrawEngine {
             }
         }
 
+        let full_vp = vp.w == 0 || vp.h == 0;
         let scr = if draw.vsh != 0 {
             [
                 f32::from_bits(built.lin_rects[0]),
@@ -7040,11 +7793,10 @@ impl DrawEngine {
         } else if built.rhw {
             [xs / aa_x, ys / aa_y, vp.offx, vp.offy]
         } else {
-            let full = vp.w == 0 || vp.h == 0;
-            let vx = if full { 0.0 } else { vp.x as f32 };
-            let vy = if full { 0.0 } else { vp.y as f32 };
-            let vw = if full { guest_w } else { vp.w as f32 };
-            let vh = if full { guest_h } else { vp.h as f32 };
+            let vx = if full_vp { 0.0 } else { vp.x as f32 };
+            let vy = if full_vp { 0.0 } else { vp.y as f32 };
+            let vw = if full_vp { guest_w } else { vp.w as f32 };
+            let vh = if full_vp { guest_h } else { vp.h as f32 };
             [
                 vw * 0.5 / aa_x,
                 -vh * 0.5 / aa_y,
@@ -7053,16 +7805,89 @@ impl DrawEngine {
             ]
         };
 
-        let mut pc = PushConstants {
-            mvp: self.state.mvp,
-            vp: [2.0 * aa_x / guest_w, -2.0 * aa_y / guest_h],
+        let mut min_depth = if built.zconst {
+            built.zcv
+        } else if draw.vsh == 0 && !built.rhw && !full_vp {
+            vp.minz
+        } else {
+            0.0
+        };
+        let mut max_depth = if built.zconst {
+            built.zcv
+        } else if draw.vsh == 0 && !built.rhw && !full_vp {
+            vp.maxz
+        } else {
+            1.0
+        };
+        let mut mvp = if draw.vsh != 0 { [0.0f32; 16] } else { self.state.mvp };
+        if draw.vsh != 0 {
+            let def = if pipe_key.vsh_key.fog_table != 0 { 0.0 } else { 1.0 };
+            let rot = (vfirst % 6) as usize;
+            for m in 0..6 {
+                let f = if draw.fog_carry_on != 0 {
+                    draw.fog_carry[(m + 6 - rot) % 6]
+                } else {
+                    f32::NAN
+                };
+                mvp[m] = if f.is_nan() { def } else { f };
+            }
+            let zfit = !built.wbuf && pipe_key.vsh_key.zfree == 0 && draw.zmax > draw.zmin;
+            let mut zlo = if zfit { draw.zmin } else { 0.0 };
+            let mut zhi = if zfit { draw.zmax } else { 1.0 };
+            if built.zmove != 0.0 && zfit {
+                zlo = zlo.max(-built.zmove);
+                zhi = zhi.min(1.0 - built.zmove);
+            }
+            let zr = zfit && zhi > zlo && (zlo > 0.0 || zhi < 1.0);
+            mvp[8] = if zr { zlo } else { 0.0 };
+            mvp[9] = if zr { 1.0 / (zhi - zlo) } else { 0.0 };
+            if zr {
+                min_depth = (zlo + built.zmove).clamp(0.0, 1.0);
+                max_depth = (zhi + built.zmove).clamp(0.0, 1.0);
+            }
+            let use_zinv = self.dev.caps().zinv
+                && built.zcint
+                && !built.wbuf
+                && pipe_key.vsh_key.zfree == 0
+                && draw.one_w == 0;
+            mvp[7] = if use_zinv { 1.0 } else { 0.0 };
+            if use_zinv {
+                std::mem::swap(&mut min_depth, &mut max_depth);
+            }
+            if built.wbuf {
+                let own = self.state.zclamp == 0 && draw.zmax > draw.zmin;
+                mvp[7] = if own && draw.zscale > 0.0 {
+                    draw.zmax / draw.zscale * (1.0 + 2.0f32.powi(-20))
+                } else {
+                    f32::MAX
+                };
+                if own && draw.zmin > 0.0 && draw.zscale > 0.0 {
+                    mvp[8] = draw.zmin / draw.zscale * (1.0 - 2.0f32.powi(-20));
+                }
+                mvp[9] = if built.wfloat {
+                    if built.f16 { WCUT_F16 } else { WCUT_F24 }
+                } else if pipe_key.depth_fmt == vk::Format::D32_SFLOAT_S8_UINT {
+                    WCUT_INT
+                } else {
+                    WCUT_NONE
+                };
+            }
+        }
+
+        let base_zscale = if built.wbuf && built.wff { draw.wscale } else { draw.zscale };
+        let pc = PushConstants {
+            mvp,
+            vp: [
+                2.0 * (if corner { 1.0 } else { aa_x }) / guest_w,
+                -2.0 * (if corner { 1.0 } else { aa_y }) / guest_h,
+            ],
             bump3,
             tex: *tex_words,
             tfactor: rs[RS_TEXTUREFACTOR],
             bumpl,
             alpha_ref: (rs[RS_ALPHAREF] & 0xFF) as f32 / 255.0,
             flags,
-            zscale: if built.wbuf && built.wff { draw.wscale } else { draw.zscale },
+            zscale: base_zscale * (1.0 + built.zrel),
             fog_color: rs[RS_FOGCOLOR],
             fog: [
                 f32::from_bits(rs[RS_FOGSTART]),
@@ -7074,19 +7899,7 @@ impl DrawEngine {
             scr,
             bump,
         };
-        if draw.vsh != 0 {
-            let def = if pipe_key.vsh_key.fog_table != 0 { 0.0 } else { 1.0 };
-            let rot = (vfirst % 6) as usize;
-            for m in 0..6 {
-                let f = if draw.fog_carry_on != 0 {
-                    draw.fog_carry[(m + 6 - rot) % 6]
-                } else {
-                    f32::NAN
-                };
-                pc.mvp[m] = if f.is_nan() { def } else { f };
-            }
-        }
-        pc
+        (pc, min_depth, max_depth)
     }
 
     fn alloc_dyn_bytes(&mut self, bytes: &[u8], align: u64) -> Option<u32> {
@@ -7183,6 +7996,11 @@ impl DrawEngine {
             0
         };
         cfg.pack_keys(&pipe_key.vsh_key, pipe_key.use_psh.then_some(&pipe_key.psh_key), nsteps);
+        cfg.words[3] = if pipe_key.topology == vk::PrimitiveTopology::POINT_LIST {
+            u32::from(pipe_key.psize)
+        } else {
+            0
+        };
         let mut bytes = [0u8; UBER_BYTES];
         for (chunk, &w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(cfg.as_slice()) {
             *chunk = w.to_ne_bytes();
@@ -7515,14 +8333,22 @@ impl DrawEngine {
 #[derive(Clone)]
 struct BuiltDrawState {
     pipe_key: PipeKey,
+    pipe_key2: Option<Box<PipeKey>>,
     topo_class: u8,
     rhw: bool,
     ff_ubo: bool,
     cur_diffuse: bool,
     wff: bool,
     wbuf: bool,
+    wfloat: bool,
+    f16: bool,
+    zcint: bool,
     zconst: bool,
+    zcv: f32,
+    zmove: f32,
+    zrel: f32,
     two_d: bool,
+    orig_blend: (u32, u32, u32),
     cull_mode: u8,
     front_face_ccw: bool,
     depth_test: bool,
@@ -7891,11 +8717,36 @@ mod tests {
         k.vstrides[0] = 32;
         k.vstrides[1] = 16;
         k.psh_key.count = 0x0001_0001;
+        k.psh_key.shadow_col = 0b0101;
+        k.psh_key.two_side = 1;
+        k.logic_op = 0x150A;
+        k.psize = 24;
 
         let bytes = k.to_bytes();
         let back = PipeKey::from_bytes(&bytes).expect("round-trip key");
         assert_eq!(back, k);
         assert_eq!(back.key_hash(), k.key_hash());
+    }
+
+    #[test]
+    fn cylwrap_text_emits_cyl_outputs_for_wrapped_stages() {
+        let vs = "\
+#version 450
+layout(location = 2) out vec4 vTex0;
+layout(location = 3) out vec4 vTex1;
+void main() {
+  vTex0 = vec4(0.5);
+  vTex1 = vec4(0.5);
+}
+";
+        // Stage 0 U+V (bits 22 and 23) + Stage 1 U only (bit 24).
+        let input_tex = (1u32 << 22) | (1u32 << 23) | (1u32 << 24);
+        let rewritten = cylwrap_text(vs, input_tex).expect("cylwrap rewrite");
+        assert!(rewritten.contains("void xbmn()"));
+        assert!(rewritten.contains("layout(location = 24) out vec4 vCyl0;"));
+        assert!(rewritten.contains("layout(location = 25) out vec4 vCyl1;"));
+        assert!(!rewritten.contains("vCyl2"));
+        assert!(rewritten.contains("vCyl0 = vec4(fract(vTex0.xy), fract(vTex0.xy + 0.5));"));
     }
 
     #[test]

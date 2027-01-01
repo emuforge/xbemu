@@ -122,8 +122,29 @@ impl<D: Decoder, C: Clock> Nv2a<D, C> {
             // A callback that came late spans whole periods.
             let n = (d + p / 2).checked_div(p).unwrap_or(1);
             let one = d.checked_div(n).unwrap_or(d);
-            if (1..=4).contains(&n) && one > 5_000_000 && one < 50_000_000 {
-                p = if p != 0 { (p as i64 + (one as i64 - p as i64) / 16) as u64 } else { one };
+            // Shortest interval accepted: 5 ms, or half the nominal period on
+            // displays above 200 Hz (240 Hz / 360 Hz) so single refreshes are
+            // not discarded.
+            let nominal0 = self.disp_nominal_ns.load(Ordering::Relaxed);
+            let lo =
+                if nominal0 != 0 && nominal0 / 2 < 5_000_000 { nominal0 / 2 } else { 5_000_000 };
+            if p == 0 {
+                if d > lo && d < 50_000_000 {
+                    let q = (d + nominal0 / 2).checked_div(nominal0).unwrap_or(1);
+                    let first = if (1..=4).contains(&q) && d.abs_diff(q * nominal0) <= nominal0 / 4
+                    {
+                        d / q
+                    } else {
+                        d
+                    };
+                    self.disp_period_ns.store(first, Ordering::Relaxed);
+                }
+            } else if (1..=4).contains(&n)
+                && one > lo
+                && one < 50_000_000
+                && d.abs_diff(n * p) <= p / 4
+            {
+                p = (p as i64 + (one as i64 - p as i64) / 16) as u64;
                 self.disp_period_ns.store(p, Ordering::Relaxed);
             }
         }
@@ -615,5 +636,18 @@ mod tests {
         let slot = r.nv.flip_slot(want as i64, FRAME_NS_60 as i64) as u64;
         assert_eq!((slot as i64 - g.vsync as i64 - g.at).rem_euclid(period as i64), 0);
         assert!(slot.abs_diff(want) <= period / 2 + 1);
+    }
+
+    #[test]
+    fn high_refresh_displays_above_200_hz_measure_single_refreshes() {
+        let r = rig();
+        let period = 4_166_667u64; // 240 Hz (< 5 ms)
+        r.nv.display_nominal(period);
+        feed(&r, period, 12);
+        let measured = r.nv.disp_period_ns.load(Ordering::Relaxed);
+        assert!(
+            measured.abs_diff(period) < 10_000,
+            "expected ~240 Hz period {period} ns, got {measured} ns"
+        );
     }
 }

@@ -10,9 +10,10 @@
 use std::fmt::Write as _;
 
 use super::{
-    ALPHA_CMP_GLSL, FB_ZEQ, NVPROJ_GLSL, NVRECT_GLSL, ShaderGenOpts, UNSNAP_GLSL, WBUF_CALC_GLSL,
-    WBUF_IN_GLSL, WBUF_STORE_GLSL, ZEQ_DECL_GLSL, glsl_fixed_slots, push_glsl, signed_blend_glsl,
-    zeq_test_glsl,
+    ALPHA_CMP_GLSL, CONV_GLSL, FB_ZEQ, FOGNAN_PS_GLSL, NEAREST_DIR_GLSL, NVPROJ_GLSL, NVRECT_GLSL,
+    ShaderGenOpts, WBUF_CALC_GLSL, WBUF_IN_GLSL, WBUF_STORE_GLSL, ZEQ_DECL_GLSL, conv_call_glsl,
+    d24_cut_glsl, glsl_fixed_slots, glsl_lod_bias, nearest_glsl, push_glsl, signed_blend_glsl,
+    two_d_glsl, zeq_test_glsl, zeq_wtest_glsl,
 };
 
 // ---- D3DPIXELSHADERDEF / render-state block indices ----
@@ -99,6 +100,29 @@ pub const PSH_RECT: u8 = 0x10;
 pub const PSH_RECT4: u8 = 0x20;
 /// `PshKey::vol` bit: quantize output depth to 24-bit integer depth steps.
 pub const PSH_ZCUT: u8 = 0x40;
+/// `PshKey::vol` bit: emit NV2A convolution filter helper (`QUINCUNX` / `GAUSSIANCUBIC`).
+pub const PSH_CONV: u8 = 0x80;
+
+/// Mask of cylinder-wrap bits (`u`/`v` per stage) inside [`PshKey::input_tex`].
+pub const PSH_CYLWRAP: u32 = 0xFF << 22;
+
+/// Sampler descriptor offset for the second white-border sampler set under
+/// `caps.border_two` (Qualcomm).
+pub const PSH_WHITE_AT: u32 = 256;
+
+/// GLSL YCbCr <-> RGB conversion helpers for `D3DRS_YUVENABLE` (WWF Raw
+/// Titantron).
+pub const YUV_GLSL: &str = "\
+const vec3 kYuvOff = vec3(16.0, 128.0, 128.0) / 255.0;\n\
+vec3 nvycc(vec3 c) {\n\
+  return kYuvOff + mat3(0.256633511, -0.148210826, 0.438932063, 0.504630318, -0.291433788,\n\
+                        -0.367676858, 0.097796573, 0.439644615, -0.071255205) * c;\n\
+}\n\
+vec3 nvrgb(vec3 v) {\n\
+  vec3 d = v - kYuvOff;\n\
+  float y = 1.1640625 * d.x;\n\
+  return vec3(y + 1.59765625 * d.z, y - 0.390625 * d.y - 0.8125 * d.z, y + 2.015625 * d.y);\n\
+}\n";
 
 /// Encodes color-key mode bits for `stage` into the upper bits of
 /// [`PshKey::tex_modes`].
@@ -113,6 +137,130 @@ pub const fn psh_ckey_bits(stage: u32, op: u32, noalpha: bool) -> u32 {
 #[must_use]
 pub const fn psh_tkind_bit(stage: u32) -> u32 {
     1u32 << (16 + stage)
+}
+
+/// Returns the two-sampler border-color bit for `stage` in [`PshKey::compare`].
+#[inline]
+#[must_use]
+pub const fn psh_border_bit(stage: u32) -> u32 {
+    1u32 << (25 + stage)
+}
+
+/// Packs 2D blend weight and neutral colour metadata into the upper bits of
+/// [`PshKey::two_d`] for `mix2d`.
+#[inline]
+#[must_use]
+pub const fn psh_2d_mix(src: u32, dst: u32, op: u32) -> u8 {
+    let weight = if src == 0x302 {
+        1u8
+    } else if src == 0x303 {
+        2u8
+    } else {
+        0u8
+    };
+    let nul = if op == 0x8006 || op == 0x800B {
+        match dst {
+            0 => {
+                if src == 0x306 && op == 0x8006 {
+                    6
+                } else {
+                    0
+                }
+            }
+            1 => {
+                if weight == 1 {
+                    1
+                } else {
+                    2
+                }
+            }
+            0x300 => {
+                if src == 0 {
+                    6
+                } else if src == 0x306 && op == 0x8006 {
+                    7
+                } else {
+                    0
+                }
+            }
+            0x301 => 2,
+            0x302 => {
+                if weight == 2 || src == 0 {
+                    4
+                } else {
+                    5
+                }
+            }
+            0x303 => {
+                if weight == 1 || src == 0 {
+                    1
+                } else {
+                    3
+                }
+            }
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    (weight << 1) | (nul << 3)
+}
+
+/// Returns a 4-bit mask of texture stages (`0..4`) whose fetched texels or
+/// coordinates influence the pixel shader output or discard behavior.
+#[must_use]
+pub fn psh_tex_used(k: &PshKey) -> u8 {
+    let mut h = [[0u8; 2]; 16];
+    h[8] = [1, 1];
+    h[9] = [2, 2];
+    h[10] = [4, 4];
+    h[11] = [8, 8];
+    h[12] = [0, 1];
+    let mut u = 0u8;
+    for s in 0..4u32 {
+        let m = (k.tex_modes >> (5 * s)) & 0x1F;
+        if m > PST_CLIPPLANE {
+            return 15;
+        }
+        if m == PST_CLIPPLANE || ((k.alpha_kill >> s) & 1) != 0 || k.ckey_op(s) != 0 {
+            u |= 1u8 << s;
+        }
+    }
+    let n = ((k.count & 0xFF) as usize).min(8);
+    for c in 0..n {
+        let ro = k.rgb_out[c];
+        let ao = k.alpha_out[c];
+        for i in (0..32u32).step_by(8) {
+            let ri = k.rgb_in[c] >> i;
+            let ai = k.alpha_in[c] >> i;
+            u |= h[(ri & 15) as usize][((ri >> 4) & 1) as usize]
+                | h[(ai & 15) as usize][((ai >> 4) & 1) as usize];
+        }
+        if ((ro | ao) & 0x4000) != 0 {
+            u |= h[12][1];
+        }
+        for i in (0..12u32).step_by(4) {
+            h[((ro >> i) & 15) as usize][0] = 0;
+            h[((ao >> i) & 15) as usize][1] = 0;
+        }
+        if (ro & 0x8_0000) != 0 {
+            h[((ro >> 4) & 15) as usize][1] = 0;
+        }
+        if (ro & 0x4_0000) != 0 {
+            h[(ro & 15) as usize][1] = 0;
+        }
+    }
+    if k.final_abcd == 0 && k.final_efg == 0 {
+        return u | h[12][0] | h[12][1];
+    }
+    h[14][0] = h[12][0];
+    for i in (0..32u32).step_by(8) {
+        let a = k.final_abcd >> i;
+        let e = if i != 0 { k.final_efg >> i } else { 0 };
+        u |= h[(a & 15) as usize][((a >> 4) & 1) as usize]
+            | h[(e & 15) as usize][((e >> 4) & 1) as usize];
+    }
+    u
 }
 
 /// Complete NV2A pixel-shader pipeline key.
@@ -182,10 +330,16 @@ pub struct PshKey {
     pub specular: u8,
     /// Signed blend emulation: `0` off, `1` `ADDSIGNED`, `2` `REVSUBTRACTSIGNED`.
     pub sblend: u8,
-    /// Non-zero for 2D draws at resolution scale `> 1` (enables `unsnap`/`snap2d`).
+    /// Non-zero for 2D draws at resolution scale `> 1` (bit 0 plus blend metadata
+    /// from [`psh_2d_mix`]).
     pub two_d: u8,
     /// Ordered dithering for 16-bit targets: `0` off, `1` R5G6B5, `2` 555.
     pub dither: u8,
+    /// Shadow-buffer stages (bits `0..4`) sampling a 32-bit colour target that
+    /// holds D24S8 words (depth in bytes A, R, G; Pandora Tomorrow).
+    pub shadow_col: u8,
+    /// Non-zero for two-sided lighting (`gl_FrontFacing` selects `vBack0`/`vBack1`).
+    pub two_side: u8,
 }
 
 impl PshKey {
@@ -251,6 +405,26 @@ impl PshKey {
     #[must_use]
     pub const fn tkind(&self, stage: u32) -> bool {
         ((self.compare >> (16 + stage)) & 1) != 0
+    }
+
+    /// Returns the 5-bit YCbCr conversion mask encoded in `compare[24:20]`.
+    #[inline]
+    #[must_use]
+    pub const fn yuv(&self) -> u32 {
+        (self.compare >> 20) & 0x1F
+    }
+
+    /// Encodes `RS_NV_YUV` bits into `compare[24:20]`.
+    #[inline]
+    pub fn set_yuv(&mut self, yuv: u32) {
+        self.compare = (self.compare & !(0x1F << 20)) | ((yuv & 0x1F) << 20);
+    }
+
+    /// Returns the 4-bit two-sampler border-color stage mask in `compare[28:25]`.
+    #[inline]
+    #[must_use]
+    pub const fn border(&self) -> u32 {
+        (self.compare >> 25) & 0xF
     }
 }
 
@@ -467,6 +641,30 @@ fn write_final_combiner(out: &mut String, k: &PshKey, half: &str) {
     out.push_str(", 0.0, 1.0);\n    outc = vec4(A * B + (1.0 - A) * C + D, G);\n  }\n");
 }
 
+fn rect_text(k: &PshKey) -> &'static str {
+    if (k.vol & PSH_RECT4) != 0 {
+        "  { uint r = floatBitsToUint(pc.scr[s]);\n\
+         \x20   if (r != 0u)\n\
+         \x20     uv = nvrectr(uv, r, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
+    } else if (k.vol & PSH_RECT) != 0 {
+        "  { uint r = floatBitsToUint(pc.fog.w);\n\
+         \x20   if (r != 0u && s == ((r >> 28 & 1u) | (r >> 30 & 2u)))\n\
+         \x20     uv = nvrect(uv, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
+    } else {
+        ""
+    }
+}
+
+fn write_border_read(out: &mut String, s: u32, colour: u32, from: usize) {
+    let copied = out[from..].to_owned();
+    let _ = writeln!(out, "  vec4 tw{s};\n  gWhite = {PSH_WHITE_AT}u;\n  {{");
+    out.push_str(&copied);
+    let _ = writeln!(
+        out,
+        "  tw{s} = t{s};\n  }}\n  gWhite = 0u;\n  t{s} += (tw{s} - t{s}) * col(0x{colour:08x}u);"
+    );
+}
+
 fn write_shadow_sample(out: &mut String, k: &PshKey, s: u32, project3d: bool) {
     const MAX_VALS: [&str; 4] = ["1.0", "16777215.0", "65535.0", "511.9375"];
     const OPS: [&str; 8] = [
@@ -489,19 +687,49 @@ fn write_shadow_sample(out: &mut String, k: &PshKey, s: u32, project3d: bool) {
     let _ = writeln!(
         out,
         "  vec4 t{s};\n\
-         \x20 {{ uint ti = pc.tex[{s}] & 0xFFFFu, si = pc.tex[{s}] >> 16;\n\
+         \x20 {{ uint ti = pc.tex[{s}] & 0xFFFFu, si = (pc.tex[{s}] >> 16) & 0x0FFFu;\n\
          \x20   vec3 pq = nvproj(vTex{s});\n\
-         \x20   vec2 uv = pq.xy;\n\
-         \x20   vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n\
+         \x20   vec2 uv = pq.xy;"
+    );
+    let rc = rect_text(k);
+    if !rc.is_empty() {
+        let _ = write!(out, "    {{ const uint s = {s}u;\n{rc}    }}\n");
+    }
+    let _ = writeln!(
+        out,
+        "    vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n\
          \x20   if ((pc.flags & (1u << {s}u)) != 0u)\n\
          \x20     uv /= sz / ((pc.flags & (256u << {s}u)) != 0u ? float(pc.flags >> 24) : 1.0);\n\
-         \x20   float m = {max_v}, r = {r};\n\
-         \x20   vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv) * m;\n\
-         \x20   vec4 p = vec4({op}(d, vec4(r)));\n\
-         \x20   vec2 f = fract(uv * sz - 0.5);\n\
-         \x20   t{s} = vec4(mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y));",
-        max_v = MAX_VALS[fmt],
-        op = OPS[func]
+         \x20   float m = {max_v}, r = {r};",
+        max_v = MAX_VALS[fmt]
+    );
+    if ((k.shadow_col >> s) & 1) != 0 {
+        // Colour target aliasing D24S8 words: depth in A, R, G bytes (Pandora Tomorrow).
+        out.push_str(
+            "    vec4 d = floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, 3) * 255.0 + 0.5) * 65536.0 +\n\
+             \x20       floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, 0) * 255.0 + 0.5) * 256.0 +\n\
+             \x20       floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, 1) * 255.0 + 0.5);\n",
+        );
+    } else {
+        out.push_str(
+            "    vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv) * m;\n",
+        );
+    }
+    if project3d && (fmt == 1 || fmt == 2) {
+        // Top-word float tolerance (1 + 2^-18): Far Cry Instincts water & Pandora Tomorrow.
+        let _ = writeln!(
+            out,
+            "    bool hi = r >= m && pq.z < m * 1.000003814697265625;\n\
+             \x20   vec4 p = vec4({op}(hi ? d - m : d, vec4(hi ? -0.5 : r)));",
+            op = OPS[func]
+        );
+    } else {
+        let _ = writeln!(out, "    vec4 p = vec4({op}(d, vec4(r)));", op = OPS[func]);
+    }
+    let _ = writeln!(
+        out,
+        "    vec2 f = fract(uv * sz - 0.5);\n\
+         \x20   t{s} = vec4(mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y));"
     );
     if k.debug == 17 {
         let _ = writeln!(out, "    shdbg = vec4(d.x / m, r / m, t{s}.x, 1.0);");
@@ -509,15 +737,15 @@ fn write_shadow_sample(out: &mut String, k: &PshKey, s: u32, project3d: bool) {
     out.push_str("  }\n");
 }
 
-fn write_alpha_kill(out: &mut String, k: &PshKey, s: u32, m: u32) {
+fn write_alpha_kill(out: &mut String, k: &PshKey, s: u32, m: u32, kill: &str) {
     if ((k.alpha_kill >> s) & 1) != 0
         && !matches!(m, PST_NONE | PST_PASSTHRU | PST_CLIPPLANE | PST_DOTPRODUCT)
     {
-        let _ = writeln!(out, "  if (t{s}.a == 0.0) discard;");
+        let _ = writeln!(out, "  if (t{s}.a == 0.0) {kill};");
     }
 }
 
-fn write_color_key(out: &mut String, k: &PshKey, s: u32, m: u32) {
+fn write_color_key(out: &mut String, k: &PshKey, s: u32, m: u32, kill: &str) {
     let op = k.ckey_op(s);
     if op == 0 || matches!(m, PST_NONE | PST_PASSTHRU | PST_CLIPPLANE | PST_DOTPRODUCT) {
         return;
@@ -526,7 +754,7 @@ fn write_color_key(out: &mut String, k: &PshKey, s: u32, m: u32) {
     let action = match op {
         1 => format!("t{s}.a = 0.0;"),
         2 => format!("t{s} = vec4(0.0);"),
-        _ => "discard;".to_owned(),
+        _ => format!("{kill};"),
     };
     let _ = writeln!(
         out,
@@ -577,7 +805,7 @@ vec4 sbilod(uint ti, uint si, vec2 uv, int l) {{\n\
   return vec4(bil(c[0], w), bil(c[1], w), bil(c[2], w), bil(c[3], w));\n\
 }}\n\
 vec4 samps(uint s, vec2 uv, vec4 f, bvec4 m, bool pt) {{\n\
-  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n\
+  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu;\n\
 {rect_code}\
   if ((pc.flags & (1u << s)) != 0u)\n\
     uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n\
@@ -603,9 +831,104 @@ vec4 samps(uint s, vec2 uv, vec4 f, bvec4 m, bool pt) {{\n\
     )
 }
 
+fn plain_2d(k: &PshKey, s: u32) -> bool {
+    ((k.tex_modes >> (5 * s)) & 0x1F) == PST_PROJECT2D
+        && !k.tkind(s)
+        && ((k.vol >> s) & 1) == 0
+        && ((k.shadow >> s) & 1) == 0
+        && ((k.fbfetch >> s) & 1) == 0
+        && !(s == 3 && k.point_sprite != 0)
+}
+
+fn write_main_start(out: &mut String, k: &PshKey, cyl_any: bool, opts: ShaderGenOpts) {
+    out.push_str("void main() {\n");
+    if k.two_side != 0 {
+        out.push_str(
+            "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n",
+        );
+    } else {
+        out.push_str("  vec4 v0 = vDiffuse, v1 = vSpecular;\n");
+    }
+    out.push_str("  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n");
+    let _ = writeln!(
+        out,
+        "  vec4 vTex3 = {};",
+        if k.point_sprite != 0 { "vec4(gl_PointCoord, 1.0, 1.0)" } else { "vTex3i" }
+    );
+    if cyl_any && k.two_d == 0 {
+        for s in 0..4u32 {
+            let cw = (k.input_tex >> (22 + 2 * s)) & 3;
+            if cw != 0 && !(s == 3 && k.point_sprite != 0) {
+                let _ = writeln!(
+                    out,
+                    "  vTex{s}.xy = nvcyl(vTex{s}, vCyl{s}, bvec2({}, {}), {s}u);",
+                    (cw & 1) != 0,
+                    (cw & 2) != 0
+                );
+            }
+        }
+    }
+    out.push_str(
+        "  gNd[0] = ndir(0u, vTex0); gNd[1] = ndir(1u, vTex1); gNd[2] = ndir(2u, vTex2); gNd[3] = ndir(3u, vTex3);\n",
+    );
+    if k.two_d != 0 {
+        out.push_str(
+            "  quad2d();\n\
+             \x20 gT0 = unsnap(vTex0); gT1 = unsnap(vTex1); gT2 = unsnap(vTex2); gT3 = unsnap(vTex3);\n",
+        );
+    }
+    for s in 0..4u32 {
+        if plain_2d(k, s) {
+            if k.two_d != 0 {
+                let _ = writeln!(out, "  flat2d({s}u, vTex{s});");
+            } else {
+                let _ = writeln!(out, "  vec4 vTex{s}S = vTex{s};");
+            }
+        }
+    }
+    if k.wbuf != 0 {
+        out.push_str(WBUF_CALC_GLSL);
+    }
+
+    let fd = if k.fog_abs != 0 { "abs(vFog)" } else { "vFog" };
+    match k.fog {
+        0 => out.push_str("  float fogf = 1.0;\n"),
+        1 => out.push_str("  float fogf = isnan(vFog) ? 1.0 : clamp(vFog, 0.0, 1.0);\n"),
+        2 => {
+            let _ = writeln!(out, "  float fogf = exp(-{fd} * pc.fog.z);");
+        }
+        3 => {
+            let _ = writeln!(out, "  float fd = {fd} * pc.fog.z;\n  float fogf = exp(-fd * fd);");
+        }
+        _ => {
+            let _ = writeln!(out, "  float fogf = (pc.fog.y - {fd}) / (pc.fog.y - pc.fog.x);");
+        }
+    }
+    if k.fog >= 2 {
+        let nan_pred = if opts.fognan { FOGNAN_PS_GLSL } else { "isnan(fogf)" };
+        let _ = writeln!(out, "  fogf = {nan_pred} ? 1.0 : clamp(fogf, 0.0, 1.0);");
+    }
+    if k.two_d == 0 {
+        out.push_str(
+            "  vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n\
+             \x20 float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n",
+        );
+        if k.debug == 17 {
+            out.push_str("  vec4 shdbg = vec4(0.0, 0.0, 0.0, 1.0);\n");
+        }
+    }
+}
+
 /// Generates GLSL 4.50 fragment shader source for an NV2A pixel-shader key.
 #[must_use]
 pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
+    let mut k_owned = *k;
+    if k_owned.two_d != 0 {
+        k_owned.debug = 0;
+    }
+    let k = &k_owned;
+    let kill = if k.two_d != 0 { "gDead = true" } else { "discard" };
+
     let mut out = String::with_capacity(8192);
     let interp = if k.flat != 0 { "flat " } else { "" };
 
@@ -622,21 +945,35 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
 
     let mut unsup = 0u32;
     let hilo1 = (0..3).any(|s| ((k.dot_map >> (4 * s)) & 7) == 4);
-
-    let rect_code = if (k.vol & PSH_RECT4) != 0 {
-        "  { uint r = floatBitsToUint(pc.scr[s]);\n\
-         \x20   if (r != 0u)\n\
-         \x20     uv = nvrectr(uv, r, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
-    } else if (k.vol & PSH_RECT) != 0 {
-        "  { uint r = floatBitsToUint(pc.fog.w);\n\
-         \x20   if (r != 0u && s == ((r >> 28 & 1u) | (r >> 30 & 2u)))\n\
-         \x20     uv = nvrect(uv, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
-    } else {
-        ""
-    };
+    let rect_code = rect_text(k);
+    let conv_call =
+        if (k.vol & PSH_CONV) != 0 { conv_call_glsl("ti", "si", "s", "uv") } else { String::new() };
+    let white = if k.border() != 0 { " | gWhite" } else { "" };
 
     let any_signed = (0..4u32).any(|s| signed_stage(k, s));
     let sfun = if any_signed { signed_helpers_glsl(rect_code) } else { String::new() };
+
+    let mut cyl_decl = String::new();
+    let mut cyl_any = false;
+    if k.two_d == 0 {
+        for s in 0..4u32 {
+            if ((k.input_tex >> (22 + 2 * s)) & 3) != 0 && !(s == 3 && k.point_sprite != 0) {
+                let _ = writeln!(cyl_decl, "layout(location = {}) in vec4 vCyl{s};", 24 + s);
+                cyl_any = true;
+            }
+        }
+        if cyl_any {
+            cyl_decl.push_str(
+                "vec2 nvcyl(vec4 t, vec4 w, bvec2 on, uint s) {\n\
+                 \x20 vec2 da = abs(dFdxCoarse(w.xy)) + abs(dFdyCoarse(w.xy));\n\
+                 \x20 vec2 db = abs(dFdxCoarse(w.zw)) + abs(dFdyCoarse(w.zw));\n\
+                 \x20 vec2 c = mix(w.xy, w.zw - 0.5, lessThan(db * 2.0, da));\n\
+                 \x20 bool ok = (pc.flags & (1u << s)) == 0u && abs(t.w - 1.0) < 1.0e-4;\n\
+                 \x20 return ok ? mix(t.xy, c, on) : t.xy;\n\
+                 }\n",
+            );
+        }
+    }
 
     let _ = write!(
         out,
@@ -660,7 +997,7 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
     if k.wbuf != 0 {
         out.push_str(WBUF_IN_GLSL);
     }
-    if (k.fbfetch & !FB_ZEQ) != 0 || k.sblend != 0 {
+    if (k.fbfetch & !FB_ZEQ) != 0 || k.sblend == 1 || k.sblend == 2 {
         out.push_str(
             "layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput uFb;\n",
         );
@@ -668,32 +1005,52 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
     if (k.fbfetch & FB_ZEQ) != 0 {
         out.push_str(ZEQ_DECL_GLSL);
     }
+    if k.two_side != 0 {
+        let _ = write!(
+            out,
+            "layout(location = 7) {interp}in vec4 vBack0;\n\
+             layout(location = 8) {interp}in vec4 vBack1;\n"
+        );
+    }
     out.push_str("layout(location = 0) out vec4 oColor;\n");
     out.push_str("vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n");
     out.push_str(NVPROJ_GLSL);
+    out.push_str(NEAREST_DIR_GLSL);
     if k.two_d != 0 {
-        out.push_str(UNSNAP_GLSL);
+        out.push_str(&two_d_glsl());
     }
     if (k.vol & (PSH_RECT | PSH_RECT4)) != 0 {
         out.push_str(NVRECT_GLSL);
     }
+    if (k.vol & PSH_CONV) != 0 {
+        out.push_str(CONV_GLSL);
+    }
+    if k.border() != 0 {
+        out.push_str("uint gWhite = 0u;\n");
+    }
+    let near_ti = nearest_glsl("ti");
     let _ = write!(
         out,
-        "vec4 samp(uint s, vec2 uv) {{\n\
-         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n\
+        "vec4 samp1(uint s, vec2 uv) {{\n\
+         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu{white};\n\
          {rect_code}\
          \x20 if ((pc.flags & (1u << s)) != 0u)\n\
          \x20   uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n\
          \x20         ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n\
+         {near_ti}\
+         {conv_call}\
          \x20 return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n\
          }}\n\
+         vec4 samp(uint s, vec2 uv) {{\n\
+         \x20 return samp1(s, uv);\n\
+         }}\n\
          vec4 samp3(uint s, vec3 uvw) {{\n\
-         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n\
+         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu{white};\n\
          \x20 return texture(sampler3D(uTex3D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uvw);\n\
          }}\n\
          vec4 sampc(uint s, vec3 dir) {{\n\
          \x20 if (dir == vec3(0.0)) return vec4(0.0, 0.0, 0.0, 1.0);\n\
-         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n\
+         \x20 uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu;\n\
          \x20 return texture(samplerCube(uTexCube[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), dir);\n\
          }}\n\
          vec3 dmap(uint m, vec4 c) {{\n\
@@ -716,6 +1073,9 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
             ""
         }
     );
+    if (k.yuv() & 0x10) != 0 {
+        out.push_str(YUV_GLSL);
+    }
     out.push_str(&sfun);
     if ((k.compare >> 16) & 0xF) != 0 {
         out.push_str(
@@ -726,7 +1086,7 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
              \x20 return vec2(d.z > 0.0 ? d.x : -d.x, d.y) / a.z;\n\
              }\n\
              vec4 samp2(uint s, vec2 uv) {\n\
-             \x20 uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n\
+             \x20 uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu;\n\
              \x20 return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n\
              }\n",
         );
@@ -739,67 +1099,62 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
              }\n",
         );
     }
+    out.push_str(&cyl_decl);
 
-    out.push_str("void main() {\n  vec4 v0 = vDiffuse, v1 = vSpecular;\n");
     if k.two_d != 0 {
-        out.push_str(
-            "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n",
+        let plain: u32 = (0..4u32).map(|s| u32::from(plain_2d(k, s))).sum();
+        let fn_name = if plain > 1 { "read2d" } else { "samp2d" };
+        let lodb_add = if opts.lod_bias { " + lodb(si)" } else { "" };
+        let lodb_grad = if opts.lod_bias { "  z *= exp2(-lodb(si));\n" } else { "" };
+        let _ = write!(
+            out,
+            "vec4 {fn_name}(uint s, uint i) {{\n\
+             \x20 uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu{white};\n\
+             \x20 vec2 uv = at2d(s, i), z = vec2(1.0);\n\
+             {rect_code}\
+             \x20 if ((pc.flags & (1u << s)) != 0u) {{\n\
+             \x20   z = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n\
+             \x20       ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n\
+             \x20   uv /= z;\n\
+             \x20 }}\n\
+             {near_ti}\
+             {conv_call}\
+             \x20 if (i != 0u || gG[s])\n\
+             \x20   return textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, gL[s]{lodb_add});\n\
+             {lodb_grad}\
+             \x20 return textureGrad(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, gX[s] / z, gY[s] / z);\n\
+             }}\n"
         );
-    } else {
-        out.push_str("  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n");
-    }
-    let vtex3_init = if k.point_sprite != 0 {
-        "vec4(gl_PointCoord, 1.0, 1.0)"
-    } else if k.two_d != 0 {
-        "unsnap(vTex3i)"
-    } else {
-        "vTex3i"
-    };
-    let _ = writeln!(out, "  vec4 vTex3 = {vtex3_init};");
-
-    for s in 0..4u32 {
-        if ((k.tex_modes >> (5 * s)) & 0x1F) == PST_PROJECT2D
-            && !k.tkind(s)
-            && ((k.vol >> s) & 1) == 0
-            && ((k.shadow >> s) & 1) == 0
-            && ((k.fbfetch >> s) & 1) == 0
-            && !(s == 3 && k.point_sprite != 0)
-        {
-            if k.two_d != 0 {
-                let _ = writeln!(out, "  vec4 vTex{s}S = snap2d({s}u, vTex{s});");
+        if plain > 1 {
+            if !white.is_empty() {
+                out.push_str(
+                    "vec4 gS[8];\n\
+                     vec4 samp2d(uint s, uint i) {\n\
+                       uint c = s + (gWhite != 0u ? 4u : 0u);\n\
+                       if (i == 0u || gG[s]) gS[c] = read2d(s, i);\n\
+                       return gS[c];\n\
+                     }\n",
+                );
             } else {
-                let _ = writeln!(out, "  vec4 vTex{s}S = vTex{s};");
+                out.push_str(
+                    "vec4 gS[4];\n\
+                     vec4 samp2d(uint s, uint i) {\n\
+                       if (i == 0u || gG[s]) gS[s] = read2d(s, i);\n\
+                       return gS[s];\n\
+                     }\n",
+                );
             }
         }
-    }
-
-    if k.wbuf != 0 {
-        out.push_str(WBUF_CALC_GLSL);
-    }
-
-    let fd = if k.fog_abs != 0 { "abs(vFog)" } else { "vFog" };
-    match k.fog {
-        0 => out.push_str("  float fogf = 1.0;\n"),
-        1 => out.push_str("  float fogf = isnan(vFog) ? 1.0 : clamp(vFog, 0.0, 1.0);\n"),
-        2 => {
-            let _ = writeln!(out, "  float fogf = exp(-{fd} * pc.fog.z);");
-        }
-        3 => {
-            let _ = writeln!(out, "  float fd = {fd} * pc.fog.z;\n  float fogf = exp(-fd * fd);");
-        }
-        _ => {
-            let _ = writeln!(out, "  float fogf = (pc.fog.y - {fd}) / (pc.fog.y - pc.fog.x);");
-        }
-    }
-    if k.fog >= 2 {
-        out.push_str("  fogf = isnan(fogf) ? 1.0 : clamp(fogf, 0.0, 1.0);\n");
-    }
-    out.push_str(
-        "  vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n\
-         \x20 float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n",
-    );
-    if k.debug == 17 {
-        out.push_str("  vec4 shdbg = vec4(0.0, 0.0, 0.0, 1.0);\n");
+        out.push_str(
+            "vec4 gT0, gT1, gT2, gT3;\n\
+             vec4 pix(uint pl, vec4 v0, vec4 v1, float fogf) {\n\
+               vec4 vTex0 = gT0, vTex1 = gT1, vTex2 = gT2, vTex3 = gT3;\n\
+               vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n\
+               float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n\
+               gDead = false;\n",
+        );
+    } else {
+        write_main_start(&mut out, k, cyl_any, opts);
     }
 
     for s in 0..4u32 {
@@ -830,17 +1185,18 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
                 "  vec4 t{s} = subpassLoad(uFb){};",
                 if k.out_bgra != 0 { ".bgra" } else { "" }
             );
-            write_alpha_kill(&mut out, k, s, m);
-            write_color_key(&mut out, k, s, m);
+            write_alpha_kill(&mut out, k, s, m, kill);
+            write_color_key(&mut out, k, s, m, kill);
             continue;
         }
         if ((k.shadow >> s) & 1) != 0 && (m == PST_PROJECT2D || m == PST_PROJECT3D) {
             write_shadow_sample(&mut out, k, s, m == PST_PROJECT3D);
-            write_alpha_kill(&mut out, k, s, m);
-            write_color_key(&mut out, k, s, m);
+            write_alpha_kill(&mut out, k, s, m, kill);
+            write_color_key(&mut out, k, s, m, kill);
             continue;
         }
 
+        let from = out.len();
         match m {
             PST_NONE => {
                 let _ = writeln!(out, "  vec4 t{s} = vec4(0.0, 0.0, 0.0, 1.0);");
@@ -854,7 +1210,7 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
                 for (c, &ch) in COMPS.iter().enumerate() {
                     let op =
                         if ((k.compare >> (4 * s + (c as u32))) & 1) != 0 { ">=" } else { "<" };
-                    let _ = writeln!(out, "  if (vTex{s}.{ch} {op} 0.0) discard;");
+                    let _ = writeln!(out, "  if (vTex{s}.{ch} {op} 0.0) {kill};");
                 }
             }
             PST_PROJECT2D => {
@@ -868,8 +1224,10 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
                 } else if ((k.vol >> s) & 1) != 0 {
                     let _ =
                         writeln!(out, "  vec4 t{s} = samp3({s}u, vec3(nvproj(vTex{s}).xy, 0.0));");
+                } else if k.two_d != 0 && plain_2d(k, s) {
+                    let _ = writeln!(out, "  vec4 t{s} = samp2d({s}u, pl);");
                 } else {
-                    let suffix = if s == 3 && k.point_sprite != 0 { "" } else { "S" };
+                    let suffix = if plain_2d(k, s) { "S" } else { "" };
                     let _ = writeln!(out, "  vec4 t{s} = samp({s}u, nvproj(vTex{s}{suffix}).xy);");
                 }
             }
@@ -932,15 +1290,17 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
                     let _ = writeln!(
                         out,
                         "  vec4 t{s};\n\
-                         \x20 {{ uint ti = pc.tex[{s}] & 0xFFFFu, si = pc.tex[{s}] >> 16;\n\
+                         \x20 {{ uint ti = pc.tex[{s}] & 0xFFFFu, si = (pc.tex[{s}] >> 16) & 0x0FFFu{white};\n\
                          \x20   t{s} = texture(sampler2D(uTex2D[nonuniformEXT(ti)], \
                          uSmp[nonuniformEXT(si)]), {tn}.{swz}); }}"
                     );
                 }
             }
             PST_DOT_STR_3D => {
+                // 2D texture under DOT_STR_3D uses samp() so linear texel scaling
+                // applies (Matrix: Path of Neo metal hand).
                 if k.tkind(s) {
-                    let _ = writeln!(out, "  vec4 t{s} = samp2({s}u, vec2(dot1, dot2));");
+                    let _ = writeln!(out, "  vec4 t{s} = samp({s}u, vec2(dot1, dot2));");
                 } else {
                     let _ = writeln!(out, "  vec4 t{s} = samp3({s}u, vec3(dot1, dot2, dot3));");
                 }
@@ -984,6 +1344,10 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
             }
         }
 
+        if ((k.border() >> s) & 1) != 0 {
+            write_border_read(&mut out, s, k.ckey[s as usize], from);
+        }
+
         if signed_stage(k, s) {
             let g = (k.tsign() >> (4 * s)) & 15;
             let mask = format!(
@@ -1003,18 +1367,26 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
                 let _ = writeln!(out, "  vec4 tr{s} = t{s};");
                 if m == PST_PROJECT2D && ((k.vol >> s) & 1) == 0 {
                     let pt = ((k.tpoint() >> s) & 1) != 0;
-                    let _ = writeln!(
-                        out,
-                        "  t{s} = samps({s}u, nvproj(vTex{s}).xy, t{s}, {mask}, {pt});"
-                    );
+                    let uv_expr = if k.two_d != 0 && plain_2d(k, s) {
+                        format!("at2d({s}u, pl)")
+                    } else {
+                        format!("nvproj(vTex{s}).xy")
+                    };
+                    let _ = writeln!(out, "  t{s} = samps({s}u, {uv_expr}, t{s}, {mask}, {pt});");
                 } else {
                     let _ = writeln!(out, "  t{s} = mix(t{s}, sgn4(t{s}), {mask});");
                 }
             }
         }
 
-        write_alpha_kill(&mut out, k, s, m);
-        write_color_key(&mut out, k, s, m);
+        if ((k.yuv() >> s) & 1) != 0
+            && !matches!(m, PST_NONE | PST_PASSTHRU | PST_CLIPPLANE | PST_DOTPRODUCT)
+        {
+            let _ = writeln!(out, "  t{s}.rgb = nvycc(t{s}.rgb);");
+        }
+
+        write_alpha_kill(&mut out, k, s, m, kill);
+        write_color_key(&mut out, k, s, m, kill);
     }
 
     out.push_str(
@@ -1026,17 +1398,39 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
     }
     write_final_combiner(&mut out, k, half);
     out.push_str("  outc = clamp(outc, 0.0, 1.0);\n");
+    if (k.yuv() & 0x10) != 0 {
+        out.push_str("  outc.rgb = clamp(nvrgb(outc.rgb), 0.0, 1.0);\n");
+    }
 
     if k.alpha_test != 0 && k.alpha_func < 8 {
         let cmp = ALPHA_CMP_GLSL[usize::from(k.alpha_func)];
         let _ = writeln!(
             out,
             "  {{ float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n\
-             \x20   if (!({cmp})) discard; }}"
+             \x20   if (!({cmp})) {kill}; }}"
+        );
+    }
+    if k.two_d != 0 {
+        out.push_str("  return outc;\n}\n");
+        write_main_start(&mut out, k, false, opts);
+        let _ = write!(
+            out,
+            "  vec4 outc = pix(0u, v0, v1, fogf), c1 = outc, c2 = outc, c3 = outc;\n\
+             \x20 bvec4 x = bvec4(gDead);\n\
+             \x20 if (gOn.x) {{ c1 = pix(1u, v0, v1, fogf); x.y = gDead; }}\n\
+             \x20 if (gOn.y) {{ c2 = pix(2u, v0, v1, fogf); x.z = gDead; }}\n\
+             \x20 if (gOn.x && gOn.y) {{ c3 = pix(3u, v0, v1, fogf); x.w = gDead; }}\n\
+             \x20 if (gOn.x || gOn.y) outc = mix2d({two_d}u, outc, c1, c2, c3, x);\n\
+             \x20 if (x.x) discard;\n",
+            two_d = k.two_d
         );
     }
     if (k.fbfetch & FB_ZEQ) != 0 {
-        out.push_str(zeq_test_glsl(k.fbfetch));
+        if k.wbuf != 0 {
+            out.push_str(&zeq_wtest_glsl(k.fbfetch));
+        } else {
+            out.push_str(zeq_test_glsl(k.fbfetch));
+        }
     }
 
     const DBG: [&str; 17] = [
@@ -1080,13 +1474,19 @@ pub fn psh_gen_fs(k: &PshKey, opts: ShaderGenOpts) -> PshGenOutput {
     } else if (k.vol & PSH_ZCUT) != 0 {
         out.push_str(
             "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n\
-             \x20       max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n\
-             \x20   gl_FragDepth = clamp(floor(gl_FragCoord.z * 16777215.0 + zo) / 16777215.0, 0.0, 1.0); }\n",
+             \x20       max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n",
         );
+        out.push_str(&d24_cut_glsl("zo"));
+        out.push_str("  }\n");
     }
     out.push_str("}\n");
 
-    let glsl = if opts.fixed_slots { glsl_fixed_slots(&out) } else { out };
+    let mut glsl = if opts.fixed_slots { glsl_fixed_slots(&out) } else { out };
+    if opts.lod_bias
+        && let Some(rewritten) = glsl_lod_bias(&glsl)
+    {
+        glsl = rewritten;
+    }
     PshGenOutput { glsl, unsupported_modes: unsup }
 }
 

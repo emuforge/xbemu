@@ -13,8 +13,9 @@ use crate::vsh_cpu::{
 };
 
 use super::{
-    NVDOT_GLSL, SNAP_OUT_GLSL, ShaderGenOpts, ZCLAMP_GLSL, ZW_NUDGE_GLSL, mulz_glsl, push_glsl,
-    subpixel_glsl, texel_edge_glsl, znorm_glsl,
+    ARL_OVER_GLSL, FOGNAN_VS_GLSL, NVDOT_GLSL, POINT_AA_GLSL, SNAP_OUT_GLSL, ShaderGenOpts,
+    ZCLAMP_GLSL, ZW_NUDGE_GLSL, aa_corner_glsl, mulz_glsl, push_glsl, subpixel_glsl,
+    texel_edge_glsl, zclip_glsl, zclip_inv_glsl, znorm_glsl, zrange_glsl,
 };
 
 /// Maximum number of instruction slots in an NV2A vertex program.
@@ -77,12 +78,19 @@ pub struct VshUse {
     /// Constant index `c[wpos]` dotted with `v0` to produce `oPos.w` (directly
     /// or via `MOV`), or `-1` otherwise.
     pub wpos: i16,
+    /// `true` when `wpos` was formed by `DPH v0, c[wpos]` (treating `v0.w` as
+    /// `1.0`, Halo menu text).
+    pub wdph: bool,
     /// Dependency bits (`VSH_WDEP_*`) for `oPos.w` when `wpos < 0` (`0` means
     /// constants only).
     pub wdep: u8,
     /// `true` when `oPos.z` follows the XDK viewport transform pattern
     /// (`* c[58].z + c[59].z`).
     pub zvp: bool,
+    /// `4 * constant + component` when `oPos.z` is a direct `MOV` of a static
+    /// constant component (directly or through temporaries), or `-1` otherwise
+    /// (Crash Twinsanity sky, Madden NFL 2002 shadows).
+    pub zc: i16,
 }
 
 /// Shared NV2A vertex-program arithmetic helper library body in GLSL 4.50
@@ -370,9 +378,9 @@ fn write_output(out: &mut String, o: &Output, val: &str, fogw: &mut bool) {
             }
         }
         RegisterType::Address => {
-            // Add a small bias above fp32 error so computed whole-number bone
-            // indices do not round down by one on floor.
-            let _ = writeln!(out, "    A0 = int(floor({val}.x + 1.0 / 1024.0));");
+            // Add a 1/16384 bias so computed whole-number bone indices do not
+            // round down while keeping small negative fractions intact (Ed, Edd n Eddy).
+            let _ = writeln!(out, "    A0 = int(floor({val}.x + {ARL_OVER_GLSL}));");
         }
         _ => {}
     }
@@ -416,7 +424,7 @@ fn write_head(out: &mut String, k: &VshKey, opts: ShaderGenOpts) {
     out.push_str(mulz_glsl(opts.mulz_min));
     out.push_str(NVDOT_GLSL);
     out.push_str(VSH_LIB_BODY_GLSL);
-    out.push_str("void main() {\n  vSnap = vec4(0.0);\n");
+    out.push_str("void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
 
     for i in 0..16u32 {
         let bit = 1u32 << i;
@@ -457,7 +465,14 @@ fn write_head(out: &mut String, k: &VshKey, opts: ShaderGenOpts) {
     );
 }
 
-fn write_tail(out: &mut String, k: &VshKey, fogw: bool, carry: bool, opts: ShaderGenOpts) {
+fn write_tail(
+    out: &mut String,
+    k: &VshKey,
+    fogw: bool,
+    carry: bool,
+    points: bool,
+    opts: ShaderGenOpts,
+) {
     let d1 = if k.spec_off != 0 { "vec4(0.0, 0.0, 0.0, 1.0)" } else { "clamp(oD1, 0.0, 1.0)" };
     let b1 = if k.spec_off != 0 { "vec4(0.0, 0.0, 0.0, 1.0)" } else { "clamp(oB1, 0.0, 1.0)" };
     let _ = write!(
@@ -475,26 +490,45 @@ fn write_tail(out: &mut String, k: &VshKey, fogw: bool, carry: bool, opts: Shade
     } else {
         let _ = writeln!(out, "  vFog = {};", if k.fog_table != 0 { "0.0" } else { "1.0" });
     }
+    if points {
+        let _ = writeln!(
+            out,
+            "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * {POINT_AA_GLSL};"
+        );
+    } else {
+        out.push_str(
+            "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n",
+        );
+    }
     out.push_str(
-        "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n\
-         \x20 float w = oPos.w;\n\
+        "  float w = oPos.w;\n\
          \x20 if (w == 0.0) w = 1.0;\n\
          \x20 if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n\
          \x20 vec2 scr = oPos.xy;\n",
     );
-    out.push_str(&subpixel_glsl("scr"));
+    out.push_str(&subpixel_glsl("scr", "w"));
+    out.push_str(&aa_corner_glsl("scr"));
     out.push_str(&texel_edge_glsl("scr"));
     out.push_str("  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n");
     if k.wbuf == 0 && k.zfree == 0 {
         out.push_str(&znorm_glsl("oPos.z", "zN"));
+        out.push_str(&zrange_glsl("zN"));
+        if opts.zinv {
+            out.push_str(&zclip_inv_glsl("zN", "w", "zC"));
+        } else {
+            out.push_str(&zclip_glsl("zN", "w", "zC"));
+        }
     }
     let _ = writeln!(
         out,
         "  gl_Position = vec4(ndc * w, {}, w);",
-        if k.wbuf != 0 || k.zfree != 0 { "0.0" } else { "zN * w" }
+        if k.wbuf != 0 || k.zfree != 0 { "0.0" } else { "zC" }
     );
     if k.zclamp != 0 && opts.zclamp {
         out.push_str(ZCLAMP_GLSL);
+    }
+    if opts.fognan {
+        out.push_str(FOGNAN_VS_GLSL);
     }
     if opts.zw_nudge {
         out.push_str(ZW_NUDGE_GLSL);
@@ -562,21 +596,22 @@ fn record_op_uses(op: &Operation, u: &mut VshUse, any: &mut bool) {
 fn is_identity_swizzle(input: &Input) -> bool {
     input.swizzle == [Swizzle::X, Swizzle::Y, Swizzle::Z, Swizzle::W]
         && !input.is_negated
-        && !input.is_relative
+        && !(input.reg_type == RegisterType::Context && input.is_relative)
 }
 
 #[derive(Clone, Copy)]
 struct WKind {
     dep: u8,
     dp4: i16,
+    dph: bool,
 }
 
-const WMORE: WKind = WKind { dep: VSH_WDEP_MORE, dp4: -1 };
+const WMORE: WKind = WKind { dep: VSH_WDEP_MORE, dp4: -1, dph: false };
 
 fn wk_in(input: &Input, c: usize, t: &[[WKind; 4]; 13], keep_dp4: bool) -> WKind {
     let s = input.swizzle[c].index();
     match input.reg_type {
-        RegisterType::Context => WKind { dep: 0, dp4: -1 },
+        RegisterType::Context => WKind { dep: 0, dp4: -1, dph: false },
         RegisterType::Input => WKind {
             dep: if input.index == 0 && s == Swizzle::W.index() {
                 VSH_WDEP_V0W
@@ -584,12 +619,13 @@ fn wk_in(input: &Input, c: usize, t: &[[WKind; 4]; 13], keep_dp4: bool) -> WKind
                 VSH_WDEP_MORE
             },
             dp4: -1,
+            dph: false,
         },
         RegisterType::Temporary => {
             if input.index <= 12 {
                 let k = t[input.index as usize][s];
                 if k.dp4 >= 0 && !keep_dp4 {
-                    WKind { dep: VSH_WDEP_V0W | VSH_WDEP_MORE, dp4: -1 }
+                    WKind { dep: VSH_WDEP_V0W | VSH_WDEP_MORE, dp4: -1, dph: false }
                 } else {
                     k
                 }
@@ -604,7 +640,7 @@ fn wk_in(input: &Input, c: usize, t: &[[WKind; 4]; 13], keep_dp4: bool) -> WKind
 fn wk_op(op: &Operation, c: usize, t: &[[WKind; 4]; 13]) -> WKind {
     let a = &op.inputs[0];
     let b = &op.inputs[1];
-    let mut r = WKind { dep: 0, dp4: -1 };
+    let mut r = WKind { dep: 0, dp4: -1, dph: false };
     match op.opcode {
         Opcode::Mov => wk_in(a, c, t, true),
         Opcode::Dp4 => {
@@ -615,7 +651,7 @@ fn wk_op(op: &Operation, c: usize, t: &[[WKind; 4]; 13]) -> WKind {
                 && q.reg_type == RegisterType::Context
                 && is_identity_swizzle(q)
             {
-                return WKind { dep: 0, dp4: (q.index % 192) as i16 };
+                return WKind { dep: 0, dp4: (q.index % 192) as i16, dph: false };
             }
             for i in 0..4 {
                 r.dep |= wk_in(a, i, t, false).dep;
@@ -624,6 +660,16 @@ fn wk_op(op: &Operation, c: usize, t: &[[WKind; 4]; 13]) -> WKind {
             r
         }
         Opcode::Dp3 | Opcode::Dph => {
+            // `DPH v0, c[i]` behaves like `DP4` with `v0.w == 1` (Halo menu text).
+            if op.opcode == Opcode::Dph
+                && a.reg_type == RegisterType::Input
+                && a.index == 0
+                && is_identity_swizzle(a)
+                && b.reg_type == RegisterType::Context
+                && is_identity_swizzle(b)
+            {
+                return WKind { dep: 0, dp4: (b.index % 192) as i16, dph: true };
+            }
             for i in 0..3 {
                 r.dep |= wk_in(a, i, t, false).dep;
                 r.dep |= wk_in(b, i, t, false).dep;
@@ -645,7 +691,7 @@ fn wk_op(op: &Operation, c: usize, t: &[[WKind; 4]; 13]) -> WKind {
             r
         }
         Opcode::Rcp | Opcode::Rcc | Opcode::Rsq | Opcode::Exp | Opcode::Log => {
-            WKind { dep: wk_in(a, 0, t, false).dep, dp4: -1 }
+            WKind { dep: wk_in(a, 0, t, false).dep, dp4: -1, dph: false }
         }
         _ => WMORE,
     }
@@ -744,6 +790,70 @@ fn zk_write(op: &Operation, v: &[u8; 4], t: &mut [[u8; 4]; 13]) {
     }
 }
 
+fn zs_op(op: &Operation, c: usize, t: &[[i16; 4]; 13]) -> i16 {
+    let input = &op.inputs[0];
+    let s = input.swizzle[c].index();
+    if op.opcode != Opcode::Mov || input.is_negated {
+        return -1;
+    }
+    if input.reg_type == RegisterType::Context
+        && !input.is_relative
+        && (input.index as usize) < VSH_CONSTANTS
+    {
+        return (input.index as i16) * 4 + (s as i16);
+    }
+    if input.reg_type == RegisterType::Temporary && input.index <= 12 {
+        return t[input.index as usize][s];
+    }
+    -1
+}
+
+fn zs_write(op: &Operation, v: &[i16; 4], t: &mut [[i16; 4]; 13]) {
+    for out in &op.outputs {
+        let r = if out.reg_type == RegisterType::Temporary && out.index <= 12 {
+            out.index as usize
+        } else if out.reg_type == RegisterType::Output && (out.index & 15) == 0 {
+            12
+        } else {
+            continue;
+        };
+        let mask = out.writemask.bits();
+        for c in 0..4usize {
+            if (mask & (8u8 >> c)) != 0 {
+                t[r][c] = v[c];
+            }
+        }
+    }
+}
+
+/// Returns `true` if `tokens` writes back-facing colour outputs (`oB0` or
+/// `oB1`) for two-sided lighting. Returns `false` if any slot fails to decode.
+#[must_use]
+pub fn vsh_writes_back(tokens: &[[u32; 4]]) -> bool {
+    for token in tokens.iter().take(VSH_MAX_SLOTS) {
+        let Ok(st) = parse_step(token) else {
+            return false;
+        };
+        for op in [&st.mac, &st.ilu] {
+            if op.opcode == Opcode::Nop {
+                continue;
+            }
+            for o in &op.outputs {
+                if o.reg_type == RegisterType::Output
+                    && !o.writemask.is_empty()
+                    && matches!(o.index & 15, 7 | 8)
+                {
+                    return true;
+                }
+            }
+        }
+        if st.is_final {
+            break;
+        }
+    }
+    false
+}
+
 /// Analyzes the constants, vertex inputs, `oPos.w` perspective dependence, and
 /// viewport-depth pattern of a vertex program up to its final slot.
 ///
@@ -751,10 +861,20 @@ fn zk_write(op: &Operation, v: &[u8; 4], t: &mut [[u8; 4]; 13]) {
 #[must_use]
 pub fn vsh_uses(tokens: &[[u32; 4]]) -> Option<VshUse> {
     let mut any = false;
-    let mut u =
-        VshUse { lo: 1, hi: 0, rel: false, inputs: 0, wpos: -1, wdep: VSH_WDEP_MORE, zvp: false };
-    let mut t = [[WKind { dep: 0, dp4: -1 }; 4]; 13];
+    let mut u = VshUse {
+        lo: 1,
+        hi: 0,
+        rel: false,
+        inputs: 0,
+        wpos: -1,
+        wdph: false,
+        wdep: VSH_WDEP_MORE,
+        zvp: false,
+        zc: -1,
+    };
+    let mut t = [[WKind { dep: 0, dp4: -1, dph: false }; 4]; 13];
     let mut zt = [[ZK_OTHER; 4]; 13];
+    let mut zs = [[-1i16; 4]; 13];
 
     for token in tokens.iter().take(VSH_MAX_SLOTS) {
         let st = parse_step(token).ok()?;
@@ -762,43 +882,58 @@ pub fn vsh_uses(tokens: &[[u32; 4]]) -> Option<VshUse> {
         let mut wi = [WMORE; 4];
         let mut zm = [ZK_OTHER; 4];
         let zi = [ZK_OTHER; 4];
+        let mut sm = [-1i16; 4];
+        let mut si = [-1i16; 4];
         for c in 0..4 {
             if st.mac.opcode != Opcode::Nop {
                 wm[c] = wk_op(&st.mac, c, &t);
                 zm[c] = zk_op(&st.mac, c, &zt);
+                sm[c] = zs_op(&st.mac, c, &zs);
             }
             if st.ilu.opcode != Opcode::Nop {
                 wi[c] = wk_op(&st.ilu, c, &t);
+                si[c] = zs_op(&st.ilu, c, &zs);
             }
         }
         if st.mac.opcode != Opcode::Nop {
             record_op_uses(&st.mac, &mut u, &mut any);
             wk_write(&st.mac, &wm, &mut t);
             zk_write(&st.mac, &zm, &mut zt);
+            zs_write(&st.mac, &sm, &mut zs);
         }
         if st.ilu.opcode != Opcode::Nop {
             record_op_uses(&st.ilu, &mut u, &mut any);
             wk_write(&st.ilu, &wi, &mut t);
             zk_write(&st.ilu, &zi, &mut zt);
+            zs_write(&st.ilu, &si, &mut zs);
         }
         if st.is_final {
             break;
         }
     }
     u.wpos = t[12][3].dp4;
+    u.wdph = t[12][3].dp4 >= 0 && t[12][3].dph;
     u.wdep = if t[12][3].dp4 >= 0 { 0 } else { t[12][3].dep };
     u.zvp = zt[12][2] == ZK_C59;
+    u.zc = zs[12][2];
     Some(u)
 }
 
-/// Generates GLSL 4.50 source for an NV2A vertex program (`tokens`).
-///
-/// Stops at the first slot with `is_final` set. Returns `None` if any slot
-/// fails to decode or no instruction has `is_final` set.
+/// Generates GLSL 4.50 source for an NV2A vertex program (`tokens`), with
+/// point-list sizing control `pts` (`< 0` for non-point primitives, `0` for
+/// 1-pixel point default, `> 0` for `SET_POINT_SIZE` in `1/8` pixels).
 #[must_use]
-pub fn vsh_gen_vs(tokens: &[[u32; 4]], key: &VshKey, opts: ShaderGenOpts) -> Option<String> {
+pub fn vsh_gen_vs_pts(
+    tokens: &[[u32; 4]],
+    key: &VshKey,
+    pts: i32,
+    opts: ShaderGenOpts,
+) -> Option<String> {
     let mut out = String::with_capacity(8192);
     write_head(&mut out, key, opts);
+    if pts > 0 {
+        let _ = writeln!(out, "  oPts.x = {pts}.0 / 8.0;");
+    }
     let mut is_final = false;
     let mut fogw = false;
 
@@ -838,8 +973,34 @@ pub fn vsh_gen_vs(tokens: &[[u32; 4]], key: &VshKey, opts: ShaderGenOpts) -> Opt
     if !is_final {
         return None;
     }
-    write_tail(&mut out, key, fogw, true, opts);
+    write_tail(&mut out, key, fogw, true, pts >= 0, opts);
     Some(out)
+}
+
+/// Generates GLSL 4.50 source for an NV2A vertex program (`tokens`).
+///
+/// Stops at the first slot with `is_final` set. Returns `None` if any slot
+/// fails to decode or no instruction has `is_final` set.
+#[must_use]
+pub fn vsh_gen_vs(tokens: &[[u32; 4]], key: &VshKey, opts: ShaderGenOpts) -> Option<String> {
+    vsh_gen_vs_pts(tokens, key, -1, opts)
+}
+
+/// Wraps GLSL statements `body` in the standard NV2A vertex-program prologue
+/// and epilogue with explicit point-list sizing control (`points`).
+#[must_use]
+pub fn vsh_gen_wrap_pts(
+    key: &VshKey,
+    body: &str,
+    fogw: bool,
+    points: bool,
+    opts: ShaderGenOpts,
+) -> String {
+    let mut out = String::with_capacity(body.len() + 4096);
+    write_head(&mut out, key, opts);
+    out.push_str(body);
+    write_tail(&mut out, key, fogw, false, points, opts);
+    out
 }
 
 /// Wraps GLSL statements `body` in the standard NV2A vertex-program prologue
@@ -848,11 +1009,7 @@ pub fn vsh_gen_vs(tokens: &[[u32; 4]], key: &VshKey, opts: ShaderGenOpts) -> Opt
 /// `fogw` indicates whether `body` assigns `oFog`.
 #[must_use]
 pub fn vsh_gen_wrap(key: &VshKey, body: &str, fogw: bool, opts: ShaderGenOpts) -> String {
-    let mut out = String::with_capacity(body.len() + 4096);
-    write_head(&mut out, key, opts);
-    out.push_str(body);
-    write_tail(&mut out, key, fogw, false, opts);
-    out
+    vsh_gen_wrap_pts(key, body, fogw, false, opts)
 }
 
 /// Reports whether a fog configuration is a table fog mode (distance-based)

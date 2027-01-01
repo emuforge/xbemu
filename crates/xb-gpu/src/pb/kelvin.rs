@@ -119,6 +119,8 @@ pub const RS_SPECULARENABLE: usize = 103;
 pub const RS_POINTSPRITEENABLE: usize = 118;
 /// Fog colour in `D3DCOLOR` `A8R8G8B8` format (`D3DRS_FOGCOLOR`).
 pub const RS_FOGCOLOR: usize = 138;
+/// Two-sided lighting enable (`SET_LIGHT_TWO_SIDE_ENABLE`, `0x17C4`).
+pub const RS_TWOSIDEDLIGHTING: usize = 141;
 /// Depth enable (`0` off, `1` Z-buffer, `2` W-buffer; `D3DRS_ZENABLE`).
 pub const RS_ZENABLE: usize = 143;
 /// Stencil enable (`D3DRS_STENCILENABLE`).
@@ -137,6 +139,11 @@ pub const RS_NV_FRONTMODE: usize = 160;
 pub const RS_NV_BACKMODE: usize = 161;
 /// NV2A line width (`SET_LINE_WIDTH`).
 pub const RS_NV_LINEWIDTH: usize = 162;
+/// NV2A YCbCr colour-space conversion (`SET_CONTROL0` bits 31:28, bit 4 active,
+/// bits 0..=3 per-stage YUY2/UYVY flag).
+pub const RS_NV_YUV: usize = 163;
+/// NV2A hardware logic op (`SET_LOGIC_OP` GL enum `0x1500..=0x150F`, `0` = off).
+pub const RS_NV_LOGICOP: usize = 164;
 
 // ---- Canonical texture-stage-state indices ----
 
@@ -171,6 +178,8 @@ pub const TSS_BUMPENVMAT00: usize = 22;
 pub const TSS_BORDERCOLOR: usize = 29;
 /// Texture colour-key reference colour.
 pub const TSS_COLORKEYCOLOR: usize = 30;
+/// NV2A cylinder wrap flags from `SET_TEXTURE_ADDRESS` (bit 0 U, 1 V, 2 P, 3 Q).
+pub const TSS_NV_CYLWRAP: usize = 31;
 
 /// Returns an [`HleCmdState`] initialized to NV2A / Xbox D3D8 hardware
 /// defaults before any Kelvin state method is written.
@@ -282,7 +291,7 @@ pub const fn depth_xfmt(z24: bool, zfloat: bool, swz: bool) -> u32 {
     TABLE[z24 as usize][zfloat as usize][swz as usize]
 }
 
-const RS_MAP: [(u32, usize); 33] = [
+const RS_MAP: [(u32, usize); 34] = [
     (0x0300, RS_ALPHATESTENABLE),
     (0x0304, RS_ALPHABLENDENABLE),
     (0x033C, RS_ALPHAFUNC),
@@ -316,7 +325,31 @@ const RS_MAP: [(u32, usize); 33] = [
     (0x1E6C, RS_SHADOWFUNC),
     (0x031C, RS_POINTSPRITEENABLE),
     (0x0310, RS_DITHERENABLE),
+    (0x17C4, RS_TWOSIDEDLIGHTING),
 ];
+
+/// Returns `true` when NV2A hardware rejects `v` for Kelvin method `m` and
+/// keeps the previously stored value (Rolling sets depth func to `0`).
+const fn refused(m: u32, v: u32) -> bool {
+    match m {
+        0x033C | 0x0354 | 0x0364 => v.wrapping_sub(0x0200) > 7,
+        0x0344 | 0x0348 => !(v <= 1 || v.wrapping_sub(0x0300) <= 8 || v.wrapping_sub(0x8001) <= 3),
+        0x0350 => {
+            !(v.wrapping_sub(0x8006) <= 2
+                || v.wrapping_sub(0x800A) <= 1
+                || v.wrapping_sub(0xF005) <= 1)
+        }
+        0x0370 | 0x0374 | 0x0378 => {
+            !(v == 0 || v == 0x150A || v.wrapping_sub(0x1E00) <= 3 || v.wrapping_sub(0x8507) <= 1)
+        }
+        0x037C => v.wrapping_sub(0x1D00) > 1,
+        0x038C | 0x0390 => v.wrapping_sub(0x1B00) > 2,
+        0x039C => v != 0x0404 && v != 0x0405 && v != 0x0408,
+        0x03A0 => v.wrapping_sub(0x0900) > 1,
+        0x17C0 => v.wrapping_sub(0x1500) > 15,
+        _ => false,
+    }
+}
 
 /// Savestate snapshot of [`KelvinShadow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +401,14 @@ impl KelvinShadow {
         if m >= (4 * KV_REGS as u32) {
             return;
         }
+        if refused(m, v) {
+            log::debug!(
+                target: "gpu",
+                "kelvin: {m:04x} = {v:08x} refused, {:08x} kept",
+                self.r[(m >> 2) as usize]
+            );
+            return;
+        }
         let i = (m >> 2) as usize;
         let bit = 1u32 << (i & 31);
         let was_written = (self.w[i >> 5] & bit) != 0;
@@ -412,6 +453,10 @@ impl KelvinShadow {
         t[TSS_ADDRESSU] = addr & 0xF;
         t[TSS_ADDRESSV] = (addr >> 8) & 0xF;
         t[TSS_ADDRESSW] = (addr >> 16) & 0xF;
+        t[TSS_NV_CYLWRAP] = u32::from(((addr >> 4) & 0xF) != 0)
+            | (u32::from(((addr >> 12) & 0xF) != 0) << 1)
+            | (u32::from(((addr >> 20) & 0xF) != 0) << 2)
+            | (u32::from(((addr >> 24) & 0xF) != 0) << 3);
 
         const MIN_LUT: [[u32; 2]; 8] =
             [[1, 0], [1, 0], [2, 0], [1, 1], [2, 1], [1, 2], [2, 2], [2, 0]];
@@ -466,6 +511,34 @@ impl KelvinShadow {
             };
         }
 
+        // SET_CONTROL0 31:28 (D3DRS_YUVENABLE): pixel stages operate in YCbCr
+        // and convert their final output to RGB (WWF Raw Titantron).
+        let mut yuv = 0u32;
+        if (self.reg(0x0290) >> 28) != 0 {
+            yuv = 0x10;
+            for s in 0..4u32 {
+                let f = (self.reg(0x1B04 + 0x40 * s) >> 8) & 0xFF;
+                if ((self.reg(0x1B0C + 0x40 * s) >> 30) & 1) != 0 && (f == 0x24 || f == 0x25) {
+                    yuv |= 1u32 << s;
+                }
+            }
+        }
+        rs[RS_NV_YUV] = yuv;
+
+        // SET_LOGIC_OP (0x17BC enable, 0x17C0 op): replaces blending (Sonic
+        // Riders shadow volumes use NOOP to mask colour writes while keeping
+        // depth/stencil).
+        rs[RS_NV_LOGICOP] = 0;
+        if self.reg(0x17BC) != 0 {
+            let op = 0x1500 | (self.reg(0x17C0) & 15);
+            rs[RS_ALPHABLENDENABLE] = 0;
+            if op == 0x1505 {
+                rs[RS_COLORWRITEENABLE] = 0;
+            } else if op != 0x1503 {
+                rs[RS_NV_LOGICOP] = op;
+            }
+        }
+
         if self.written(0x0308) || self.written(0x039C) || self.written(0x03A0) {
             let ff = if self.written(0x03A0) && self.reg(0x03A0) != 0 {
                 self.reg(0x03A0)
@@ -482,8 +555,10 @@ impl KelvinShadow {
             };
         }
 
-        if self.written(0x029C) {
-            let m = self.reg(0x029C);
+        if self.written(0x029C) || self.written(0x09C0) || self.written(0x09C4) {
+            // Default to linear (0x2601) when fog params are pushed without
+            // explicitly writing the mode register (Whiplash sky).
+            let m = if self.written(0x029C) { self.reg(0x029C) } else { 0x2601 };
             let mode = if m == 0x2601 || m == 0x0804 {
                 3
             } else if m == 0x0801 || m == 0x0803 {
@@ -575,6 +650,28 @@ impl KelvinShadow {
     pub fn load_state(&mut self, saved: &KvSavedState) {
         self.r.copy_from_slice(&saved.r[..]);
         self.w = saved.w;
+        // Sanitize any refused values stored by earlier savestates (Rolling).
+        const DEFAULTS: [(u32, u32); 14] = [
+            (0x033C, 0x0207),
+            (0x0344, 1),
+            (0x0348, 0),
+            (0x0350, 0x8006),
+            (0x0354, 0x0203),
+            (0x0364, 0x0207),
+            (0x0370, 0x1E00),
+            (0x0374, 0x1E00),
+            (0x0378, 0x1E00),
+            (0x037C, 0x1D01),
+            (0x038C, 0x1B02),
+            (0x0390, 0x1B02),
+            (0x039C, 0x0405),
+            (0x03A0, 0x0900),
+        ];
+        for &(m, def) in &DEFAULTS {
+            if self.written(m) && refused(m, self.reg(m)) {
+                self.r[(m >> 2) as usize] = def;
+            }
+        }
         self.sgen = self.sgen.wrapping_add(1);
     }
 }
@@ -655,5 +752,43 @@ mod tests {
         let mut st2 = HleCmdState::default();
         kv2.fill_state(&mut st2);
         assert_eq!(st2, st);
+    }
+
+    #[test]
+    fn wave4a_kelvin_rejects_invalid_enums_defaults_fog_linear_and_tracks_new_state() {
+        let mut kv = KelvinShadow::new();
+        let mut st = HleCmdState::default();
+
+        // Fog params written without a fog mode default to linear (D3DFOG_LINEAR = 3).
+        kv.method(0x09C0, 2.0f32.to_bits());
+        kv.method(0x09C4, (-0.1f32).to_bits());
+        kv.fill_state(&mut st);
+        assert_eq!(st.rs[RS_FOGTABLEMODE], 3);
+
+        // Two-sided lighting, YUV enable (SET_CONTROL0 bits 31:28 + YUY2 stages 0 & 2),
+        // logic op, and cylinder wrap (U in bits 7:4, V in bits 15:12).
+        kv.method(0x17C4, 1); // SET_TWO_SIDE_LIGHT_EN
+        kv.method(0x0290, 0x1000_0000); // SET_CONTROL0 YUV bit
+        kv.method(0x1B04, 0x24 << 8); // stage 0 format = YUY2 (0x24)
+        kv.method(0x1B0C, 1 << 30); // stage 0 enable
+        kv.method(0x1B04 + 0x80, 0x25 << 8); // stage 2 format = UYVY (0x25)
+        kv.method(0x1B0C + 0x80, 1 << 30); // stage 2 enable
+        kv.method(0x17BC, 1); // SET_LOGIC_OP_ENABLE
+        kv.method(0x17C0, 0x150A); // SET_LOGIC_OP (INVERT)
+        kv.method(0x1B08, 0x0000_1010); // stage 0 addr: cylwrap U+V
+        kv.fill_state(&mut st);
+        assert_eq!(st.rs[RS_TWOSIDEDLIGHTING], 1);
+        assert_eq!(st.rs[RS_NV_YUV], 0x15);
+        assert_eq!(st.rs[RS_NV_LOGICOP], 0x150A);
+        assert_eq!(st.tss[0][TSS_NV_CYLWRAP], 3);
+
+        // Invalid enum values are refused and do not corrupt prior valid state.
+        kv.method(0x0354, 0x0203); // valid ZFUNC = LESSEQUAL
+        kv.method(0x0354, 0xDEAD_BEEF); // invalid -> refused
+        kv.method(0x0344, 0x0302); // valid SRCBLEND = SRC_ALPHA
+        kv.method(0x0344, 0x9999); // invalid -> refused
+        kv.fill_state(&mut st);
+        assert_eq!(st.rs[RS_ZFUNC], 0x0203);
+        assert_eq!(st.rs[RS_SRCBLEND], 0x0302);
     }
 }

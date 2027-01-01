@@ -8,8 +8,8 @@
 //! - Finite-times-finite overflow clamps to the largest finite `f32` of the
 //!   same sign in multiply and dot-product instructions.
 //! - `SLT` and `SGE` treat `-0.0` as less than `+0.0`.
-//! - `ARL` adds a `+0.001` bias before `floor` so whole-number bone indices
-//!   computed in floating point do not round down by one.
+//! - `ARL` adds a `+1/16384` bias before `floor` so whole-number bone indices
+//!   computed in floating point do not round down by one (Ed, Edd n Eddy).
 //! - Paired MAC and ILU operations read all inputs before either unit writes
 //!   back, then MAC writes before ILU. A paired ILU write to a temporary
 //!   register always targets `r1`.
@@ -762,11 +762,11 @@ pub fn op_mov(a: [f32; 4]) -> [f32; 4] {
     a
 }
 
-/// Executes NV2A `ARL`: floors `a.x + 0.001` and replicates to all lanes.
+/// Executes NV2A `ARL`: floors `a.x + 1/16384` and replicates to all lanes.
 #[inline]
 #[must_use]
 pub fn op_arl(a: [f32; 4]) -> [f32; 4] {
-    let val = (a[0] + 0.001).floor();
+    let val = (a[0] + (1.0 / 16384.0)).floor();
     [val; 4]
 }
 
@@ -1047,7 +1047,9 @@ fn fetch_value(state: &ExecutionState, input: &Input) -> [f32; 4] {
         RegisterType::Context => {
             let base = input.index as i32;
             let offset = if input.is_relative {
-                base.wrapping_add(state.address_reg[0] as i32)
+                // Match GPU constant indexing: clamp c[A0 + ix] to 0..=191 (NBA Jam).
+                let a0 = state.address_reg[0].clamp(-256.0, 256.0) as i32;
+                (base + a0).clamp(0, (CONTEXT_REG_COUNT - 1) as i32)
             } else {
                 base
             };
@@ -1502,8 +1504,10 @@ mod tests {
 
         let program = Program { steps: vec![s0, s1] };
         let mut state = ExecutionState::new();
-        state.temp_regs[0] = [4.9999, 0.0, 99.0, 88.0];
-        // A0 = floor(4.9999 + 0.001) = 5 -> reads c[126].
+        // Values within 1/16384 of an integer round up (Ed, Edd n Eddy bias),
+        // while 4.9999 (distance 1/10000 > 1/16384) floors to 4.
+        state.temp_regs[0] = [4.99995, 0.0, 99.0, 88.0];
+        // A0 = floor(4.99995 + 1/16384) = 5 -> reads c[126].
         state.context_regs[126] = [1.0, 2.0, 10.0, 20.0];
 
         execute(&mut state, &program);
@@ -1512,6 +1516,23 @@ mod tests {
         // R0.x = c[126].z - c[126].x = 9.0, R0.y = c[126].w - c[126].y = 18.0;
         // R0.zw untouched by XY writemask.
         assert_eq!(state.temp_regs[0], [9.0, 18.0, 99.0, 88.0]);
+
+        // Verify 4.9999 stays 4 under the tightened 1/16384 bias and relative
+        // out-of-range addressing clamps cleanly to 0..=191.
+        let mut state2 = ExecutionState::new();
+        state2.temp_regs[0] = [4.9999, 0.0, 0.0, 0.0];
+        state2.context_regs[125] = [2.0, 3.0, 12.0, 23.0];
+        execute(&mut state2, &program);
+        assert_eq!(state2.address_reg[0], 4.0);
+        assert_eq!(state2.temp_regs[0][0], 10.0);
+        assert_eq!(state2.temp_regs[0][1], 20.0);
+
+        let mut state3 = ExecutionState::new();
+        state3.temp_regs[0] = [500.0, 0.0, 0.0, 0.0];
+        state3.context_regs[191] = [1.0, 2.0, 7.0, 9.0];
+        execute(&mut state3, &program);
+        assert_eq!(state3.temp_regs[0][0], 6.0);
+        assert_eq!(state3.temp_regs[0][1], 7.0);
     }
 
     #[test]

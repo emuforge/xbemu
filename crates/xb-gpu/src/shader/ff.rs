@@ -11,11 +11,12 @@
 
 use std::fmt::Write as _;
 
-use super::vsh::{VshKey, vsh_gen_wrap};
+use super::vsh::{VshKey, vsh_gen_wrap_pts};
 use super::{
     ALPHA_CMP_GLSL, FB_ZEQ, NVPROJ_GLSL, SNAP_OUT_GLSL, ShaderGenOpts, UNSNAP_GLSL, WBUF_CALC_GLSL,
-    WBUF_IN_GLSL, WBUF_STORE_GLSL, ZCLAMP_GLSL, ZEQ_DECL_GLSL, ZW_NUDGE_GLSL, glsl_fixed_slots,
-    push_glsl, signed_blend_glsl, subpixel_glsl, texel_edge_glsl, zeq_test_glsl,
+    WBUF_IN_GLSL, WBUF_STORE_GLSL, ZCLAMP_GLSL, ZEQ_DECL_GLSL, ZW_NUDGE_GLSL, aa_corner_glsl,
+    glsl_fixed_slots, glsl_lod_bias, push_glsl, signed_blend_glsl, subpixel_glsl, texel_edge_glsl,
+    zeq_test_glsl, zeq_wtest_glsl,
 };
 
 // ---- Xbox FVF bits (D3DFVF_*) ----
@@ -410,7 +411,7 @@ pub fn ff_gen_vs(k: &FfVsKey, opts: ShaderGenOpts) -> String {
     if xf {
         out.push_str("mat4 m4(int i) { return mat4(f[i], f[i + 1], f[i + 2], f[i + 3]); }\n");
     }
-    out.push_str("void main() {\n  vSnap = vec4(0.0);\n");
+    out.push_str("void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
 
     if normal && k.cmp_normal != 0 {
         out.push_str(
@@ -425,7 +426,8 @@ pub fn ff_gen_vs(k: &FfVsKey, opts: ShaderGenOpts) -> String {
             "  float w = (iPos.w != 0.0) ? 1.0 / iPos.w : 1.0;\n\
              \x20 vec2 scr = iPos.xy * pc.scr.xy + pc.scr.zw;\n",
         );
-        out.push_str(&subpixel_glsl("scr"));
+        out.push_str(&subpixel_glsl("scr", "w"));
+        out.push_str(&aa_corner_glsl("scr"));
         out.push_str(&texel_edge_glsl("scr"));
         out.push_str(
             "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n\
@@ -656,7 +658,8 @@ pub fn ff_gen_vs(k: &FfVsKey, opts: ShaderGenOpts) -> String {
              \x20   vec2 s = c.xy * pc.scr.xy + pc.scr.zw * c.w;\n\
              \x20   if (abs(c.w) > 1e-20) { vec2 q = s / c.w;\n",
         );
-        out.push_str(&subpixel_glsl("q"));
+        out.push_str(&subpixel_glsl("q", "c.w"));
+        out.push_str(&aa_corner_glsl("q"));
         out.push_str(&texel_edge_glsl("q"));
         out.push_str(
             "      s = q * c.w; }\n\
@@ -934,7 +937,7 @@ pub fn ff_gen_fs(k: &FfPsKey, opts: ShaderGenOpts) -> String {
     if k.two_d != 0 {
         out.push_str(UNSNAP_GLSL);
     }
-    if k.sblend != 0 || (k.fbfetch & !FB_ZEQ) != 0 {
+    if k.sblend == 1 || k.sblend == 2 || (k.fbfetch & !FB_ZEQ) != 0 {
         out.push_str(
             "layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput uFb;\n",
         );
@@ -985,7 +988,7 @@ pub fn ff_gen_fs(k: &FfPsKey, opts: ShaderGenOpts) -> String {
             let _ = writeln!(
                 out,
                 "  vec4 t{s} = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[{s}] & 0xFFFFu)], \
-                 uSmp[nonuniformEXT(pc.tex[{s}] >> 16)]), uv{s});"
+                 uSmp[nonuniformEXT((pc.tex[{s}] >> 16) & 0x0FFFu)]), uv{s});"
             );
             if st.alpha_kill != 0 {
                 let _ = writeln!(out, "  if (t{s}.a == 0.0) discard;");
@@ -1035,6 +1038,9 @@ pub fn ff_gen_fs(k: &FfPsKey, opts: ShaderGenOpts) -> String {
             "  float fogf = clamp((pc.fog.y - vFog) / (pc.fog.y - pc.fog.x), 0.0, 1.0);\n",
         ),
     }
+    if k.fog >= 2 && opts.fognan {
+        out.push_str("  if (vFog > 1e20) fogf = 1.0;\n");
+    }
     if k.fog != 0 {
         out.push_str("  cur.rgb = mix(unpackUnorm4x8(pc.fog_color).zyx, cur.rgb, fogf);\n");
     }
@@ -1048,7 +1054,11 @@ pub fn ff_gen_fs(k: &FfPsKey, opts: ShaderGenOpts) -> String {
         );
     }
     if (k.fbfetch & FB_ZEQ) != 0 {
-        out.push_str(zeq_test_glsl(k.fbfetch));
+        if k.wbuf != 0 {
+            out.push_str(&zeq_wtest_glsl(k.fbfetch));
+        } else {
+            out.push_str(zeq_test_glsl(k.fbfetch));
+        }
     }
     let _ = writeln!(out, "  oColor = {};", if k.out_bgra != 0 { "cur.bgra" } else { "cur" });
     out.push_str(signed_blend_glsl(k.sblend));
@@ -1057,7 +1067,13 @@ pub fn ff_gen_fs(k: &FfPsKey, opts: ShaderGenOpts) -> String {
     }
     out.push_str("}\n");
 
-    if opts.fixed_slots { glsl_fixed_slots(&out) } else { out }
+    let mut glsl = if opts.fixed_slots { glsl_fixed_slots(&out) } else { out };
+    if opts.lod_bias
+        && let Some(rewritten) = glsl_lod_bias(&glsl)
+    {
+        glsl = rewritten;
+    }
+    glsl
 }
 
 // ---- NV2A Kelvin hardware fixed-function vertex stage (ffhw) ----
@@ -1456,13 +1472,21 @@ fn ffhw_emit_lighting(out: &mut String, k: &FfhwKey) {
 }
 
 /// Generates GLSL 4.50 source for an NV2A Kelvin hardware fixed-function vertex
-/// shader directly from `key` and vertex-interface key `vk`.
+/// shader directly from `key` and vertex-interface key `vk`, with explicit
+/// point-list sizing control `points`.
 #[must_use]
-pub fn ffhw_gen_vs_from_key(k: &FfhwKey, vk: &VshKey, opts: ShaderGenOpts) -> String {
+pub fn ffhw_gen_vs_from_key_pts(
+    k: &FfhwKey,
+    vk: &VshKey,
+    points: bool,
+    opts: ShaderGenOpts,
+) -> String {
     let mut body = String::with_capacity(4096);
     body.push_str(
         "#define XF(v, b) vec4(dot((v), c[(b)]), dot((v), c[(b) + 1]), \
          dot((v), c[(b) + 2]), dot((v), c[(b) + 3]))\n\
+         #define XFN(v, b) vec4(nvdot((v), c[(b)]), nvdot((v), c[(b) + 1]), \
+         nvdot((v), c[(b) + 2]), nvdot((v), c[(b) + 3]))\n\
          \x20 {\n\
          \x20   vec4 pos = v0, n4 = vec4(v2.xyz, 0.0), tPos;\n\
          \x20   vec3 tN;\n",
@@ -1525,18 +1549,42 @@ pub fn ffhw_gen_vs_from_key(k: &FfhwKey, vk: &VshKey, opts: ShaderGenOpts) -> St
     } else {
         let _ = writeln!(body, "    oPts.x = max(c[{FFHW_C_PARAMS}].z, 1.0);");
     }
+    // Single-rounded DP4 composite transform and RCC multiply matching vertex
+    // programs so multi-pass FF+VSH EQUAL depth tests agree (Pandora Tomorrow).
     let _ = writeln!(
         body,
-        "    vec4 sp = XF({pos_src}, {FFHW_C_COMPOSITE});\n\
+        "    vec4 sp = XFN({pos_src}, {FFHW_C_COMPOSITE});\n\
          \x20   float aw = clamp(abs(sp.w), 5.421011e-20, 1.8446744e19);\n\
          \x20   float sw = sp.w < 0.0 ? -aw : aw;\n\
-         \x20   oPos = vec4(sp.xyz / sw + c[{FFHW_C_VPOFF}].xyz, sw);\n\
+         \x20   oPos = vec4((mulz(sp.xyzz, rcc4(sp.w)) + c[{FFHW_C_VPOFF}].xyzz).xyz, sw);\n\
          \x20 }}\n\
-         #undef XF",
+         #undef XF\n\
+         #undef XFN",
         pos_src = if k.skin != 0 { "tPos" } else { "pos" }
     );
 
-    vsh_gen_wrap(vk, &body, k.fog != 0, opts)
+    vsh_gen_wrap_pts(vk, &body, k.fog != 0, points, opts)
+}
+
+/// Generates GLSL 4.50 source for an NV2A Kelvin hardware fixed-function vertex
+/// shader directly from `key` and vertex-interface key `vk`.
+#[must_use]
+pub fn ffhw_gen_vs_from_key(k: &FfhwKey, vk: &VshKey, opts: ShaderGenOpts) -> String {
+    ffhw_gen_vs_from_key_pts(k, vk, false, opts)
+}
+
+/// Generates GLSL 4.50 source for an NV2A Kelvin hardware fixed-function vertex
+/// shader from packed program token slots with explicit point-list sizing
+/// control `points`.
+#[must_use]
+pub fn ffhw_gen_vs_pts(
+    tokens: &[[u32; 4]],
+    vk: &VshKey,
+    points: bool,
+    opts: ShaderGenOpts,
+) -> Option<String> {
+    let key = FfhwKey::from_tokens(tokens)?;
+    Some(ffhw_gen_vs_from_key_pts(&key, vk, points, opts))
 }
 
 /// Generates GLSL 4.50 source for an NV2A Kelvin hardware fixed-function vertex
@@ -1544,8 +1592,7 @@ pub fn ffhw_gen_vs_from_key(k: &FfhwKey, vk: &VshKey, opts: ShaderGenOpts) -> St
 /// contain an [`FfhwKey`].
 #[must_use]
 pub fn ffhw_gen_vs(tokens: &[[u32; 4]], vk: &VshKey, opts: ShaderGenOpts) -> Option<String> {
-    let key = FfhwKey::from_tokens(tokens)?;
-    Some(ffhw_gen_vs_from_key(&key, vk, opts))
+    ffhw_gen_vs_pts(tokens, vk, false, opts)
 }
 
 fn spec_fit(c0: f32, i: usize) -> f32 {
@@ -1673,7 +1720,8 @@ mod tests {
 
         let vk = VshKey { in_mask: 0x000F, ..VshKey::default() };
         let src = ffhw_gen_vs(&tokens, &vk, ShaderGenOpts::default()).unwrap();
-        assert!(src.contains("oPos = vec4(sp.xyz / sw + c[68].xyz, sw);"));
+        assert!(src.contains("vec4 sp = XFN(tPos, 0);"));
+        assert!(src.contains("mulz(sp.xyzz, rcc4(sp.w)) + c[68].xyzz"));
         assert!(src.contains("/* light 0 */"));
         assert!(src.contains("/* light 1 */"));
         assert!(src.contains("vFog = oFog.x;"));

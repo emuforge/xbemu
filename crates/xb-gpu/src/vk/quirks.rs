@@ -136,6 +136,18 @@ pub struct GpuCaps {
     /// Whether timeline semaphores are supported natively (always true when
     /// `floor_ok`; tracked explicitly for fence-fallback testing).
     pub timeline_semaphore: bool,
+    /// Reversed-Z viewport (`minDepth = 1.0, maxDepth = 0.0`) supported
+    /// accurately (NVIDIA, AMD).
+    pub zinv: bool,
+    /// Sampler `mipLodBias` supported natively (`false` on pre-M5 Apple
+    /// Silicon / MoltenVK; applied in shaders instead).
+    pub lod_bias: bool,
+    /// Two-sampler border color fallback enabled (bindless devices without
+    /// formatless custom border colors that have `>= 2 * MAX_SAMPLERS`
+    /// samplers, e.g. Qualcomm).
+    pub border_two: bool,
+    /// Hardware Vulkan `logicOp` supported.
+    pub logic_op: bool,
 }
 
 impl Default for GpuCaps {
@@ -190,6 +202,10 @@ impl Default for GpuCaps {
             max_aniso: 0.0,
             r16_color_attach: true,
             timeline_semaphore: false,
+            zinv: false,
+            lod_bias: true,
+            border_two: false,
+            logic_op: false,
         }
     }
 }
@@ -280,6 +296,26 @@ impl GpuCaps {
                     self.eds2 = false;
                     true
                 }
+                "eds3" => {
+                    self.eds3 = false;
+                    true
+                }
+                "gpl" => {
+                    self.gpl = false;
+                    true
+                }
+                "lodbias" => {
+                    self.lod_bias = false;
+                    true
+                }
+                "zinv" => {
+                    self.zinv = false;
+                    true
+                }
+                "logicop" => {
+                    self.logic_op = false;
+                    true
+                }
                 _ => false,
             };
             if matched {
@@ -291,6 +327,8 @@ impl GpuCaps {
         self.fbfetch = self.fbfetch && self.dyn_render;
         self.cbc_any = self.cbc_any && self.cbc;
         self.legacy_vattr = self.legacy_vattr && self.vids;
+        self.bindless = self.bindless && self.lod_bias;
+        self.border_two = self.border_two && !self.cbc_any && self.bindless;
     }
 
     /// Derives [`ShaderGenOpts`] for GLSL generation from these capabilities
@@ -303,6 +341,10 @@ impl GpuCaps {
             zclamp: !self.depth_clamp,
             fixed_slots: !self.bindless,
             mulz_min: quirks.contains(GpuQuirks::MULZ_MIN),
+            zinv: self.zinv,
+            fognan: quirks.contains(GpuQuirks::FOG_NAN),
+            lod_bias: !self.lod_bias,
+            border_two: self.border_two,
         }
     }
 }
@@ -372,6 +414,9 @@ impl GpuQuirks {
     /// Emit a zero-pixel depth-write draw at the start of passes loading an
     /// outdated depth buffer to disable stale LRZ (Qualcomm proprietary).
     pub const LRZ_OLD: Self = Self(1 << 21);
+    /// Replace `NaN`/infinite fog coordinates with a finite sentinel across
+    /// vertex-to-fragment interpolation (MoltenVK / pre-M6 Apple GPUs).
+    pub const FOG_NAN: Self = Self(1 << 22);
 
     /// Creates a quirk mask from raw bits.
     #[inline]
@@ -456,7 +501,7 @@ impl GpuQuirks {
     }
 }
 
-const QUIRK_NAMES: [(&str, GpuQuirks); 22] = [
+const QUIRK_NAMES: [(&str, GpuQuirks); 23] = [
     ("vi_after_pipeline", GpuQuirks::VI_AFTER_PIPELINE),
     ("state_after_pipeline", GpuQuirks::STATE_AFTER_PIPELINE),
     ("eq_depth_step", GpuQuirks::EQ_DEPTH_STEP),
@@ -479,9 +524,10 @@ const QUIRK_NAMES: [(&str, GpuQuirks); 22] = [
     ("depth_after_pass", GpuQuirks::DEPTH_AFTER_PASS),
     ("name_accesses", GpuQuirks::NAME_ACCESSES),
     ("lrz_old", GpuQuirks::LRZ_OLD),
+    ("fog_nan", GpuQuirks::FOG_NAN),
 ];
 
-const ALL_QUIRK_BITS: u32 = (1 << 22) - 1;
+const ALL_QUIRK_BITS: u32 = (1 << 23) - 1;
 
 /// Returns the `srcAccessMask` / write access flags for a general pipeline
 /// barrier, naming concrete write accesses when [`GpuQuirks::NAME_ACCESSES`]
@@ -651,6 +697,9 @@ pub fn detect_quirks_for(
     }
     if moltenvk || cfg!(any(target_os = "macos", target_os = "ios")) {
         q = q.union(GpuQuirks::TRIANGLE_FANS_AS_LISTS);
+    }
+    if moltenvk {
+        q = q.union(GpuQuirks::FOG_NAN);
     }
     if amd_own {
         q = q.union(GpuQuirks::NO_GPL);
@@ -876,5 +925,29 @@ mod tests {
                 .contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         );
         assert!(any_read_access(GpuQuirks::NAME_ACCESSES).contains(vk::AccessFlags2::SHADER_READ));
+    }
+
+    #[test]
+    fn wave4a_moltenvk_fognan_and_shader_gen_opts_propagation() {
+        let apple = make_props(0x106B, 1, "Apple M2");
+        let mvk = detect_quirks(&apple, &make_drv(vk::DriverId::MOLTENVK, "MoltenVK"));
+        assert!(mvk.contains(GpuQuirks::FOG_NAN));
+
+        let caps = GpuCaps {
+            push: true,
+            depth_clamp: true,
+            bindless: true,
+            zinv: true,
+            lod_bias: false,
+            border_two: true,
+            ..GpuCaps::default()
+        };
+        let opts = caps.shader_gen_opts(mvk);
+        assert!(opts.zinv);
+        assert!(opts.fognan);
+        assert!(opts.lod_bias);
+        assert!(opts.border_two);
+        assert!(!opts.push_ssbo);
+        assert!(!opts.fixed_slots);
     }
 }

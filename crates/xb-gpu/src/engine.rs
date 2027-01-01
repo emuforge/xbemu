@@ -985,6 +985,10 @@ impl PbDrawOps for EngineDrawOps {
         let _ = self.with_io(|pbd, io| pbd.overlay(show, io));
     }
 
+    fn overlay_frame(&mut self) {
+        let _ = self.with_io(|pbd, io| pbd.overlay_frame(io));
+    }
+
     fn boundary(&mut self, value: u64) {
         let _ = self.with_io(|pbd, io| pbd.boundary(value, io));
     }
@@ -1026,6 +1030,7 @@ impl PbDrawOps for EngineDrawOps {
             h: rect.h,
             bpp: rect.bpp,
             resolve: false,
+            mix: rect.mix,
         };
         self.with_io(|pbd, io| pbd.blit_images(&desc, io)).unwrap_or(false)
     }
@@ -1043,18 +1048,27 @@ impl PbDrawOps for EngineDrawOps {
             row: span.row,
             rows: span.rows,
             dbase: span.dbase,
+            mix: span.mix,
         };
         self.with_io(|pbd, io| pbd.copy_begin(&desc, io)).unwrap_or(0)
     }
 
     fn copy_done(&mut self, dlo: u32, dp: u32, row: u32, rows: u32, dep: u64) {
-        let desc = PbCopyDesc { slo: 0, sp: 0, dlo, dp: dp as i32, row, rows, dbase: 0 };
+        let desc =
+            PbCopyDesc { slo: 0, sp: 0, dlo, dp: dp as i32, row, rows, dbase: 0, mix: false };
         let _ = self.with_io(|pbd, io| pbd.copy_done(&desc, dep, io));
     }
 
     fn blit(&mut self, dst: &BlitDst) {
         let _ = self.with_io(|pbd, io| {
-            pbd.blit_upload(dst.dbase, dst.dp, (dst.ox, dst.oy, dst.w, dst.h), dst.dep, io)
+            pbd.blit_upload_bpp(
+                dst.dbase,
+                dst.dp,
+                dst.bpp,
+                (dst.ox, dst.oy, dst.w, dst.h),
+                dst.dep,
+                io,
+            )
         });
     }
 

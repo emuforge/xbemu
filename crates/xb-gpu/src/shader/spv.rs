@@ -172,9 +172,16 @@ mod opc {
     pub const BIT_FIELD_INSERT: u32 = 201;
     pub const BIT_FIELD_S_EXTRACT: u32 = 202;
     pub const BIT_FIELD_U_EXTRACT: u32 = 203;
+    pub const BIT_COUNT: u32 = 205;
     pub const D_PDX: u32 = 207;
     pub const D_PDY: u32 = 208;
     pub const FWIDTH: u32 = 209;
+    pub const D_PDX_FINE: u32 = 210;
+    pub const D_PDY_FINE: u32 = 211;
+    pub const FWIDTH_FINE: u32 = 212;
+    pub const D_PDX_COARSE: u32 = 213;
+    pub const D_PDY_COARSE: u32 = 214;
+    pub const FWIDTH_COARSE: u32 = 215;
     pub const PHI: u32 = 245;
     pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
@@ -193,6 +200,7 @@ mod cap {
     pub const SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
     pub const INPUT_ATTACHMENT: u32 = 40;
     pub const IMAGE_QUERY: u32 = 50;
+    pub const DERIVATIVE_CONTROL: u32 = 51;
     pub const SHADER_NON_UNIFORM: u32 = 5301;
     pub const RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
     pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
@@ -333,6 +341,7 @@ mod glsl450 {
     pub const FACE_FORWARD: u32 = 70;
     pub const REFLECT: u32 = 71;
     pub const REFRACT: u32 = 72;
+    pub const FIND_I_LSB: u32 = 73;
 }
 
 // ============================================================================
@@ -3290,6 +3299,90 @@ impl<'a> Compiler<'a> {
                             ty: Ty::Scalar(ScalarTy::Float),
                             nonuniform: false,
                             const_val: Some(ConstVal::Float(r)),
+                        })
+                    }
+                    (Some(ConstVal::Vec(ScalarTy::Float, xs)), Some(ConstVal::Float(y))) => {
+                        let mut ids = Vec::with_capacity(xs.len());
+                        let mut cvs = Vec::with_capacity(xs.len());
+                        for el in xs {
+                            let ConstVal::Float(x) = *el else {
+                                return Err("non-float lane in float vector constant".into());
+                            };
+                            let r = match op {
+                                BinOp::Add => x + y,
+                                BinOp::Sub => x - y,
+                                BinOp::Mul => x * y,
+                                BinOp::Div => x / y,
+                                _ => return Err("unsupported constant float vec binary op".into()),
+                            };
+                            ids.push(self.const_float(r)?);
+                            cvs.push(ConstVal::Float(r));
+                        }
+                        let ty = Ty::Vec(ScalarTy::Float, xs.len() as u8);
+                        let ty_id = self.spv_type(&ty)?;
+                        let id = self.const_composite(ty_id, ids);
+                        Ok(Val {
+                            id,
+                            ty,
+                            nonuniform: false,
+                            const_val: Some(ConstVal::Vec(ScalarTy::Float, cvs)),
+                        })
+                    }
+                    (Some(ConstVal::Float(x)), Some(ConstVal::Vec(ScalarTy::Float, ys))) => {
+                        let mut ids = Vec::with_capacity(ys.len());
+                        let mut cvs = Vec::with_capacity(ys.len());
+                        for el in ys {
+                            let ConstVal::Float(y) = *el else {
+                                return Err("non-float lane in float vector constant".into());
+                            };
+                            let r = match op {
+                                BinOp::Add => x + y,
+                                BinOp::Sub => x - y,
+                                BinOp::Mul => x * y,
+                                BinOp::Div => x / y,
+                                _ => return Err("unsupported constant float vec binary op".into()),
+                            };
+                            ids.push(self.const_float(r)?);
+                            cvs.push(ConstVal::Float(r));
+                        }
+                        let ty = Ty::Vec(ScalarTy::Float, ys.len() as u8);
+                        let ty_id = self.spv_type(&ty)?;
+                        let id = self.const_composite(ty_id, ids);
+                        Ok(Val {
+                            id,
+                            ty,
+                            nonuniform: false,
+                            const_val: Some(ConstVal::Vec(ScalarTy::Float, cvs)),
+                        })
+                    }
+                    (
+                        Some(ConstVal::Vec(ScalarTy::Float, xs)),
+                        Some(ConstVal::Vec(ScalarTy::Float, ys)),
+                    ) if xs.len() == ys.len() => {
+                        let mut ids = Vec::with_capacity(xs.len());
+                        let mut cvs = Vec::with_capacity(xs.len());
+                        for (a_el, b_el) in xs.iter().zip(ys.iter()) {
+                            let (ConstVal::Float(x), ConstVal::Float(y)) = (a_el, b_el) else {
+                                return Err("non-float lane in float vector constant".into());
+                            };
+                            let r = match op {
+                                BinOp::Add => x + y,
+                                BinOp::Sub => x - y,
+                                BinOp::Mul => x * y,
+                                BinOp::Div => x / y,
+                                _ => return Err("unsupported constant float vec binary op".into()),
+                            };
+                            ids.push(self.const_float(r)?);
+                            cvs.push(ConstVal::Float(r));
+                        }
+                        let ty = Ty::Vec(ScalarTy::Float, xs.len() as u8);
+                        let ty_id = self.spv_type(&ty)?;
+                        let id = self.const_composite(ty_id, ids);
+                        Ok(Val {
+                            id,
+                            ty,
+                            nonuniform: false,
+                            const_val: Some(ConstVal::Vec(ScalarTy::Float, cvs)),
                         })
                     }
                     _ => Err("unsupported constant binary expression".into()),
@@ -6366,6 +6459,25 @@ impl<'a> Compiler<'a> {
                 Ok(Val { id: res, ty: out_ty, nonuniform: false, const_val: None })
             }
             // ---- Bit / packing ----
+            "bitCount" => {
+                if vals.len() != 1 {
+                    return Err("bitCount() expects 1 argument".into());
+                }
+                let a = vals.pop().unwrap();
+                let out_ty = a.ty.with_scalar(ScalarTy::Int);
+                let out_id = self.spv_type(&out_ty)?;
+                let res = self.alloc_id();
+                fb.body.push(Inst { opcode: opc::BIT_COUNT, words: vec![out_id, res, a.id] });
+                Ok(Val { id: res, ty: out_ty, nonuniform: false, const_val: None })
+            }
+            "findLSB" => {
+                if vals.len() != 1 {
+                    return Err("findLSB() expects 1 argument".into());
+                }
+                let a = vals.pop().unwrap();
+                let out_ty = a.ty.with_scalar(ScalarTy::Int);
+                self.emit_ext_inst(fb, glsl450::FIND_I_LSB, out_ty, &[a.id])
+            }
             "bitfieldExtract" => {
                 if vals.len() != 3 {
                     return Err("bitfieldExtract() expects 3 arguments".into());
@@ -6450,7 +6562,8 @@ impl<'a> Compiler<'a> {
                 self.emit_ext_inst(fb, op, Ty::Vec(ScalarTy::Float, out_len), &[a.id])
             }
             // ---- Derivatives ----
-            "dFdx" | "dFdy" | "fwidth" => {
+            "dFdx" | "dFdy" | "fwidth" | "dFdxFine" | "dFdyFine" | "fwidthFine" | "dFdxCoarse"
+            | "dFdyCoarse" | "fwidthCoarse" => {
                 if vals.len() != 1 {
                     return Err(format!("{name}() expects 1 argument"));
                 }
@@ -6461,6 +6574,30 @@ impl<'a> Compiler<'a> {
                     "dFdx" => opc::D_PDX,
                     "dFdy" => opc::D_PDY,
                     "fwidth" => opc::FWIDTH,
+                    "dFdxFine" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::D_PDX_FINE
+                    }
+                    "dFdyFine" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::D_PDY_FINE
+                    }
+                    "fwidthFine" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::FWIDTH_FINE
+                    }
+                    "dFdxCoarse" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::D_PDX_COARSE
+                    }
+                    "dFdyCoarse" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::D_PDY_COARSE
+                    }
+                    "fwidthCoarse" => {
+                        self.add_cap(cap::DERIVATIVE_CONTROL);
+                        opc::FWIDTH_COARSE
+                    }
                     _ => unreachable!(),
                 };
                 fb.body.push(Inst { opcode, words: vec![ty_id, res, a.id] });
@@ -7186,6 +7323,153 @@ void main() {
             check("uber_fs_full", ShaderStage::Fragment, &fs_full, target);
             check("uber_fs_wbuf", ShaderStage::Fragment, &fs_wbuf, target);
             check("uber_fs_zcut", ShaderStage::Fragment, &fs_zcut, target);
+        }
+
+        // Verify Wave 4A GLSL builtins: bitCount, findLSB, dFdxCoarse/dFdyCoarse,
+        // roundEven, fma, gl_FrontFacing, noperspective, precise, and uZ depth load.
+        let wave4a_fs = "\
+#version 450
+layout(location = 0) noperspective in vec2 vSnap;
+layout(location = 1) in vec4 vCyl;
+layout(input_attachment_index = 7, set = 2, binding = 1) uniform subpassInput uZ;
+layout(location = 0) out vec4 oColor;
+void main() {
+  precise vec4 a = vec4(vSnap, vCyl.xy);
+  precise vec4 b = vec4(1.0, 2.0, 3.0, 4.0);
+  precise vec4 p = a * b;
+  precise vec4 e = fma(a, b, -p);
+  vec2 da = abs(dFdxCoarse(vCyl.xy)) + abs(dFdyCoarse(vCyl.xy));
+  float d = clamp(roundEven(gl_FragCoord.z * 16777215.0), 0.0, 16777215.0);
+  precise float zq = d * uintBitsToFloat(0x33800000u);
+  precise float zr = zq + uintBitsToFloat(max(floatBitsToUint(zq), 0x0C000000u) - 0x0C000000u);
+  gl_FragDepth = bitCount(uint(d)) == 1u ? uintBitsToFloat(floatBitsToUint(zr) + 1u) : zr;
+  int lsb = findLSB(uint(d) | 1u);
+  if (gl_FragCoord.z < subpassLoad(uZ).r - 4.0 / 16777215.0) discard;
+  oColor = gl_FrontFacing ? vec4(da, float(lsb), e.x) : vec4(0.0);
+}
+";
+        for target in [SpirvTarget::Vulkan13, SpirvTarget::Vulkan11] {
+            check("wave4a_builtins_fs", ShaderStage::Fragment, wave4a_fs, target);
+        }
+
+        // Validate Wave 4A generated shader variants end-to-end through spirv-val:
+        // uber 2D/psprite/empty/border_two/lod_bias/fognan/zinv, psh with two_d,
+        // two_side, cylwrap, shadow_col, yuv, conv, border_two, zcut, sblend 3 & 5,
+        // wbuf+zeq, plus vsh/ffhw with zinv+fognan+psize.
+        let opts_w4 = crate::shader::ShaderGenOpts {
+            zinv: true,
+            fognan: true,
+            border_two: true,
+            ..crate::shader::ShaderGenOpts::default()
+        };
+        let vs_uber_w4 = crate::shader::uber::uber_gen_vs(&crate::shader::uber::UberVsCfg {
+            set: 3,
+            fixed_function: false,
+            opts: opts_w4,
+        });
+        let vs_uber_ff_w4 = crate::shader::uber::uber_gen_vs(&crate::shader::uber::UberVsCfg {
+            set: 3,
+            fixed_function: true,
+            opts: opts_w4,
+        });
+        let fs_uber_2d = crate::shader::uber::uber_gen_fs_with_form(
+            3,
+            crate::shader::uber::UBER_Z,
+            crate::shader::uber::UBER_2D | crate::shader::uber::UBER_PSPRITE,
+            opts_w4,
+        );
+        let fs_uber_empty = crate::shader::uber::uber_gen_fs_empty(opts_w4);
+        let opts_lodb = crate::shader::ShaderGenOpts {
+            fixed_slots: true,
+            lod_bias: true,
+            ..crate::shader::ShaderGenOpts::default()
+        };
+        let fs_uber_lodb = crate::shader::uber::uber_gen_fs_with_form(
+            3,
+            crate::shader::uber::UBER_Z,
+            crate::shader::uber::UBER_FULL,
+            opts_lodb,
+        );
+
+        let mut psh_w4 = crate::shader::psh::PshKey {
+            count: 1,
+            tex_modes: crate::shader::psh::PST_PROJECT2D
+                | (crate::shader::psh::PST_PROJECT2D << 5)
+                | (crate::shader::psh::PST_DOT_STR_3D << 10),
+            final_abcd: 0x0C00_0000,
+            final_efg: 0x0000_1C00,
+            two_side: 1,
+            fog: 2,
+            shadow: 0x72, // stage 1 shadow with func 7
+            shadow_fmt: 1 << 2,
+            shadow_col: 1 << 1, // D24S8 in color target
+            vol: crate::shader::psh::PSH_CONV | crate::shader::psh::PSH_ZCUT,
+            input_tex: 0x00C0_0000, // cylwrap U+V on stage 0
+            compare: crate::shader::psh::psh_border_bit(0) | crate::shader::psh::psh_tkind_bit(2),
+            sblend: 3, // 2-pass GPU signed blend
+            ..crate::shader::psh::PshKey::default()
+        };
+        psh_w4.rgb_in[0] = 0x0804_0905;
+        psh_w4.rgb_out[0] = 0x0000_000C;
+        psh_w4.alpha_in[0] = 0x1814_1915;
+        psh_w4.alpha_out[0] = 0x0000_000C;
+        psh_w4.set_yuv(0x11); // stage 0 YUV + output YUV->RGB
+        let psh_src_w4 = crate::shader::psh::psh_gen_fs(&psh_w4, opts_w4).glsl;
+
+        let mut psh_2d = crate::shader::psh::PshKey {
+            count: 1,
+            tex_modes: crate::shader::psh::PST_PROJECT2D,
+            final_abcd: 0x0C00_0000,
+            final_efg: 0x0000_1C00,
+            two_d: 1 | crate::shader::psh::psh_2d_mix(0x302, 0x303, 0x8006),
+            sblend: 5, // 16-bit R5G6B5 fade pass 1
+            ..crate::shader::psh::PshKey::default()
+        };
+        psh_2d.rgb_in[0] = 0x0804_0000;
+        psh_2d.rgb_out[0] = 0x0000_000C;
+        psh_2d.alpha_in[0] = 0x1814_0000;
+        psh_2d.alpha_out[0] = 0x0000_000C;
+        let psh_src_2d = crate::shader::psh::psh_gen_fs(&psh_2d, opts_w4).glsl;
+
+        let psh_wbuf_zeq = crate::shader::psh::PshKey {
+            count: 1,
+            final_abcd: 0x0400_0000,
+            final_efg: 0x0000_1400,
+            wbuf: 1,
+            fbfetch: crate::shader::FB_ZEQ24,
+            ..crate::shader::psh::PshKey::default()
+        };
+        let psh_src_wbuf_zeq = crate::shader::psh::psh_gen_fs(&psh_wbuf_zeq, opts_w4).glsl;
+
+        let psh_src_lodb = {
+            let mut k = psh_2d;
+            k.sblend = 0;
+            crate::shader::psh::psh_gen_fs(&k, opts_lodb).glsl
+        };
+
+        // Vertex shader with MOV oPos, v0 + psize + zinv + fognan
+        let vk_w4 =
+            crate::shader::vsh::VshKey { in_mask: 1, ..crate::shader::vsh::VshKey::default() };
+        let mov_pos_slot = [0x0000_0000u32, 0x0020_001B, 0x0836_106C, 0x2070_F801];
+        let vsh_src_w4 = crate::shader::vsh::vsh_gen_vs_pts(&[mov_pos_slot], &vk_w4, 24, opts_w4)
+            .expect("vsh_gen_vs_pts");
+
+        let ffhw_k = crate::shader::ff::FfhwKey::default();
+        let ffhw_src_w4 =
+            crate::shader::ff::ffhw_gen_vs_from_key_pts(&ffhw_k, &vk_w4, true, opts_w4);
+
+        for target in [SpirvTarget::Vulkan13, SpirvTarget::Vulkan11] {
+            check("uber_vs_w4", ShaderStage::Vertex, &vs_uber_w4, target);
+            check("uber_vs_ff_w4", ShaderStage::Vertex, &vs_uber_ff_w4, target);
+            check("uber_fs_2d_w4", ShaderStage::Fragment, &fs_uber_2d, target);
+            check("uber_fs_empty_w4", ShaderStage::Fragment, &fs_uber_empty, target);
+            check("uber_fs_lodb_w4", ShaderStage::Fragment, &fs_uber_lodb, target);
+            check("psh_w4_all", ShaderStage::Fragment, &psh_src_w4, target);
+            check("psh_2d_fade", ShaderStage::Fragment, &psh_src_2d, target);
+            check("psh_wbuf_zeq", ShaderStage::Fragment, &psh_src_wbuf_zeq, target);
+            check("psh_lodb_w4", ShaderStage::Fragment, &psh_src_lodb, target);
+            check("vsh_w4_pts_zinv", ShaderStage::Vertex, &vsh_src_w4, target);
+            check("ffhw_w4_pts_zinv", ShaderStage::Vertex, &ffhw_src_w4, target);
         }
     }
 }

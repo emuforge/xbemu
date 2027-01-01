@@ -1215,6 +1215,7 @@ struct ProbedDevice {
     feat_11_timeline: bool,
     feat_12: vk::PhysicalDeviceVulkan12Features<'static>,
     vids_uncached: bool,
+    has_border_two_samplers: bool,
 }
 
 fn format_supports(
@@ -1470,7 +1471,19 @@ fn probe_physical_device(
     };
 
     let is_moltenvk = drv_props.driver_id == vk::DriverId::MOLTENVK;
-    let bindless_ok = bindless_limits_ok && bindless_feats_ok && !is_moltenvk;
+    let lod_bias_ok =
+        if has_port_subset { feat_port_subset.sampler_mip_lod_bias == vk::TRUE } else { true };
+    let bindless_ok = bindless_limits_ok && bindless_feats_ok && !is_moltenvk && lod_bias_ok;
+    let has_border_two_samplers = l_smp >= 2 * MAX_SAMPLERS && l_set_smp >= 2 * MAX_SAMPLERS;
+    let zinv_ok = matches!(
+        drv_props.driver_id,
+        vk::DriverId::NVIDIA_PROPRIETARY
+            | vk::DriverId::MESA_NVK
+            | vk::DriverId::AMD_PROPRIETARY
+            | vk::DriverId::AMD_OPEN_SOURCE
+            | vk::DriverId::MESA_RADV
+    );
+    let logic_op_ok = core_f.logic_op == vk::TRUE;
 
     // Zero-copy guest RAM import via VK_EXT_external_memory_host assumes
     // hardware CPU/GPU cache coherence (as on x86_64 iGPUs). On AArch64 /
@@ -1533,6 +1546,10 @@ fn probe_physical_device(
         && vk13
         && has_local_read_ext
         && feat_local_read.dynamic_rendering_local_read == vk::TRUE;
+    let cbc_any_ok = has_cbc_ext
+        && feat_cbc.custom_border_colors == vk::TRUE
+        && feat_cbc.custom_border_color_without_format == vk::TRUE
+        && cbc_props.max_custom_border_color_samplers >= MAX_SAMPLERS;
     let mut caps = GpuCaps {
         floor_ok: true,
         missing: String::new(),
@@ -1542,10 +1559,7 @@ fn probe_physical_device(
         push: lim.max_push_constants_size >= PUSH_BYTES,
         push_desc: has_push_desc_ext,
         cbc: has_cbc_ext && feat_cbc.custom_border_colors == vk::TRUE,
-        cbc_any: has_cbc_ext
-            && feat_cbc.custom_border_colors == vk::TRUE
-            && feat_cbc.custom_border_color_without_format == vk::TRUE
-            && cbc_props.max_custom_border_color_samplers >= MAX_SAMPLERS,
+        cbc_any: cbc_any_ok,
         x4444: x4444_ok,
         bindless: bindless_ok,
         depth_clamp: core_f.depth_clamp == vk::TRUE,
@@ -1599,6 +1613,10 @@ fn probe_physical_device(
         },
         r16_color_attach,
         timeline_semaphore: timeline_ok,
+        zinv: zinv_ok,
+        lod_bias: lod_bias_ok,
+        border_two: !cbc_any_ok && bindless_ok && has_border_two_samplers,
+        logic_op: logic_op_ok,
     };
 
     // Strip any `p_next` pointers on copied feature structs so they can safely
@@ -1669,6 +1687,7 @@ fn probe_physical_device(
         feat_11_timeline: timeline_ok,
         feat_12,
         vids_uncached: bans.vids_uncached,
+        has_border_two_samplers,
     })
 }
 
@@ -1704,6 +1723,8 @@ fn init_device_on_instance(
 
     if let Some(ref spec) = caps_spec {
         probed.caps.apply_caps_override(spec);
+        probed.caps.border_two =
+            !probed.caps.cbc_any && probed.caps.bindless && probed.has_border_two_samplers;
     }
 
     if !probed.caps.floor_ok {
@@ -1838,7 +1859,7 @@ fn init_device_on_instance(
     let enabled_core = vk::PhysicalDeviceFeatures {
         large_points: vk::TRUE,
         independent_blend: probed.feat_core.independent_blend,
-        logic_op: probed.feat_core.logic_op,
+        logic_op: vk::Bool32::from(probed.caps.logic_op),
         depth_clamp: vk::Bool32::from(probed.caps.depth_clamp),
         fill_mode_non_solid: vk::Bool32::from(probed.caps.fill_lines),
         wide_lines: vk::Bool32::from(probed.caps.wide_lines),

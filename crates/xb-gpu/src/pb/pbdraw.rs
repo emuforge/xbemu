@@ -23,10 +23,11 @@ use crate::hle::cmd::{
     HLE_CMD_MAX_RECTS, HLE_CMD_MAX_SURF, HLE_COPY_BYTES, HLE_DRAW_ATTRS, HLE_DRAW_MAX_BIND,
     HLE_DRAW_NO_UBO, HLE_DRAW_ORD_A8, HLE_DRAW_ORD_ABGR, HLE_DRAW_ORD_AL8, HLE_DRAW_ORD_BGRA,
     HLE_DRAW_ORD_RGBA, HLE_RB_DIRECT, HLE_RB_PACKED, HLE_SWAP_NO_DUMP, HLE_TSS_STAGES,
-    HLE_VIS_NO_INDEX, HLE_ZREAD_HALVES, HleCmd, HleCmdClear, HleCmdCopy, HleCmdDevice, HleCmdDraw,
-    HleCmdDrawMore, HleCmdFence, HleCmdGamma, HleCmdObj, HleCmdObjDestroy, HleCmdOverlay,
-    HleCmdReadback, HleCmdSetRt, HleCmdState, HleCmdSwap, HleCmdViewport, HleCmdVis, HleCmdVsh,
-    HleCmdZRead, HleCmdZWrite, HleOp, HleRect, HleSurfDesc,
+    HLE_VIS_NO_INDEX, HLE_XCLIP_MAX, HLE_ZREAD_HALVES, HleCmd, HleCmdClear, HleCmdCopy,
+    HleCmdDevice, HleCmdDraw, HleCmdDrawMore, HleCmdFence, HleCmdGamma, HleCmdObj,
+    HleCmdObjDestroy, HleCmdOverlay, HleCmdReadback, HleCmdSetRt, HleCmdState, HleCmdSwap,
+    HleCmdViewport, HleCmdVis, HleCmdVsh, HleCmdZRead, HleCmdZWrite, HleOp, HleRect, HleSurfDesc,
+    hle_draw_ord_xa, hle_draw_soft, hle_draw_tap1,
 };
 use crate::hle::hash::xxh64;
 use crate::hle::mem::{Barrier, BarrierHost, GuardState, GuestMem, ranges_overlap};
@@ -34,9 +35,9 @@ use crate::hle::ring::{Arena, ArenaAlloc, ArenaSlice, CmdProducer};
 use crate::pb::kelvin::{
     KV_REGS, KelvinShadow, KvSavedState, PS_COUNT, PS_TEXMODES, RS_ALPHABLENDENABLE, RS_CULLMODE,
     RS_DESTBLEND, RS_FOGCOLOR, RS_FOGDENSITY, RS_FOGENABLE, RS_FOGEND, RS_FOGSTART,
-    RS_FOGTABLEMODE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_SRCBLEND, RS_ZENABLE, RS_ZFUNC,
-    RS_ZWRITEENABLE, TSS_ADDRESSU, TSS_ADDRESSV, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MINFILTER,
-    color_xfmt, default_nv2a_state, depth_xfmt,
+    RS_FOGTABLEMODE, RS_NV_BACKMODE, RS_NV_FRONTMODE, RS_SRCBLEND, RS_ZENABLE, RS_ZWRITEENABLE,
+    TSS_ADDRESSU, TSS_ADDRESSV, TSS_MAGFILTER, TSS_MAXANISOTROPY, TSS_MINFILTER, color_xfmt,
+    default_nv2a_state, depth_xfmt,
 };
 use crate::pb::kvfmt::{blend_factor_forced_alpha, clear_color, color_has_forced_alpha};
 use crate::pb::pbres::{
@@ -57,6 +58,7 @@ use crate::shader::ff::{
     FFHW_TG_NORMAL, FFHW_TG_OBJECT, FFHW_TG_OFF, FFHW_TG_REFLECTION, FFHW_TG_SPHERE, FfhwKey,
     ffhw_specular_power,
 };
+use crate::shader::scr_place;
 use crate::shader::vsh::{
     VSH_CONSTANTS, VSH_MAX_SLOTS, VSH_WDEP_V0W, VshUse, vsh_fog_table, vsh_uses,
 };
@@ -1289,6 +1291,24 @@ struct PbObj {
     z_landed: u64,
     z_sum: u64,
     z_sum_ok: bool,
+    /// Partial-write tracking (`< 50%` of target/display area) for `frame_after`.
+    part_last: u64,
+    whole_last: u64,
+    /// Row-range write age tracking for `target_part` (`draw_rows` / `rows_age`).
+    rows_w: u64,
+    rows_base: u64,
+    rows_y0: u32,
+    rows_y1: u32,
+    /// Partial-row memory freshness cache for `tex_mem_newer`.
+    rows_len: u32,
+    rows_sum: u64,
+    /// Shared AA / non-AA depth tracking for `aa_corner`.
+    z_clears: u32,
+    z_plain: u32,
+    z_aa: u32,
+    z_shared: bool,
+    z_aa_color: bool,
+    z_aa_first: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1542,6 +1562,8 @@ pub struct PbDraw {
     overlay_on: bool,
     bound_rt: u32,
     bound_ds: u32,
+    za_rt: u32,
+    za_ds: u32,
     clip_empty: bool,
     rt_xa: bool,
     rt_cache_valid: bool,
@@ -1595,6 +1617,7 @@ pub struct PbDraw {
     wb_done_seen: u32,
     guard_drops_seen: u32,
     store_ask: bool,
+    coh_exact: bool,
     over_pa: u32,
     over_len: u32,
     copy_active: bool,
@@ -2184,6 +2207,8 @@ impl PbDraw {
             overlay_on: false,
             bound_rt: 0,
             bound_ds: 0,
+            za_rt: 0,
+            za_ds: 0,
             clip_empty: false,
             rt_xa: false,
             rt_cache_valid: false,
@@ -2231,6 +2256,7 @@ impl PbDraw {
             wb_done_seen: 0,
             guard_drops_seen: 0,
             store_ask: false,
+            coh_exact: false,
             over_pa: 0,
             over_len: 0,
             copy_active: false,
@@ -2416,6 +2442,8 @@ impl PbDraw {
         self.vis_unsent = false;
         self.bound_rt = 0;
         self.bound_ds = 0;
+        self.za_rt = 0;
+        self.za_ds = 0;
         self.clip_empty = false;
         self.rt_xa = false;
         self.rt_cache_valid = false;
@@ -2453,6 +2481,7 @@ impl PbDraw {
         self.wb_done_seen = 0;
         self.guard_drops_seen = 0;
         self.store_ask = false;
+        self.coh_exact = false;
         self.over_pa = 0;
         self.over_len = 0;
         self.copy_active = false;
@@ -2907,6 +2936,8 @@ impl PbDraw {
     pub fn restored(&mut self, io: &PbDrawIo<'_>) {
         self.restored_until = self.swaps.saturating_add(120);
         self.restored_display = true;
+        self.za_rt = 0;
+        self.za_ds = 0;
         io.barrier.set_stale(io.barrier_host, 0, 0);
         {
             let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2992,6 +3023,8 @@ impl PbDraw {
         self.vp_sent = false;
         self.bound_rt = 0;
         self.bound_ds = 0;
+        self.za_rt = 0;
+        self.za_ds = 0;
         self.clip_empty = false;
         self.rt_xa = false;
         self.rt_cache_valid = false;
@@ -3297,6 +3330,7 @@ impl PbDraw {
                     resolve: 0,
                     dst_level: 0,
                     nrects: 1,
+                    mix: 0,
                     rect,
                     x: [0; HLE_CMD_MAX_RECTS],
                     y: [0; HLE_CMD_MAX_RECTS],
@@ -3401,6 +3435,7 @@ impl PbDraw {
             z_landed: 0,
             z_sum: 0,
             z_sum_ok: false,
+            ..PbObj::default()
         };
         self.objs.push(obj);
         self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
@@ -3909,6 +3944,7 @@ impl PbDraw {
                     resolve: 0,
                     dst_level: 0,
                     nrects: 1,
+                    mix: 0,
                     rect,
                     x: [0; HLE_CMD_MAX_RECTS],
                     y: [0; HLE_CMD_MAX_RECTS],
@@ -3957,17 +3993,14 @@ impl PbDraw {
             .objs
             .iter()
             .position(|o| o.owner && o.faces <= 1 && o.pa == pa && o.w == desc.w && o.h == desc.h);
-        let (owner_idx, n_levels) = if let Some(idx) = existing {
-            (idx, u32::from(self.objs[idx].levels))
-        } else {
+        let levels_drawn = |objs: &[PbObj]| -> (u32, u32) {
             let mut n = 0u32;
             let mut xfmt = 0u32;
             let mut off = 0u32;
             while n < levels && n < 16 {
                 let lw = (desc.w >> n).max(1);
                 let lh = (desc.h >> n).max(1);
-                let Some((_, t_xfmt, _)) =
-                    level_target_at(&self.objs, pa.wrapping_add(off), lw, lh)
+                let Some((_, t_xfmt, _)) = level_target_at(objs, pa.wrapping_add(off), lw, lh)
                 else {
                     break;
                 };
@@ -3977,6 +4010,46 @@ impl PbDraw {
                 off = off.wrapping_add(lw.saturating_mul(lh).saturating_mul(bytes));
                 n += 1;
             }
+            (n, xfmt)
+        };
+        let (owner_idx, n_levels) = if let Some(idx) = existing {
+            let mut n = u32::from(self.objs[idx].levels);
+            if n < levels.min(16) {
+                let (more, _) = levels_drawn(&self.objs);
+                if more > n {
+                    let old_id = self.objs[idx].id;
+                    let _ = io
+                        .fe
+                        .reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: old_id }));
+                    io.fe.commit();
+                    let new_id = self.alloc_id();
+                    self.objs[idx].id = new_id;
+                    self.objs[idx].levels = more as u16;
+                    self.objs[idx].lvl_id = [0; 16];
+                    self.objs[idx].lvl_w = [0; 16];
+                    let owner_desc = HleSurfDesc {
+                        id: new_id,
+                        xfmt: self.objs[idx].xfmt,
+                        w: self.objs[idx].w,
+                        h: self.objs[idx].h,
+                        pa: self.objs[idx].pa,
+                        pitch: 0,
+                        role: 0,
+                        parent: 0,
+                        levels: more as u16,
+                        faces: 1,
+                        level: 0,
+                        face: 0,
+                        native: 1,
+                    };
+                    let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: owner_desc }));
+                    io.fe.commit();
+                    n = more;
+                }
+            }
+            (idx, n)
+        } else {
+            let (n, xfmt) = levels_drawn(&self.objs);
             if n < 2 {
                 return None;
             }
@@ -4003,6 +4076,7 @@ impl PbDraw {
         };
 
         let owner_id = self.objs[owner_idx].id;
+        let bound_rt = self.bound_rt;
         let mut off = 0u32;
         for l in 0..n_levels.min(16) {
             let lw = (desc.w >> l).max(1);
@@ -4013,17 +4087,22 @@ impl PbDraw {
                 continue;
             };
             let li = l as usize;
-            if self.objs[owner_idx].lvl_id[li] == t_id && self.objs[owner_idx].lvl_w[li] == t_wg {
+            let open = t_id == bound_rt;
+            if !open
+                && self.objs[owner_idx].lvl_id[li] == t_id
+                && self.objs[owner_idx].lvl_w[li] == t_wg
+            {
                 continue;
             }
             self.objs[owner_idx].lvl_id[li] = t_id;
-            self.objs[owner_idx].lvl_w[li] = t_wg;
+            self.objs[owner_idx].lvl_w[li] = if open { 0 } else { t_wg };
             let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
             rect[0] = HleRect { x1: 0, y1: 0, x2: lw as i32, y2: lh as i32 };
             let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
                 src: t_id,
                 dst: owner_id,
                 resolve: 0,
+                mix: 0,
                 dst_level: l,
                 nrects: 1,
                 rect,
@@ -4103,6 +4182,7 @@ impl PbDraw {
                 src: oid,
                 dst: new_id,
                 resolve: 0,
+                mix: 0,
                 dst_level: 0,
                 nrects: 1,
                 rect,
@@ -4146,7 +4226,7 @@ impl PbDraw {
         if bpp == 0 || pitch == 0 || w == 0 || h == 0 {
             return dst_id_opt;
         }
-        let src_idx = self
+        let (si, sw) = self
             .objs
             .iter()
             .enumerate()
@@ -4159,11 +4239,11 @@ impl PbDraw {
                     && o.pa < pa
                     && pa.wrapping_sub(o.pa) < pitch.saturating_mul(o.h)
             })
-            .max_by_key(|(_, o)| o.write_gen)
-            .map(|(i, _)| i);
-        let Some(si) = src_idx else {
-            return dst_id_opt;
-        };
+            .map(|(i, o)| {
+                let oy = (pa - o.pa) / pitch;
+                (i, Self::rows_age(o, oy, oy.saturating_add(h)))
+            })
+            .max_by_key(|&(_, age)| age)?;
         let src = self.objs[si];
         let rel = pa - src.pa;
         if !(rel % pitch).is_multiple_of(bpp) {
@@ -4179,8 +4259,8 @@ impl PbDraw {
             .map_or(0, |di| self.objs[di].write_gen);
         if x0 + w > src.w
             || 2u32.saturating_mul(ch) < h
-            || src.write_gen == 0
-            || (dst_id_opt.is_some() && src.write_gen <= dst_wg && !cpu)
+            || sw == 0
+            || (dst_id_opt.is_some() && sw <= dst_wg && !cpu)
         {
             return dst_id_opt;
         }
@@ -4194,7 +4274,7 @@ impl PbDraw {
             let own_idx = self.obj_ensure(pa, xfmt, w, h, pitch, io);
             let own = self.objs[own_idx];
             if own.id != src.id && (dst_id == 0 || (own.w == w && own.h == h)) {
-                if own.write_gen >= src.write_gen && !cpu {
+                if own.write_gen >= sw && !cpu {
                     return Some(own.id);
                 }
                 dst_id = own.id;
@@ -4220,6 +4300,7 @@ impl PbDraw {
             src: src.id,
             dst: dst_id,
             resolve: 0,
+            mix: 0,
             dst_level: 0,
             nrects: 1,
             rect,
@@ -4477,6 +4558,7 @@ impl PbDraw {
             self.bound_ds = ds_id;
             let _ = io.fe.reserve(HleCmd::SetRt(HleCmdSetRt { rt: rt_id, ds: ds_id }));
             io.fe.commit();
+            self.ds_shared_corner(io);
             if let Some(ri) = self.obj_index_by_id(rt_id) {
                 let _ = self.maybe_upload_cpu_target(ri, io);
             }
@@ -4534,6 +4616,7 @@ impl PbDraw {
                     src: t.id,
                     dst: o.id,
                     resolve: HLE_COPY_BYTES,
+                    mix: 0,
                     dst_level: 0,
                     nrects: 0,
                     rect: [HleRect::default(); HLE_CMD_MAX_RECTS],
@@ -4551,25 +4634,196 @@ impl PbDraw {
         }
     }
 
+    /// Tracks writes covering less than half of target `idx` (or the display)
+    /// so `frame_after` ignores small corner passes after a full-frame render.
+    fn obj_part(&mut self, idx: usize, prev: u64, x0: i64, y0: i64, x1: i64, y1: i64) {
+        let mut w = i64::from(self.objs[idx].w);
+        let mut h = i64::from(self.objs[idx].h);
+        if self.disp_moded && self.disp_w != 0 && self.disp_h != 0 {
+            w = w.min(i64::from(self.disp_w));
+            h = h.min(i64::from(self.disp_h));
+        }
+        let cw = x1.min(w) - x0.max(0);
+        let ch = y1.min(h) - y0.max(0);
+        if cw > 0 && ch > 0 && cw * ch * 2 >= w * h {
+            return;
+        }
+        let cur = self.objs[idx].write_gen;
+        if self.objs[idx].part_last != prev {
+            self.objs[idx].whole_last = prev;
+        }
+        self.objs[idx].part_last = cur;
+    }
+
+    /// Tracks the vertical row span `[y0, y1)` touched by consecutive draws so
+    /// `target_part` knows the write age of rows outside recent clipped draws.
+    fn draw_rows(&mut self, idx: usize, prev: u64, y0: i64, y1: i64) {
+        let oh = self.objs[idx].h;
+        let r0 = y0.clamp(0, i64::from(oh)) as u32;
+        let r1 = y1.clamp(0, i64::from(oh)) as u32;
+        let cur = self.objs[idx].write_gen;
+        if r0 == 0 && r1 >= oh {
+            self.objs[idx].rows_base = cur;
+            self.objs[idx].rows_y0 = 0;
+            self.objs[idx].rows_y1 = 0;
+        } else if prev != self.objs[idx].rows_w || self.objs[idx].rows_y0 >= self.objs[idx].rows_y1
+        {
+            self.objs[idx].rows_base = prev;
+            self.objs[idx].rows_y0 = r0;
+            self.objs[idx].rows_y1 = r1;
+        } else {
+            self.objs[idx].rows_y0 = self.objs[idx].rows_y0.min(r0);
+            self.objs[idx].rows_y1 = self.objs[idx].rows_y1.max(r1);
+        }
+        self.objs[idx].rows_w = cur;
+    }
+
+    /// Returns the write age of rows `[y0, y1)` of target `o`.
+    const fn rows_age(o: &PbObj, y0: u32, y1: u32) -> u64 {
+        if o.rows_w != o.write_gen || o.rows_y0 >= o.rows_y1 || (y0 < o.rows_y1 && o.rows_y0 < y1) {
+            o.write_gen
+        } else {
+            o.rows_base
+        }
+    }
+
+    /// Synchronizes overlapping linear depth buffers sharing the same PA, pitch,
+    /// and format over their shared top-left corner (oldest newer write first).
+    fn ds_shared_corner(&mut self, io: &mut PbDrawIo<'_>) {
+        let Some(xi) = self.obj_index_by_id(self.bound_ds) else {
+            return;
+        };
+        let x = self.objs[xi];
+        if x.pitch == 0 || x.owner || x.parent != 0 {
+            return;
+        }
+        let mut base = 0u64;
+        for o in &self.objs {
+            if o.id != x.id
+                && o.pa == x.pa
+                && o.write_gen > x.write_gen.max(base)
+                && !o.owner
+                && o.parent == 0
+                && o.pitch == x.pitch
+                && o.xfmt == x.xfmt
+                && o.w >= x.w
+                && o.h >= x.h
+            {
+                base = o.write_gen;
+            }
+        }
+        let threshold = x.write_gen.max(base.saturating_sub(1));
+        let mut newer: Vec<(u64, u32, u32, u32)> = Vec::new();
+        for o in &self.objs {
+            if o.id == x.id || o.pa != x.pa || o.write_gen <= threshold {
+                continue;
+            }
+            if o.owner
+                || o.parent != 0
+                || o.pitch != x.pitch
+                || o.xfmt != x.xfmt
+                || newer.len() == 8
+            {
+                return;
+            }
+            newer.push((o.write_gen, o.id, o.w, o.h));
+        }
+        if newer.is_empty() {
+            return;
+        }
+        newer.sort_unstable_by_key(|&(wg, _, _, _)| wg);
+        let mut last_wg = x.write_gen;
+        for (wg, src_id, sw, sh) in newer {
+            let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+            rect[0] = HleRect { x1: 0, y1: 0, x2: sw.min(x.w) as i32, y2: sh.min(x.h) as i32 };
+            let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                src: src_id,
+                dst: x.id,
+                resolve: 0,
+                mix: 0,
+                dst_level: 0,
+                nrects: 1,
+                rect,
+                x: [0; HLE_CMD_MAX_RECTS],
+                y: [0; HLE_CMD_MAX_RECTS],
+            }));
+            io.fe.commit();
+            last_wg = wg;
+        }
+        self.objs[xi].write_gen = last_wg;
+    }
+
+    /// Writes back a colour-aliased stencil surface into its D24S8 depth buffer.
+    fn zalias_store(&mut self, io: &mut PbDrawIo<'_>) {
+        if self.za_rt == 0 {
+            return;
+        }
+        let _ = io.fe.reserve(HleCmd::ZWrite(HleCmdZWrite {
+            dst: self.za_ds,
+            src: self.za_rt,
+            stencil: 1,
+        }));
+        io.fe.commit();
+        self.za_rt = 0;
+        self.za_ds = 0;
+    }
+
+    /// Detects blue-only colour draws over the bound D24S8 depth buffer
+    /// (stencil aliasing) and synchronizes depth -> colour before drawing.
+    fn zalias(&mut self, io: &mut PbDrawIo<'_>) {
+        let ro = self.obj_index_by_id(self.bound_rt).map(|i| self.objs[i]);
+        let zo = self.obj_index_by_id(self.bound_ds).map(|i| self.objs[i]);
+        let valid = ro.zip(zo).and_then(|(r, z)| {
+            if r.pa == z.pa
+                && self.reg(0x0358) == 0x0000_0001
+                && matches!(z.xfmt, XFMT_D24S8 | XFMT_LIN_D24S8)
+                && r.w == z.w
+                && r.h == z.h
+                && !r.depth
+                && surf_bpp(r.xfmt) == 4
+            {
+                zread_map(r.xfmt).map(|map| (r.id, z.id, map))
+            } else {
+                None
+            }
+        });
+        let Some((rid, zid, map)) = valid else {
+            self.zalias_store(io);
+            return;
+        };
+        if self.za_rt == rid && self.za_ds == zid {
+            return;
+        }
+        self.zalias_store(io);
+        let _ = io.fe.reserve(HleCmd::ZRead(HleCmdZRead { dst: rid, src: zid, map }));
+        io.fe.commit();
+        self.za_rt = rid;
+        self.za_ds = zid;
+    }
+
     /// If a 32-bit colour render target shares the same PA as a bound linear
-    /// D24S8 depth surface, emits `HleCmd::ZWrite` so the backend transfers
-    /// its colour words when newer.
+    /// D24S8 depth surface (matching size or row pitch), emits `HleCmd::ZWrite`
+    /// from the newest matching colour target.
     fn zwrite_from_colour(&mut self, ds_idx: usize, io: &mut PbDrawIo<'_>) {
         let ds = self.objs[ds_idx];
         if ds.pitch == 0 || !matches!(ds.xfmt, XFMT_LIN_D24S8 | XFMT_D24S8) {
             return;
         }
-        let src = self.objs.iter().find(|o| {
-            o.pa == ds.pa
-                && o.id != ds.id
-                && !o.owner
-                && !o.depth
-                && surf_bpp(o.xfmt) == 4
-                && o.w == ds.w
-                && o.h == ds.h
-        });
+        let src = self
+            .objs
+            .iter()
+            .filter(|o| {
+                o.pa == ds.pa
+                    && o.id != ds.id
+                    && !o.owner
+                    && !o.depth
+                    && surf_bpp(o.xfmt) == 4
+                    && ((o.w == ds.w && o.h == ds.h) || o.pitch == ds.pitch)
+            })
+            .max_by_key(|o| o.write_gen);
         if let Some(c) = src {
-            let _ = io.fe.reserve(HleCmd::ZWrite(HleCmdZWrite { dst: ds.id, src: c.id }));
+            let _ =
+                io.fe.reserve(HleCmd::ZWrite(HleCmdZWrite { dst: ds.id, src: c.id, stencil: 0 }));
             io.fe.commit();
         }
     }
@@ -4997,6 +5251,7 @@ impl PbDraw {
         let keep_hot = u32::from(self.store_ask || self.over_len != 0);
         let need_pa = if self.over_len != 0 { self.over_pa } else { 0 };
         let need_len = self.over_len;
+        let exact = u32::from(self.coh_exact);
 
         if obj.swz {
             let off_plus1 =
@@ -5019,6 +5274,7 @@ impl PbDraw {
                 fb_len: len,
                 rows: 0,
                 view: 0,
+                exact,
                 keep_hot,
                 need_pa,
                 need_len,
@@ -5041,6 +5297,7 @@ impl PbDraw {
                 fb_len: 0,
                 rows: land_rows,
                 view: 0,
+                exact,
                 keep_hot: 0,
                 need_pa: 0,
                 need_len: 0,
@@ -5067,6 +5324,7 @@ impl PbDraw {
                 fb_len: 0,
                 rows: land_rows,
                 view: 0,
+                exact,
                 keep_hot,
                 need_pa,
                 need_len,
@@ -5341,8 +5599,10 @@ impl PbDraw {
             self.run_close(io);
             let val = if self.dev_up {
                 self.store_ask = !read;
+                self.coh_exact = true;
                 let lv = self.writeback_range_ex(pa, len, true, io);
                 self.store_ask = false;
+                self.coh_exact = false;
                 if lv != 0 {
                     self.kick(io);
                 }
@@ -5516,6 +5776,8 @@ impl PbDraw {
                 o.pitch != 0 && !o.depth && !is_dxt_xfmt(o.xfmt)
             }
         };
+        let bw =
+            if bound.part_last == bound.write_gen { bound.whole_last } else { bound.write_gen };
         self.objs
             .iter()
             .enumerate()
@@ -5523,7 +5785,7 @@ impl PbDraw {
                 i != bound_idx
                     && !o.owner
                     && o.write_gen > self.swap_wseq
-                    && o.write_gen > bound.write_gen
+                    && o.write_gen > bw
                     && fb_layout(o)
                     && self.covers_display(o)
                     && self.shared.is_display_start(o.pa)
@@ -5815,6 +6077,7 @@ impl PbDraw {
         if self.clip_empty {
             return;
         }
+        self.zalias_store(io);
         let rect_h = self.reg(0x1D98);
         let rect_v = self.reg(0x1D9C);
         let ax = self.aa_x.max(1) as i32;
@@ -5875,14 +6138,28 @@ impl PbDraw {
 
         let val = io.fe.last_value() + 1;
         if (flags & 0xF0) != 0 && rt_id != 0 {
+            let prev = self.obj_index_by_id(rt_id).map_or(0, |ri| self.objs[ri].write_gen);
             self.mark_target_written(rt_id, val, io);
             if let Some(ri) = self.obj_index_by_id(rt_id) {
+                self.obj_part(
+                    ri,
+                    prev,
+                    i64::from(r.x1),
+                    i64::from(r.y1),
+                    i64::from(r.x2),
+                    i64::from(r.y2),
+                );
                 self.objs[ri].mem_pitch = self.rt_view_pitch;
                 self.rt_gpu_rows(ri);
             }
         }
         if (flags & 0x03) != 0 && ds_id != 0 {
             self.mark_target_written(ds_id, val, io);
+            if (flags & 0x01) != 0
+                && let Some(di) = self.obj_index_by_id(ds_id)
+            {
+                self.objs[di].z_clears = self.objs[di].z_clears.wrapping_add(1);
+            }
         }
         self.clears += 1;
         self.sync_shared_stats();
@@ -6027,38 +6304,44 @@ impl PbDraw {
         io.fe.commit();
         self.overlay_on = true;
         self.overlays += 1;
+        self.sync_shared_stats();
+    }
 
-        // Scan out the overlay frame when the title is playing a video without flipping.
+    /// Presents the active overlay over the current on-screen surface at vblank
+    /// when the title is not flipping frames (e.g., overlay video playback).
+    pub fn overlay_frame(&mut self, io: &mut PbDrawIo<'_>) {
+        if !self.shared.is_on() || !self.dev_up || !self.overlay_on || self.shown_id == 0 {
+            return;
+        }
         let now = io.back.now_ns();
         let last_shown = self.shared.shown_ns.load(Ordering::Acquire).max(0) as u64;
-        if surf_id != 0 && now.saturating_sub(last_shown) > 50_000_000 {
-            let (src_w, src_h) = self.objs.iter().find(|o| o.id == surf_id).map_or((0, 0), |o| {
-                (
-                    if self.disp_half && o.w >= 2 * self.disp_w { self.disp_w } else { 0 },
-                    if self.disp_half && o.h >= 2 * self.disp_h { self.disp_h } else { 0 },
-                )
-            });
-            let val = io.fe.next_value();
-            self.swap_id = self.swap_id.wrapping_add(1);
-            let swap_id = self.swap_id;
-            let surf_pa = self.objs.iter().find(|o| o.id == surf_id).map_or(0, |o| o.pa);
-            let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
-                value: val,
-                swap_id,
-                surf: surf_id,
-                pa: surf_pa,
-                dump_off: HLE_SWAP_NO_DUMP,
-                src_w,
-                src_h,
-            }));
-            io.fe.commit();
-            io.back.disp_present(swap_id);
-            io.back.frame_flipped();
-            io.back.frame_shown(swap_id, now as i64);
-            self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
-            self.shared.frames_swapped.fetch_add(1, Ordering::AcqRel);
-            self.pcrtc_presents += 1;
+        if now.saturating_sub(last_shown) <= 50_000_000 {
+            return;
         }
+        let surf_id = self.shown_id;
+        let (src_w, src_h) = self
+            .obj_index_by_id(surf_id)
+            .map_or((0, 0), |i| self.shown_part(&self.objs[i], self.shown_ax, self.shown_ay));
+        let val = io.fe.next_value();
+        self.swap_id = self.swap_id.wrapping_add(1);
+        let swap_id = self.swap_id;
+        let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
+            value: val,
+            swap_id,
+            surf: surf_id,
+            pa: 0,
+            dump_off: HLE_SWAP_NO_DUMP,
+            src_w,
+            src_h,
+        }));
+        io.fe.commit();
+        io.back.disp_present(swap_id);
+        io.back.frame_flipped();
+        io.back.frame_shown(swap_id, now as i64);
+        self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
+        self.shared.frames_swapped.fetch_add(1, Ordering::AcqRel);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pcrtc_presents += 1;
         self.sync_shared_stats();
     }
 
@@ -6147,15 +6430,20 @@ impl PbDraw {
         self.copy_dst_pa = dlo;
         self.copy_len = dlen;
 
-        let val = self.writeback_range(slo, slen, io);
+        let mut val = self.writeback_range(slo, slen, io);
+        if copy.mix {
+            val = val.max(self.writeback_range(dlo, dlen, io));
+        }
         if val != 0 {
-            let masked_copy = PbCopyDesc { slo, dlo, ..*copy };
-            let queued = io.back.land_copy(val, &masked_copy);
-            if queued {
-                io.barrier.arm_src(io.barrier_host, slo, slen, val);
-                self.coh_copies += 1;
-                self.sync_shared_stats();
-                return val;
+            if !copy.mix {
+                let masked_copy = PbCopyDesc { slo, dlo, ..*copy };
+                let queued = io.back.land_copy(val, &masked_copy);
+                if queued {
+                    io.barrier.arm_src(io.barrier_host, slo, slen, val);
+                    self.coh_copies += 1;
+                    self.sync_shared_stats();
+                    return val;
+                }
             }
             io.back.back_urgent();
             let _ = io.back.timeline_wait(val, u64::MAX);
@@ -6202,7 +6490,7 @@ impl PbDraw {
         let spa = desc.src_pa & 0x0FFF_FFFF;
         let dpa = desc.dst_pa & 0x0FFF_FFFF;
 
-        let src_idx = self.obj_at_pa(spa);
+        let mut src_idx = self.obj_at_pa(spa);
         let dst_last_idx = self.obj_at_pa(dpa);
         let swz_rows = dst_last_idx.is_some_and(|i| {
             let last = self.objs[i];
@@ -6223,11 +6511,52 @@ impl PbDraw {
             )
         };
 
-        let src_id = src_idx.map_or(0, |i| self.objs[i].id);
         let ix = desc.src_x.max(0) as u32;
         let iy = desc.src_y.max(0) as u32;
         let ox = desc.dst_x.max(0) as u32;
         let oy = desc.dst_y.max(0) as u32;
+
+        // Blended 2D blit into a live linear target: materialize a RAM source
+        // surface if needed so blending runs against the GPU target image.
+        let on_image = desc.mix != 0
+            && dst_idx.is_some_and(|di| {
+                let d = self.objs[di];
+                d.pitch != 0 && surf_bpp(d.xfmt) == desc.bpp
+            })
+            && dst_idx != src_idx
+            && desc.src_pitch != 0
+            && ix + desc.w <= desc.src_pitch / desc.bpp
+            && iy + desc.h <= 4096
+            && u64::from(spa) + u64::from(desc.src_pitch) * u64::from(iy + desc.h)
+                <= self.ram_bytes(io);
+        if on_image {
+            let need_src = src_idx.is_none_or(|si| {
+                let s = self.objs[si];
+                s.pitch != desc.src_pitch
+                    || surf_bpp(s.xfmt) != desc.bpp
+                    || ix + desc.w > s.w
+                    || iy + desc.h > s.h
+            });
+            if need_src && let Some(di) = dst_idx {
+                let d_xfmt = self.objs[di].xfmt;
+                let d_id = self.objs[di].id;
+                let si_new = self.obj_ensure(
+                    spa,
+                    d_xfmt,
+                    desc.src_pitch / desc.bpp,
+                    iy + desc.h,
+                    desc.src_pitch,
+                    io,
+                );
+                src_idx = Some(si_new);
+                dst_idx = self.obj_index_by_id(d_id);
+            }
+            if let Some(si) = src_idx {
+                let _ = self.maybe_upload_cpu_target(si, io);
+            }
+        }
+
+        let src_id = src_idx.map_or(0, |i| self.objs[i].id);
 
         // Whole-block copy of a swizzled target's bytes into a destination of
         // matching size stays on the GPU even when `desc.bpp` differs.
@@ -6243,6 +6572,7 @@ impl PbDraw {
                 d.pitch == 0 && d.xfmt == so.xfmt && d.w == so.w && d.h == so.h
             });
             if slen != 0
+                && desc.mix == 0
                 && ix == 0
                 && iy == 0
                 && ox == 0
@@ -6260,10 +6590,11 @@ impl PbDraw {
                     let ni = self.obj_ensure(dpa, so.xfmt, so.w, so.h, 0, io);
                     self.objs[ni].id
                 };
-                if let (Some(si_now), Some(_di_now)) =
+                if let (Some(si_now), Some(di_now)) =
                     (self.obj_index_by_id(src_id), self.obj_index_by_id(did))
                     && did != src_id
                 {
+                    self.obj_owns(di_now, io);
                     let so_now = self.objs[si_now];
                     let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
                     rect[0] = HleRect { x1: 0, y1: 0, x2: so_now.w as i32, y2: so_now.h as i32 };
@@ -6271,6 +6602,7 @@ impl PbDraw {
                         src: src_id,
                         dst: did,
                         resolve: 0,
+                        mix: 0,
                         dst_level: 0,
                         nrects: 1,
                         rect,
@@ -6302,6 +6634,7 @@ impl PbDraw {
             if ox + desc.w <= desc.dst_pitch / desc.bpp { desc.dst_pitch / desc.bpp } else { 0 };
         let nh = oy + desc.h;
         if units
+            && desc.mix == 0
             && let Some(si) = src_idx
             && self.objs[si].pitch != 0
             && dst_idx.is_none()
@@ -6337,7 +6670,8 @@ impl PbDraw {
         }
         // If guest RAM already holds these source rows from an earlier memory
         // blit, prefer the RAM copy path when the destination is not already GPU-live.
-        if src.rows_mem != 0
+        if !on_image
+            && src.rows_mem != 0
             && src.rows_mem == src.write_gen
             && ix + desc.w <= src.rows_mem_w
             && iy + desc.h <= src.rows_mem_h
@@ -6345,8 +6679,10 @@ impl PbDraw {
         {
             return false;
         }
+        self.obj_owns(di, io);
         let _ = self.maybe_upload_cpu_target(si, io);
-        let full_dst = ox == 0 && oy == 0 && ox + desc.w >= dst.w && oy + desc.h >= dst.h;
+        let full_dst =
+            desc.mix == 0 && ox == 0 && oy == 0 && ox + desc.w >= dst.w && oy + desc.h >= dst.h;
         if !full_dst {
             let _ = self.maybe_upload_cpu_target(di, io);
         }
@@ -6367,6 +6703,7 @@ impl PbDraw {
             src: src.id,
             dst: dst.id,
             resolve: u32::from(desc.resolve),
+            mix: desc.mix,
             dst_level: 0,
             nrects: 1,
             rect,
@@ -6408,11 +6745,12 @@ impl PbDraw {
 
     /// Uploads a CPU-blitted linear rectangle from guest RAM into any matching
     /// GPU render target at `dbase` (used when `blit_images` fell back to a
-    /// CPU RAM blit).
-    pub fn blit_upload(
+    /// CPU RAM blit), validating `bpp` when non-zero.
+    pub fn blit_upload_bpp(
         &mut self,
         dbase: u32,
         dp: u32,
+        bpp: u32,
         rect_xywh: (u32, u32, u32, u32),
         dep: u64,
         io: &mut PbDrawIo<'_>,
@@ -6426,9 +6764,13 @@ impl PbDraw {
             let _ = io.back.timeline_wait(dep, u64::MAX);
         }
         let dpa = dbase & 0x0FFF_FFFF;
-        let Some(dst_idx) =
-            self.objs.iter().position(|o| !o.depth && !o.swz && o.pa == dpa && o.pitch == dp)
-        else {
+        let Some(dst_idx) = self.objs.iter().position(|o| {
+            !o.depth
+                && !o.swz
+                && o.pa == dpa
+                && o.pitch == dp
+                && (bpp == 0 || surf_bpp(o.xfmt) == bpp)
+        }) else {
             return;
         };
         let dst = self.objs[dst_idx];
@@ -6465,6 +6807,20 @@ impl PbDraw {
             }
         }
         self.rt_uploads += 1;
+    }
+
+    /// Uploads a CPU-blitted linear rectangle from guest RAM into any matching
+    /// GPU render target at `dbase` (backward-compatible wrapper around
+    /// [`Self::blit_upload_bpp`]).
+    pub fn blit_upload(
+        &mut self,
+        dbase: u32,
+        dp: u32,
+        rect_xywh: (u32, u32, u32, u32),
+        dep: u64,
+        io: &mut PbDrawIo<'_>,
+    ) {
+        self.blit_upload_bpp(dbase, dp, 0, rect_xywh, dep, io);
     }
 
     /// Blits/resolves between two surfaces (`src_pa` -> `dst_pa`) and
@@ -6508,11 +6864,10 @@ impl PbDraw {
         self.run_close(io);
         let pa = report_pa & 0x0FFF_FFFF;
         self.vis_open = false;
-        let div = self.aa_x.max(1) * self.aa_y.max(1);
         let expect = io.fe.last_value() + 1;
         let _ = io.fe.reserve(HleCmd::VisEnd(HleCmdVis {
             index: HLE_VIS_NO_INDEX,
-            div,
+            div: 1,
             report: pa,
             expect,
         }));
@@ -6556,6 +6911,8 @@ pub struct PbBlitDesc {
     pub bpp: u32,
     /// Whether to perform a filtered whole-surface resolve.
     pub resolve: bool,
+    /// Optional 2D blit blend mode (`0` = copy, `HLE_MIX_ALPHA`, or `1..=0xFF` beta).
+    pub mix: u32,
 }
 
 /// Parameters for [`PbDraw::copy_begin`] and [`PbDraw::copy_done`].
@@ -6575,6 +6932,8 @@ pub struct PbCopyDesc {
     pub rows: u32,
     /// Destination surface base PA (`0` for raw M2MF copies).
     pub dbase: u32,
+    /// Whether the blit blends with existing destination pixels (read-modify-write).
+    pub mix: bool,
 }
 
 impl PbCopyDesc {
@@ -6599,6 +6958,8 @@ struct StageTex {
     id: u32,
     unset: bool,
     linear: bool,
+    zcol: bool,
+    x_alpha: bool,
     order: u32,
     rect: u32,
     is_colour_target: bool,
@@ -6790,7 +7151,6 @@ impl PbDraw {
             .filter(|(_, o)| {
                 o.depth
                     && o.pa == pa
-                    && o.h >= h
                     && matches!(o.xfmt, XFMT_D24S8 | XFMT_LIN_D24S8)
                     && o.w.saturating_mul(if halves { 2 } else { 1 }) == w
             })
@@ -6863,6 +7223,22 @@ impl PbDraw {
             };
             let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: desc }));
             io.fe.commit();
+            if h > src.h {
+                // Upload rows past the depth buffer height from guest RAM.
+                let rect = [HleRect { x1: 0, y1: src.h as i32, x2: w as i32, y2: h as i32 }];
+                let pts = [[0i32, src.h as i32]];
+                let res_host = BackResHost { back: io.back };
+                let mut res_io =
+                    PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
+                self.pbres.res_upload(
+                    UploadTarget { id: dst_id, pa, pitch },
+                    &rect,
+                    &pts,
+                    io.barrier,
+                    io.barrier_host,
+                    &mut res_io,
+                );
+            }
             (idx, true)
         };
 
@@ -7014,6 +7390,8 @@ impl PbDraw {
                 id: zr_id,
                 unset: false,
                 linear,
+                zcol: false,
+                x_alpha: false,
                 order: 0,
                 rect: tex_rect,
                 is_colour_target: false,
@@ -7037,6 +7415,8 @@ impl PbDraw {
                     id: cube_id,
                     unset: false,
                     linear: false,
+                    zcol: false,
+                    x_alpha: false,
                     order: 0,
                     rect: 0,
                     is_colour_target: true,
@@ -7053,6 +7433,8 @@ impl PbDraw {
                     id: mip_id,
                     unset: false,
                     linear: false,
+                    zcol: false,
+                    x_alpha: false,
                     order: 0,
                     rect: 0,
                     is_colour_target: true,
@@ -7061,17 +7443,65 @@ impl PbDraw {
         }
 
         // 3. Direct render-target hit (colour OR depth shadow maps, excluding DXT).
+        // Ignore a cube face / mip view smaller than a swizzled texture at the
+        // same PA (its memory now holds a larger title texture).
         let dxt = fi.is_some_and(|f| (f.flags & FMT_FLAG_DXT) != 0);
+        let swz_w = if fi.is_some_and(|f| (f.flags & FMT_FLAG_LIN) == 0) {
+            1u32 << ((fmt >> 20) & 0xF)
+        } else {
+            0
+        };
+        let swz_h = if swz_w != 0 { 1u32 << ((fmt >> 24) & 0xF) } else { 0 };
         let mut best_idx = if !dxt {
             self.objs
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| !o.owner && o.pa == pa && o.depth == want_depth)
+                .filter(|(_, o)| {
+                    !o.owner
+                        && o.pa == pa
+                        && o.depth == want_depth
+                        && !(o.parent != 0 && (swz_w > o.w || swz_h > o.h))
+                })
                 .max_by_key(|(_, o)| o.bound)
                 .map(|(i, _)| i)
         } else {
             None
         };
+
+        // Partial-row freshness check: when a linear texture samples only the
+        // top `rh < o.h` rows of a linear target, CPU writes below those rows
+        // do not invalidate the GPU image.
+        let tex_mem_newer = |objs: &mut [PbObj], idx: usize| -> bool {
+            let o = &mut objs[idx];
+            if !linear || pitch == 0 || pitch != o.pitch || rh == 0 || rh >= o.h || o.parent != 0 {
+                return o.cpu_dirty;
+            }
+            let len = pitch.saturating_mul(rh);
+            let (sum, _, _) = io.barrier.wseq_sum(o.pa, len);
+            let mut armed = true;
+            let mut p = o.pa & !4095u32;
+            let end = o.pa.saturating_add(len);
+            while armed && p < end {
+                armed = !io.back.mem_open(p);
+                p = p.wrapping_add(4096);
+            }
+            if !o.cpu_dirty {
+                o.rows_len = if armed { len } else { 0 };
+                o.rows_sum = sum;
+                return false;
+            }
+            if o.write_gen == 0 {
+                return true;
+            }
+            !armed || o.rows_len != len || o.rows_sum != sum
+        };
+
+        if let Some(bi) = best_idx
+            && !want_depth
+            && tex_mem_newer(&mut self.objs, bi)
+        {
+            best_idx = None;
+        }
 
         let mut passed_target = false;
         if let Some(bi) = best_idx {
@@ -7096,7 +7526,9 @@ impl PbDraw {
                     fit = self.grow_target(bi, rh, io);
                 }
             }
-            if let Some(fi_idx) = fit {
+            if let Some(fi_idx) = fit
+                && !tex_mem_newer(&mut self.objs, fi_idx)
+            {
                 best_idx = Some(fi_idx);
             } else if let Some(bi) = best_idx {
                 let b = self.objs[bi];
@@ -7113,9 +7545,51 @@ impl PbDraw {
             }
         }
 
+        // Linear D24S8 texture over a 32-bit linear colour target (no depth
+        // buffer at this PA): shadow map stored in colour words (`tex_zcol`).
+        if want_depth && best_idx.is_none() && code == XFMT_LIN_D24S8 {
+            let col_idx = self
+                .objs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    o.pa == pa
+                        && !o.owner
+                        && !o.depth
+                        && surf_bpp(o.xfmt) == 4
+                        && o.pitch == pitch
+                        && o.w >= rw
+                        && o.h >= rh
+                })
+                .max_by_key(|(_, o)| o.write_gen)
+                .map(|(i, _)| i);
+            if let Some(ci) = col_idx
+                && !self.objs[ci].cpu_dirty
+            {
+                let _ = self.maybe_upload_cpu_target(ci, io);
+                let col_id = self.objs[ci].id;
+                return StageTex {
+                    id: col_id,
+                    unset: false,
+                    linear,
+                    zcol: true,
+                    x_alpha: false,
+                    order: 0,
+                    rect: tex_rect,
+                    is_colour_target: true,
+                };
+            }
+        }
+
         if let Some(bi) = best_idx {
             let _ = self.maybe_upload_cpu_target(bi, io);
         }
+
+        let is_x_alpha = |o: &PbObj| -> bool {
+            matches!(code, XFMT_X8R8G8B8 | XFMT_LIN_X8R8G8B8)
+                && !o.owner
+                && matches!(o.xfmt, XFMT_A8R8G8B8 | XFMT_LIN_A8R8G8B8)
+        };
 
         if linear
             && !want_depth
@@ -7125,13 +7599,16 @@ impl PbDraw {
         {
             let best_id = best_idx.map(|bi| self.objs[bi].id);
             if let Some(part_id) = self.target_part(pa, (rw, rh), pitch, code, best_id, io) {
-                let ord = self
-                    .obj_index_by_id(part_id)
-                    .map_or(0, |i| tex_order(code, self.objs[i].xfmt, self.objs[i].owner));
+                let (ord, xa) = self.obj_index_by_id(part_id).map_or((0, false), |i| {
+                    let o = &self.objs[i];
+                    (tex_order(code, o.xfmt, o.owner), is_x_alpha(o))
+                });
                 return StageTex {
                     id: part_id,
                     unset: false,
                     linear,
+                    zcol: false,
+                    x_alpha: xa,
                     order: ord,
                     rect: tex_rect,
                     is_colour_target: true,
@@ -7146,6 +7623,8 @@ impl PbDraw {
                 id: o.id,
                 unset: false,
                 linear,
+                zcol: false,
+                x_alpha: is_x_alpha(&o),
                 order: tex_order(code, o.xfmt, o.owner),
                 rect: tex_rect,
                 is_colour_target: !o.depth,
@@ -7224,6 +7703,8 @@ impl PbDraw {
             id: if t.ok { t.id } else { 0 },
             unset: false,
             linear,
+            zcol: false,
+            x_alpha: false,
             order: 0,
             rect: tex_rect,
             is_colour_target: false,
@@ -7635,45 +8116,152 @@ impl PbDraw {
         self.fogc.next = (self.fogc.next + total_count) % FOGC_SLOTS;
     }
 
-    /// Computes whether the current draw is a perspective-free 2D draw on the
-    /// frame (for console-pixel snapping above 1x render scale).
-    fn is_flat2d(&self, is_prog: bool, vuse: VshUse, io: &PbDrawIo<'_>) -> bool {
-        const FLAT2D_MAX: usize = 4096;
-        if self.disp_w != 0 && self.disp_h != 0 {
-            let Some(ri) = self.obj_index_by_id(self.bound_rt) else {
-                return false;
+    /// Evaluates fixed-function fog coordinate for a single vertex (matching
+    /// hardware fixed-function eye-space fog generation).
+    fn fogc_ff(&self, input: &[[f32; 4]; VIMM_ATTRS], mode: u32, skin: u32) -> f32 {
+        if mode == 0 {
+            return input[4][3].clamp(0.0, 1.0);
+        }
+        if mode > 3 {
+            return input[5][0];
+        }
+        const K_N: [usize; 7] = [0, 2, 2, 3, 3, 4, 4];
+        const K_MIX: [bool; 7] = [false, true, false, true, false, true, false];
+        let n = if (skin as usize) < 7 { K_N[skin as usize] } else { 0 };
+        let mix = (skin as usize) < 7 && K_MIX[skin as usize];
+        let mut t = [0.0f32; 4];
+        let mut wn = 1.0f32;
+        let count = n.max(1);
+        for i in 0..count {
+            let wi = if n != 0 && mix && i == n - 1 {
+                wn
+            } else if n != 0 {
+                let w = input[1][i];
+                if mix {
+                    wn -= w;
+                }
+                w
+            } else {
+                1.0
             };
-            let t = self.objs[ri];
-            if t.w < self.disp_w || t.h < self.disp_h {
-                return false;
+            let base = 0x0480u32 + 64 * (i as u32);
+            for (r, tr) in t.iter_mut().enumerate() {
+                let m0 = self.reg_f32(base + 16 * (r as u32));
+                let m1 = self.reg_f32(base + 16 * (r as u32) + 4);
+                let m2 = self.reg_f32(base + 16 * (r as u32) + 8);
+                let m3 = self.reg_f32(base + 16 * (r as u32) + 12);
+                *tr += (input[0][0] * m0 + input[0][1] * m1 + input[0][2] * m2 + input[0][3] * m3)
+                    * wi;
             }
         }
+        let d = if t[3] != 0.0 && t[3] != 1.0 { t[3] } else { 1.0 };
+        let e = [t[0] / d, t[1] / d, t[2] / d];
+        if mode == 1 {
+            return (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+        }
+        let p0 = self.reg_f32(0x09D0);
+        let p1 = self.reg_f32(0x09D4);
+        let p2 = self.reg_f32(0x09D8);
+        let p3 = self.reg_f32(0x09DC);
+        let f = p0 * e[0] + p1 * e[1] + p2 * e[2] + p3;
+        if mode == 3 { f.abs() } else { f }
+    }
+
+    /// Updates carried `oFog.x` slots after a fixed-function draw with fog
+    /// enabled so subsequent programmable draws that omit `oFog` observe the
+    /// fixed-function vertices' fog values.
+    fn fogc_after_ff(&mut self, verts: &[[[f32; 4]; VIMM_ATTRS]], total_count: usize) {
+        if self.shared.fogc_idle.load(Ordering::Relaxed)
+            && self.shared.fogc_idle.swap(false, Ordering::AcqRel)
+        {
+            self.fogc.next = 0;
+        }
+        if self.fogc.dirty {
+            self.fogc_run();
+        }
+        let mode = self.reg(0x02A0) & 7;
+        let skin = self.reg(0x0328) & 7;
+        let n = verts.len().min(FOGC_VERTS);
+        for (i, vert) in verts.iter().take(n).enumerate() {
+            let slot = (self.fogc.next + total_count.saturating_sub(n) + i) % FOGC_SLOTS;
+            self.fogc.slots[slot] = self.fogc_ff(vert, mode, skin);
+        }
+        self.fogc.next = (self.fogc.next + total_count) % FOGC_SLOTS;
+    }
+
+    /// Normalizes a raw NV2A viewport depth value into `[0, 1]` matching the
+    /// shader `znorm_glsl` formula.
+    #[inline]
+    fn znorm(z: f32, zscale: f32) -> f32 {
+        let extra = if zscale == (1.0 / 16_777_216.0) || zscale == (1.0 / 65_536.0) {
+            zscale * zscale
+        } else {
+            0.0
+        };
+        z * zscale + z * extra
+    }
+
+    /// Computes per-draw depth clip bounds `[zmin, zmax]` from `SET_CLIP_MIN`
+    /// (`0x0394`) and `SET_CLIP_MAX` (`0x0398`).
+    fn compute_zrange(&self, zscale: f32) -> (f32, f32) {
+        let lo = f32::from_bits(self.reg(0x0394));
+        let hi = f32::from_bits(self.reg(0x0398));
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return (0.0, 1.0);
+        }
+        let pad = if zscale == (1.0 / 16_777_216.0) {
+            1.0
+        } else if zscale == (1.0 / 65_536.0) {
+            0.5
+        } else {
+            0.0
+        };
+        let a = Self::znorm(lo - pad, zscale);
+        let b = Self::znorm(hi + pad, zscale);
+        let zmin = if a > 0.0 { a.min(1.0) } else { 0.0 };
+        let zmax = if b < 0.999_999_94 { b.max(0.0) } else { 1.0 };
+        (zmin, zmax)
+    }
+
+    /// Computes `(flat2d, one_w)` for the current draw:
+    /// - `flat2d == 1`: flat on screen itself (and near if depth-tested)
+    /// - `flat2d == 2`: flat plane at a depth (text/sprite facing camera)
+    /// - `one_w == 1`: all vertices share constant `w` (or `w == 1.0`).
+    fn flat2d_and_one_w(&self, is_prog: bool, vuse: VshUse, io: &PbDrawIo<'_>) -> (u32, u32) {
+        const FLAT2D_MAX: usize = 4096;
+        let small = self.disp_w != 0
+            && self.disp_h != 0
+            && self
+                .obj_index_by_id(self.bound_rt)
+                .is_none_or(|ri| self.objs[ri].w < self.disp_w || self.objs[ri].h < self.disp_h);
         let mut row = [0.0f32, 0.0, 0.0, 1.0];
         let mut v0w = false;
+        let mut dph = false;
         if !is_prog {
             for (k, slot) in row.iter_mut().enumerate() {
                 *slot = self.reg_f32(0x06B0 + 4 * (k as u32));
             }
         } else if !self.vuse_cur_ok {
-            return false;
+            return (0, 0);
         } else if vuse.wpos >= 0 && (vuse.wpos as usize) < VSH_CONSTANTS {
             let c = self.consts[vuse.wpos as usize];
             for k in 0..4 {
                 row[k] = f32::from_bits(c[k]);
             }
+            dph = vuse.wdph;
         } else if vuse.wdep == 0 {
-            return true;
+            return (u32::from(!small), 1);
         } else if vuse.wdep == VSH_WDEP_V0W {
             v0w = true;
         } else {
-            return false;
+            return (0, 0);
         }
 
         if !v0w && row[0] == 0.0 && row[1] == 0.0 && row[2] == 0.0 {
-            return row[3] != 0.0;
+            return (u32::from(row[3] != 0.0 && !small), 1);
         }
-        if !is_prog && (self.reg(0x0328) & 7) != 0 {
-            return false;
+        if small || (!is_prog && (self.reg(0x0328) & 7) != 0) {
+            return (0, 0);
         }
 
         let fmt = self.reg(0x1760);
@@ -7696,7 +8284,7 @@ impl PbDraw {
             self.idx.len()
         };
         if n == 0 || n > FLAT2D_MAX || (nimm == 0 && ((fmt >> 4) & 0xF) == 0) {
-            return false;
+            return (0, 0);
         }
         let nb = vimm_element_bytes(fmt & 0xFF);
         let base = u64::from(self.reg(0x1720) & 0x7FFF_FFFF);
@@ -7706,6 +8294,106 @@ impl PbDraw {
         let mut have = false;
         for p in 0..n {
             let v = if nimm != 0 {
+                let off = p * IMM_FLOATS_PER_VERT;
+                [self.imm[off], self.imm[off + 1], self.imm[off + 2], self.imm[off + 3]]
+            } else if !self.inl.is_empty() {
+                if nb == 0 {
+                    return (0, 0);
+                }
+                let word_off = p * (vsize as usize / 4);
+                let mut raw = [0u8; 16];
+                let need_words = (nb as usize).div_ceil(4);
+                if word_off + need_words > self.inl.len() {
+                    return (0, 0);
+                }
+                for wi in 0..need_words {
+                    let b = self.inl[word_off + wi].to_le_bytes();
+                    let dst_end = ((wi + 1) * 4).min(16);
+                    raw[wi * 4..dst_end].copy_from_slice(&b[..dst_end - wi * 4]);
+                }
+                let Some(dec) = vimm_element(fmt & 0xFF, &raw[..nb as usize]) else {
+                    return (0, 0);
+                };
+                dec
+            } else {
+                if nb == 0 {
+                    return (0, 0);
+                }
+                let pa = base + stride * u64::from(self.idx[p]);
+                if pa + u64::from(nb) > ram {
+                    return (0, 0);
+                }
+                let mut raw = [0u8; 16];
+                if !io.mem.read_bytes(pa as u32, &mut raw[..nb as usize]) {
+                    return (0, 0);
+                }
+                let Some(dec) = vimm_element(fmt & 0xFF, &raw[..nb as usize]) else {
+                    return (0, 0);
+                };
+                dec
+            };
+            let vw = if dph { 1.0 } else { v[3] };
+            let wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + vw * row[3];
+            if !have {
+                w0 = wv;
+                have = true;
+            } else if (wv - w0).abs() > w0.abs() * 1e-5 {
+                return (0, 0);
+            }
+        }
+        if !have || (!v0w && w0 == 0.0) {
+            return (0, 0);
+        }
+        if v0w && w0 == 1.0 { (1, 1) } else { (2, 0) }
+    }
+
+    /// Returns `true` when a `flat2d == 1` depth-tested draw sits at a single
+    /// near depth (HUD/menu) rather than deep inside the 3D scene.
+    fn flat_near(
+        &self,
+        is_prog: bool,
+        p_start: usize,
+        p_end: usize,
+        zscale: f32,
+        io: &PbDrawIo<'_>,
+    ) -> bool {
+        let fn_code = self.reg(0x0354);
+        if self.reg(0x030C) == 0 || fn_code == 0x207 || io.back.caps().render_scale <= 1 {
+            return true;
+        }
+        if (self.reg(0x0290) & 0x10000) != 0 || (!is_prog && (self.reg(0x0328) & 7) != 0) {
+            return false;
+        }
+        let fmt = self.reg(0x1760);
+        let mut vsize = 0u32;
+        if !self.inl.is_empty() {
+            for a in 0..VIMM_ATTRS {
+                let f = self.reg(0x1760 + 4 * (a as u32));
+                if ((f >> 4) & 0xF) != 0 {
+                    vsize += (attr_bytes(f) + 3) & !3;
+                }
+            }
+        }
+        let nimm = self.imm.len() / IMM_FLOATS_PER_VERT;
+        let ninl = if vsize != 0 { (self.inl.len() * 4) / (vsize as usize) } else { 0 };
+        let n = if nimm != 0 {
+            nimm
+        } else if !self.inl.is_empty() {
+            ninl
+        } else {
+            self.idx.len()
+        };
+        if n == 0 || n > 4096 || (nimm == 0 && ((fmt >> 4) & 0xF) == 0) {
+            return false;
+        }
+        let nb = vimm_element_bytes(fmt & 0xFF);
+        let base = u64::from(self.reg(0x1720) & 0x7FFF_FFFF);
+        let stride = u64::from(fmt >> 8);
+        let ram = self.ram_bytes(io);
+        let mut first_v = [0.0f32; 4];
+        let mut first_at: Option<usize> = None;
+        for p in 0..n {
+            let q = if nimm != 0 {
                 let off = p * IMM_FLOATS_PER_VERT;
                 [self.imm[off], self.imm[off + 1], self.imm[off + 2], self.imm[off + 3]]
             } else if !self.inl.is_empty() {
@@ -7744,36 +8432,163 @@ impl PbDraw {
                 };
                 dec
             };
-            let wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + v[3] * row[3];
-            if !have {
-                w0 = wv;
-                have = true;
-            } else if (wv - w0).abs() > w0.abs() * 1e-5 {
+            if first_at.is_some() && q[2] != first_v[2] {
                 return false;
             }
+            if first_at.is_none() {
+                first_v = q;
+                first_at = Some(p);
+            }
         }
-        have && (v0w || w0 != 0.0)
+        let Some(at) = first_at else {
+            return false;
+        };
+        let z = if !is_prog {
+            let mut m = [[0.0f32; 4]; 2];
+            for (r, row) in m.iter_mut().enumerate() {
+                for (c, cell) in row.iter_mut().enumerate() {
+                    *cell = self.reg_f32(0x06A0 + (4 * r + c) as u32 * 4);
+                }
+            }
+            let off_z = self.reg_f32(0x0A28);
+            let w = m[1][0] * first_v[0]
+                + m[1][1] * first_v[1]
+                + m[1][2] * first_v[2]
+                + m[1][3] * first_v[3];
+            (m[0][0] * first_v[0]
+                + m[0][1] * first_v[1]
+                + m[0][2] * first_v[2]
+                + m[0][3] * first_v[3])
+                / if w != 0.0 { w } else { 1.0 }
+                + off_z
+        } else {
+            if p_end <= p_start {
+                return false;
+            }
+            let Ok(prog) = parse_program(&self.pmem[p_start..p_end]) else {
+                return false;
+            };
+            let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+            for (d_c, s_c) in consts.iter_mut().zip(self.consts.iter()) {
+                for k in 0..4 {
+                    d_c[k] = f32::from_bits(s_c[k]);
+                }
+            }
+            let mut inp = self.cur;
+            if nimm != 0 {
+                let off = at * IMM_FLOATS_PER_VERT;
+                for (a, slot) in inp.iter_mut().enumerate() {
+                    let b = off + a * 4;
+                    *slot = [self.imm[b], self.imm[b + 1], self.imm[b + 2], self.imm[b + 3]];
+                }
+            } else if !self.inl.is_empty() {
+                let mut off_b = 0usize;
+                let base_w = at * (vsize as usize / 4);
+                for (a, slot) in inp.iter_mut().enumerate() {
+                    let f = self.reg(0x1760 + 4 * (a as u32));
+                    if ((f >> 4) & 0xF) == 0 {
+                        continue;
+                    }
+                    let nb_a = vimm_element_bytes(f & 0xFF) as usize;
+                    let w_off = base_w + off_b / 4;
+                    let need_w = nb_a.div_ceil(4);
+                    if nb_a != 0 && w_off + need_w <= self.inl.len() {
+                        let mut raw = [0u8; 16];
+                        for wi in 0..need_w {
+                            let b = self.inl[w_off + wi].to_le_bytes();
+                            let end = ((wi + 1) * 4).min(16);
+                            raw[wi * 4..end].copy_from_slice(&b[..end - wi * 4]);
+                        }
+                        if let Some(dec) = vimm_element(f & 0xFF, &raw[..nb_a]) {
+                            *slot = dec;
+                        }
+                    }
+                    off_b += ((attr_bytes(f) + 3) & !3) as usize;
+                }
+            } else {
+                let v_idx = self.idx[at];
+                for (a, slot) in inp.iter_mut().enumerate() {
+                    let f = self.reg(0x1760 + 4 * (a as u32));
+                    if ((f >> 4) & 0xF) == 0 {
+                        continue;
+                    }
+                    let nb_a = vimm_element_bytes(f & 0xFF) as usize;
+                    let pa_a = u64::from(self.reg(0x1720 + 4 * (a as u32)) & 0x7FFF_FFFF)
+                        + u64::from(f >> 8) * u64::from(v_idx);
+                    if nb_a != 0 && pa_a + (nb_a as u64) <= ram {
+                        let mut raw = [0u8; 16];
+                        if io.mem.read_bytes(pa_a as u32, &mut raw[..nb_a])
+                            && let Some(dec) = vimm_element(f & 0xFF, &raw[..nb_a])
+                        {
+                            *slot = dec;
+                        }
+                    }
+                }
+            }
+            let out = Self::vtx_run_one(&prog, inp, consts);
+            out[OutputRegister::Pos.index()][2]
+        };
+        let zn = Self::znorm(z, zscale);
+        if fn_code == 0x204 || fn_code == 0x206 { zn >= 0.4999 } else { zn <= 0.5001 }
+    }
+
+    /// Returns `true` when an antialiased draw tests a depth buffer shared
+    /// with non-AA draws (or depth-only shadow map), aligning AA samples to
+    /// NV2A sample corners.
+    fn compute_aa_corner(&mut self, flat2d: u32) -> bool {
+        let Some(di) = self.obj_index_by_id(self.bound_ds) else {
+            return false;
+        };
+        let depth = self.reg(0x030C) != 0 && (self.reg(0x0354) != 0x207 || self.reg(0x035C) != 0);
+        if !(depth || (self.reg(0x032C) != 0 && flat2d == 0)) {
+            return false;
+        }
+        let aa = self.aa_x > 1;
+        let sw = self.swaps + 1;
+        let has_color = self.bound_rt != 0 && self.reg(0x0358) != 0;
+        let z = &mut self.objs[di];
+        if aa {
+            z.z_aa = z.z_clears.wrapping_add(1);
+            if z.z_aa_first == 0 {
+                z.z_aa_first = sw;
+            }
+            z.z_aa_color |= has_color;
+        } else if flat2d == 0 {
+            z.z_plain = z.z_clears.wrapping_add(1);
+        }
+        z.z_shared |= z.z_plain != 0 && z.z_plain == z.z_aa;
+        aa && (z.z_shared || (!z.z_aa_color && sw > z.z_aa_first + 1))
     }
 
     /// Computes constant vertex depth `zconst` (`>= 0` when viewport maps all
-    /// Z to a single depth via `c[58].z == +-0.0`, else `-1.0`).
+    /// Z to a single depth via `c[58].z == +-0.0` or constant `oPos.z` MOV,
+    /// else `-1.0`).
     fn compute_zconst(&self, is_prog: bool, vuse: VshUse, zscale: f32) -> f32 {
-        if !is_prog || !self.vuse_cur_ok || !vuse.zvp || (self.consts[58][2] & 0x7FFF_FFFF) != 0 {
+        if !is_prog || !self.vuse_cur_ok {
             return -1.0;
         }
-        let z = f32::from_bits(self.consts[59][2]);
-        let zn = z * zscale
-            + z * if zscale == (1.0 / 16_777_216.0) || zscale == (1.0 / 65_536.0) {
-                zscale * zscale
-            } else {
-                0.0
-            };
+        let zvp = vuse.zvp && (self.consts[58][2] & 0x7FFF_FFFF) == 0;
+        let zc = if zvp {
+            59 * 4 + 2
+        } else if vuse.zc >= 0 {
+            vuse.zc as usize
+        } else {
+            return -1.0;
+        };
+        if (zc >> 2) >= VSH_CONSTANTS {
+            return -1.0;
+        }
+        let z = f32::from_bits(self.consts[zc >> 2][zc & 3]);
+        let zn = Self::znorm(z, zscale);
         if (0.0..=1.0).contains(&zn) { zn } else { -1.0 }
     }
 
     /// Computes inclusive scissor intersection from `SET_WINDOW_CLIP_*`
     /// (`0x02B4`, `0x02C0..0x02FC`) when active.
     fn window_clip(&self, surf_w: u32, surf_h: u32) -> Option<[i32; 4]> {
+        if (self.reg(0x02B4) & 1) != 0 {
+            return None;
+        }
         let mut x1 = i32::MAX;
         let mut y1 = i32::MAX;
         let mut x2 = i32::MIN;
@@ -7785,22 +8600,105 @@ impl PbDraw {
             let rx = ((x >> 16) & 0xFFF) as i32 + 1;
             let ty = (y & 0xFFF) as i32;
             let by = ((y >> 16) & 0xFFF) as i32 + 1;
-            if x == 0 && y == 0 {
-                continue;
-            }
             if lx == 0 && ty == 0 && rx >= surf_w as i32 && by >= surf_h as i32 {
                 // Any slot covering the full surface leaves the union unclipped.
                 return None;
+            }
+            if x == 0 && y == 0 {
+                continue;
             }
             x1 = x1.min(lx);
             y1 = y1.min(ty);
             x2 = x2.max(rx);
             y2 = y2.max(by);
         }
-        if x1 == i32::MAX || (self.reg(0x02B4) & 1) != 0 {
+        if x1 == i32::MAX {
             return None;
         }
         Some([x1, y1, x2, y2])
+    }
+
+    /// Collects active exclusive window-clip rectangles when
+    /// `SET_WINDOW_CLIP_TYPE` bit 0 is set.
+    fn window_clip_out(&self, surf_w: u32, surf_h: u32) -> ([[i32; 4]; 8], usize) {
+        let mut out = [[0i32; 4]; 8];
+        if (self.reg(0x02B4) & 1) == 0 {
+            return (out, 0);
+        }
+        let mut n = 0usize;
+        for i in 0..8u32 {
+            let x = self.reg(0x02C0 + 4 * i);
+            let y = self.reg(0x02E0 + 4 * i);
+            let lx = (x & 0xFFF) as i32;
+            let rx = ((x >> 16) & 0xFFF) as i32 + 1;
+            let ty = (y & 0xFFF) as i32;
+            let by = ((y >> 16) & 0xFFF) as i32 + 1;
+            if (x == 0 && y == 0)
+                || (lx == 0 && ty == 0 && rx >= surf_w as i32 && by >= surf_h as i32)
+            {
+                continue;
+            }
+            out[n] = [lx, ty, rx, by];
+            n += 1;
+        }
+        (out, n)
+    }
+
+    /// Decomposes `[b[0], b[1], b[2], b[3])` minus `ex` into up to
+    /// `HLE_XCLIP_MAX` disjoint keep-rectangles. Returns `None` if more than
+    /// `HLE_XCLIP_MAX` rectangles are needed.
+    fn rect_outside(b: [i32; 4], ex: &[[i32; 4]]) -> Option<([[i32; 4]; HLE_XCLIP_MAX], usize)> {
+        let mut ys = [0i32; 18];
+        let mut ny = 0usize;
+        ys[ny] = b[1];
+        ny += 1;
+        ys[ny] = b[3];
+        ny += 1;
+        for r in ex {
+            ys[ny] = r[1].clamp(b[1], b[3]);
+            ny += 1;
+            ys[ny] = r[3].clamp(b[1], b[3]);
+            ny += 1;
+        }
+        ys[..ny].sort_unstable();
+        let mut out = [[0i32; 4]; HLE_XCLIP_MAX];
+        let mut k = 0usize;
+        for j in 0..ny.saturating_sub(1) {
+            let top = ys[j];
+            let bot = ys[j + 1];
+            if top >= bot {
+                continue;
+            }
+            let mut sp = [[0i32; 2]; 8];
+            let mut ns = 0usize;
+            for r in ex {
+                if r[1] <= top && r[3] >= bot && r[0] < r[2] {
+                    sp[ns] = [r[0], r[2]];
+                    ns += 1;
+                }
+            }
+            sp[..ns].sort_unstable_by_key(|s| s[0]);
+            let mut x = b[0];
+            for (s, seg) in sp.iter().enumerate().take(ns + 1) {
+                let end = if s < ns { seg[0].min(b[2]) } else { b[2] };
+                if end > x {
+                    if let Some(m) =
+                        (0..k).find(|&m| out[m][0] == x && out[m][2] == end && out[m][3] == top)
+                    {
+                        out[m][3] = bot;
+                    } else if k == HLE_XCLIP_MAX {
+                        return None;
+                    } else {
+                        out[k] = [x, top, end, bot];
+                        k += 1;
+                    }
+                }
+                if s < ns {
+                    x = x.max(seg[1]);
+                }
+            }
+        }
+        Some((out, k))
     }
 
     /// Emits `HleCmd::Viewport` when viewport or clip-rect registers changed.
@@ -7820,24 +8718,50 @@ impl PbDraw {
         let swz_w = 1u32 << ((sf >> 16) & 0xF);
         let swz_h = 1u32 << ((sf >> 24) & 0xF);
 
-        let x = if swz { 0 } else { clip_x.saturating_mul(xs) };
-        let y = if swz { 0 } else { clip_y.saturating_mul(ys) };
-        let w = if swz { swz_w } else { clip_w.saturating_mul(xs) };
-        let h = if swz { swz_h } else { clip_ht.saturating_mul(ys) };
+        let mut x = if swz { 0 } else { clip_x.saturating_mul(xs) };
+        let mut y = if swz { 0 } else { clip_y.saturating_mul(ys) };
+        let mut w = if swz { swz_w } else { clip_w.saturating_mul(xs) };
+        let mut h = if swz { swz_h } else { clip_ht.saturating_mul(ys) };
+        if swz && clip_w != 0 && clip_ht != 0 && clip_x < swz_w && clip_y < swz_h {
+            x = clip_x;
+            y = clip_y;
+            w = clip_w.min(swz_w - clip_x);
+            h = clip_ht.min(swz_h - clip_y);
+        }
 
         let log_w_full = if swz { swz_w } else { clip_x.saturating_add(clip_w) };
         let log_h_full = if swz { swz_h } else { clip_y.saturating_add(clip_ht) };
-        let (clip, cx1, cy1, cx2, cy2) = if let Some(r) = self.window_clip(log_w_full, log_h_full) {
-            (
-                1u32,
-                (r[0].saturating_mul(ax as i32)).max(x as i32),
-                (r[1].saturating_mul(ay as i32)).max(y as i32),
-                (r[2].saturating_mul(ax as i32)).min((x + w) as i32),
-                (r[3].saturating_mul(ay as i32)).min((y + h) as i32),
-            )
-        } else {
-            (0u32, 0, 0, 0, 0)
-        };
+        let mut clip = 0u32;
+        let mut cx1 = 0i32;
+        let mut cy1 = 0i32;
+        let mut cx2 = 0i32;
+        let mut cy2 = 0i32;
+        let mut xclip = 0u32;
+        let mut xn = 0u32;
+        let mut xr = [[0i32; 4]; HLE_XCLIP_MAX];
+        if let Some(r) = self.window_clip(log_w_full, log_h_full) {
+            clip = 1;
+            cx1 = (r[0].saturating_mul(ax as i32)).max(x as i32);
+            cy1 = (r[1].saturating_mul(ay as i32)).max(y as i32);
+            cx2 = (r[2].saturating_mul(ax as i32)).min((x + w) as i32);
+            cy2 = (r[3].saturating_mul(ay as i32)).min((y + h) as i32);
+        } else if w != 0 && h != 0 {
+            let (mut ex, nex) = self.window_clip_out(log_w_full, log_h_full);
+            if nex != 0 {
+                for r in &mut ex[..nex] {
+                    r[0] = r[0].saturating_mul(ax as i32);
+                    r[1] = r[1].saturating_mul(ay as i32);
+                    r[2] = r[2].saturating_mul(ax as i32);
+                    r[3] = r[3].saturating_mul(ay as i32);
+                }
+                let b = [x as i32, y as i32, (x + w) as i32, (y + h) as i32];
+                if let Some((rects, k)) = Self::rect_outside(b, &ex[..nex]) {
+                    xclip = 1;
+                    xn = k as u32;
+                    xr = rects;
+                }
+            }
+        }
 
         let vp = HleCmdViewport {
             x,
@@ -7853,6 +8777,9 @@ impl PbDraw {
             cy1,
             cx2,
             cy2,
+            xclip,
+            xn,
+            xr,
         };
         if !self.vp_sent || vp != self.last_vp {
             let _ = io.fe.reserve(HleCmd::Viewport(vp));
@@ -8246,11 +9173,140 @@ impl PbDraw {
         st.output_regs
     }
 
+    /// Returns `true` if surface `o` is rendered at the host resolution scale.
+    const fn at_scale_obj(o: &PbObj) -> bool {
+        let small = o.pitch == 0 && o.parent == 0 && o.faces <= 1 && o.w <= 128 && o.h <= 128;
+        let half = o.pitch != 0 && o.parent == 0 && o.w <= 360 && o.h <= 288;
+        !o.native && !small && !half && o.w <= 2048 && o.h <= 2048
+    }
+
+    /// Evaluates a 4-vertex inline quad through `prog_slice` and checks that
+    /// every tap in `taps` moves 1 texel per pixel across the quad.
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal helper returning evaluated 4-corner quad geometry"
+    )]
+    fn taps_quad_inline(
+        &self,
+        prog_slice: &[[u32; 4]],
+        dst: &[u8],
+        vsize: u32,
+        taps: u32,
+        size: Option<[f32; 2]>,
+        unit: [f32; 2],
+    ) -> Option<(
+        [[f32; 2]; 4],
+        [[[f32; 4]; VIMM_ATTRS]; 4],
+        [[[f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT]; 4],
+    )> {
+        let strip = self.prim == PT_TRIANGLESTRIP || self.prim == PT_QUADSTRIP;
+        if (self.prim != PT_QUADLIST && self.prim != PT_TRIANGLEFAN && !strip) || vsize == 0 {
+            return None;
+        }
+        let prog = parse_program(prog_slice).ok()?;
+        let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+        for (d_c, s_c) in consts.iter_mut().zip(self.consts.iter()) {
+            for k in 0..4 {
+                d_c[k] = f32::from_bits(s_c[k]);
+            }
+        }
+        let mut inputs = [self.cur; 4];
+        let mut outputs = [[[0.0f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT]; 4];
+        for v in 0..4usize {
+            let mut off = 0usize;
+            for (a, slot) in inputs[v].iter_mut().enumerate().take(VIMM_ATTRS) {
+                let fmt = self.reg(0x1760 + 4 * (a as u32));
+                if ((fmt >> 4) & 0xF) == 0 {
+                    continue;
+                }
+                let nb = vimm_element_bytes(fmt & 0xFF) as usize;
+                let base_b = v * (vsize as usize) + off;
+                if nb != 0
+                    && base_b + nb <= dst.len()
+                    && let Some(dec) = vimm_element(fmt & 0xFF, &dst[base_b..base_b + nb])
+                {
+                    *slot = dec;
+                }
+                off += ((attr_bytes(fmt) + 3) & !3) as usize;
+            }
+            outputs[v] = Self::vtx_run_one(&prog, inputs[v], consts);
+        }
+        let pos_idx = OutputRegister::Pos.index();
+        let pos_at = |out: &[[f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT], a: usize| -> f32 {
+            scr_place(out[pos_idx][a], out[pos_idx][3])
+        };
+        let mut lo = [1e30f32, 1e30];
+        let mut hi = [-1e30f32, -1e30];
+        for out in &outputs {
+            if out[pos_idx][3] != outputs[0][pos_idx][3] {
+                return None;
+            }
+            for a in 0..2usize {
+                lo[a] = lo[a].min(pos_at(out, a));
+                hi[a] = hi[a].max(pos_at(out, a));
+            }
+        }
+        for a in 0..2usize {
+            if let Some(sz) = size
+                && (lo[a].abs() > 0.0625 || (hi[a] - sz[a]).abs() > 0.0625)
+            {
+                return None;
+            }
+            for out in &outputs {
+                let p = pos_at(out, a);
+                if p != lo[a] && p != hi[a] {
+                    return None;
+                }
+            }
+        }
+        let mut corners = 0u32;
+        for out in &outputs {
+            let cx = u32::from(pos_at(out, 0) == hi[0]);
+            let cy = u32::from(pos_at(out, 1) == hi[1]);
+            corners |= 1u32 << (cx | (cy << 1));
+        }
+        let far = if strip { 3usize } else { 2usize };
+        if corners != 0xF
+            || outputs[0][pos_idx][0] == outputs[far][pos_idx][0]
+            || outputs[0][pos_idx][1] == outputs[far][pos_idx][1]
+        {
+            return None;
+        }
+        let mut at = [[0.0f32; 2]; 4];
+        for (s, at_s) in at.iter_mut().enumerate() {
+            if ((taps >> s) & 1) == 0 {
+                continue;
+            }
+            let tex_out = OutputRegister::Tex0.index() + s;
+            for a in 0..2usize {
+                let mut c_lo = f32::NAN;
+                let mut c_hi = f32::NAN;
+                for out in &outputs {
+                    let c = out[tex_out][a] * unit[a];
+                    let side = if pos_at(out, a) == lo[a] { &mut c_lo } else { &mut c_hi };
+                    if !side.is_nan() && *side != c {
+                        return None;
+                    }
+                    *side = c;
+                }
+                let rate = (c_hi - c_lo) / (hi[a] - lo[a]);
+                if (rate - 1.0).abs() > 1e-4 {
+                    return None;
+                }
+                at_s[a] = c_lo + (0.5 - lo[a]) * rate - 0.5;
+            }
+        }
+        Some((at, inputs, outputs))
+    }
+
+    /// Detects comb-spaced bilinear blur taps on an inline quad and marks those
+    /// stages with [`hle_draw_soft`] so the fragment shader applies the NV2A
+    /// Gaussian convolution filter instead of leaving every other texel out.
     fn comb_taps_inline(
         &self,
-        cmd: &HleCmdDraw,
+        cmd: &mut HleCmdDraw,
         prog_slice: &[[u32; 4]],
-        dst: &mut [u8],
+        dst: &[u8],
         n: u32,
         vsize: u32,
     ) {
@@ -8283,102 +9339,16 @@ impl PbDraw {
                 return;
             }
         }
-        let Ok(prog) = parse_program(prog_slice) else {
-            return;
-        };
-        let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
-        for (d_c, s_c) in consts.iter_mut().zip(self.consts.iter()) {
-            for k in 0..4 {
-                d_c[k] = f32::from_bits(s_c[k]);
-            }
-        }
-        let mut inputs = [self.cur; 4];
-        let mut outputs = [[[0.0f32; 4]; crate::vsh_cpu::OUTPUT_REG_COUNT]; 4];
-        for v in 0..4usize {
-            let mut off = 0usize;
-            for (a, slot) in inputs[v].iter_mut().enumerate().take(VIMM_ATTRS) {
-                let fmt = self.reg(0x1760 + 4 * (a as u32));
-                if ((fmt >> 4) & 0xF) == 0 {
-                    continue;
-                }
-                let nb = vimm_element_bytes(fmt & 0xFF) as usize;
-                let base_b = v * (vsize as usize) + off;
-                if nb != 0
-                    && base_b + nb <= dst.len()
-                    && let Some(dec) = vimm_element(fmt & 0xFF, &dst[base_b..base_b + nb])
-                {
-                    *slot = dec;
-                }
-                off += ((attr_bytes(fmt) + 3) & !3) as usize;
-            }
-            outputs[v] = Self::vtx_run_one(&prog, inputs[v], consts);
-        }
-        let pos_idx = OutputRegister::Pos.index();
-        let mut lo = [1e30f32, 1e30];
-        let mut hi = [-1e30f32, -1e30];
-        for out in &outputs {
-            if out[pos_idx][3] != outputs[0][pos_idx][3] {
-                return;
-            }
-            for a in 0..2usize {
-                lo[a] = lo[a].min(out[pos_idx][a] - 0.03125);
-                hi[a] = hi[a].max(out[pos_idx][a] - 0.03125);
-            }
-        }
         let size = [rt.w as f32, rt.h as f32];
-        for a in 0..2usize {
-            if lo[a].abs() > 0.0625 || (hi[a] - size[a]).abs() > 0.0625 {
-                return;
-            }
-            for out in &outputs {
-                let p = out[pos_idx][a] - 0.03125;
-                if p != lo[a] && p != hi[a] {
-                    return;
-                }
-            }
-        }
-        let mut corners = 0u32;
-        for out in &outputs {
-            let cx = u32::from(out[pos_idx][0] - 0.03125 == hi[0]);
-            let cy = u32::from(out[pos_idx][1] - 0.03125 == hi[1]);
-            corners |= 1u32 << (cx | (cy << 1));
-        }
-        let far = if strip { 3usize } else { 2usize };
-        if corners != 0xF
-            || outputs[0][pos_idx][0] == outputs[far][pos_idx][0]
-            || outputs[0][pos_idx][1] == outputs[far][pos_idx][1]
-        {
-            return;
-        }
         let unit = [
             if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[0] },
             if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[1] },
         ];
-        let mut at = [[0.0f32; 2]; 4];
-        for (s, at_s) in at.iter_mut().enumerate() {
-            if ((taps >> s) & 1) == 0 {
-                continue;
-            }
-            let tex_out = OutputRegister::Tex0.index() + s;
-            for a in 0..2usize {
-                let mut c_lo = f32::NAN;
-                let mut c_hi = f32::NAN;
-                for out in &outputs {
-                    let c = out[tex_out][a] * unit[a];
-                    let side =
-                        if out[pos_idx][a] - 0.03125 == lo[a] { &mut c_lo } else { &mut c_hi };
-                    if !side.is_nan() && *side != c {
-                        return;
-                    }
-                    *side = c;
-                }
-                let rate = (c_hi - c_lo) / (hi[a] - lo[a]);
-                if (rate - 1.0).abs() > 1e-4 {
-                    return;
-                }
-                at_s[a] = c_lo + (0.5 - lo[a]) * rate - 0.5;
-            }
-        }
+        let Some((at, _, _)) =
+            self.taps_quad_inline(prog_slice, dst, vsize, taps, Some(size), unit)
+        else {
+            return;
+        };
         let mut axis = -1i32;
         for a in 0..2usize {
             if axis >= 0 {
@@ -8415,44 +9385,225 @@ impl PbDraw {
         if axis < 0 {
             return;
         }
-        let ax_u = axis as usize;
         for s in 0..4usize {
-            if ((taps >> s) & 1) == 0 {
-                continue;
+            if ((taps >> s) & 1) != 0 {
+                cmd.taps |= hle_draw_soft(s);
             }
-            let ai = 9 + s;
-            let fmt = self.reg(0x1760 + 4 * (ai as u32));
-            if (fmt & 0xF) != 2 || ((fmt >> 4) & 0xF) <= (ax_u as u32) || (cmd.attr[ai] & 0xFF) == 0
+        }
+    }
+
+    /// Shrinks point-sampled multi-tap filter offsets on scaled inline quads
+    /// toward their midpoint by `1 / render_scale` so 1-guest-pixel softening
+    /// passes do not produce sharp double-edge ghosting at high render scales.
+    fn point_taps_inline(
+        &self,
+        cmd: &HleCmdDraw,
+        prog_slice: &[[u32; 4]],
+        dst: &mut [u8],
+        n: u32,
+        vsize: u32,
+        scale: u32,
+    ) {
+        let taps = cmd.taps & 0xF;
+        let scale = scale.min(8);
+        if scale <= 1 || n != 4 || taps.count_ones() < 2 || vsize == 0 {
+            return;
+        }
+        let Some(ri) = self.obj_index_by_id(self.bound_rt) else {
+            return;
+        };
+        let rt = self.objs[ri];
+        let s0 = taps.trailing_zeros() as usize;
+        let Some(si) = self.obj_index_by_id(cmd.tex[s0]) else {
+            return;
+        };
+        let src = self.objs[si];
+        if src.w != rt.w || src.h != rt.h || !Self::at_scale_obj(&src) || !Self::at_scale_obj(&rt) {
+            return;
+        }
+        for s in 0..4usize {
+            let f = self.reg(0x1B14 + 64 * (s as u32));
+            if ((taps >> s) & 1) != 0
+                && (cmd.tex[s] != cmd.tex[s0] || ((f >> 24) & 0xF) != 1 || ((f >> 16) & 1) == 0)
             {
                 return;
             }
-            let tex_out = OutputRegister::Tex0.index() + s;
-            for v in 0..4usize {
-                if outputs[v][tex_out][ax_u] != inputs[v][ai][ax_u] {
-                    return;
-                }
-            }
         }
+        let size = [rt.w as f32, rt.h as f32];
+        let unit = [
+            if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[0] },
+            if ((cmd.tex_lin >> s0) & 1) != 0 { 1.0f32 } else { size[1] },
+        ];
+        let Some((at, inputs, outputs)) =
+            self.taps_quad_inline(prog_slice, dst, vsize, taps, Some(size), unit)
+        else {
+            return;
+        };
+        let mut apart = false;
         for s in 0..4usize {
             if ((taps >> s) & 1) == 0 {
                 continue;
             }
-            let attr_off = (cmd.attr[9 + s] >> 16) as usize;
-            for v in 0..4usize {
-                let p = v * (vsize as usize) + attr_off + 4 * ax_u;
-                if p + 4 <= dst.len() {
-                    let mut f = f32::from_le_bytes([dst[p], dst[p + 1], dst[p + 2], dst[p + 3]]);
-                    f += 0.5 / unit[ax_u];
-                    dst[p..p + 4].copy_from_slice(&f.to_le_bytes());
+            for a in 0..2usize {
+                let o = at[s][a] - at[s0][a];
+                if (o - o.round()).abs() > 1e-3 {
+                    return;
+                }
+                apart |= o.abs() > 0.5;
+            }
+        }
+        if !apart {
+            return;
+        }
+        let mut offs = [[usize::MAX; 4]; 4];
+        for s in 0..4usize {
+            if ((taps >> s) & 1) == 0 {
+                continue;
+            }
+            let tex_out = OutputRegister::Tex0.index() + s;
+            let mut found = None;
+            for j in 0..VIMM_ATTRS {
+                let a = (9 + s + j) % VIMM_ATTRS;
+                let fmt = self.reg(0x1760 + 4 * (a as u32));
+                if a == 0 || (fmt & 0xF) != 2 || ((fmt >> 4) & 0xF) < 2 || (cmd.attr[a] & 0xFF) == 0
+                {
+                    continue;
+                }
+                if (0..4).all(|v| {
+                    outputs[v][tex_out][0] == inputs[v][a][0]
+                        && outputs[v][tex_out][1] == inputs[v][a][1]
+                }) {
+                    found = Some(a);
+                    break;
+                }
+            }
+            let Some(ai) = found else {
+                return;
+            };
+            let attr_off = (cmd.attr[ai] >> 16) as usize;
+            for (v, off_row) in offs.iter_mut().enumerate() {
+                let p = v * (vsize as usize) + attr_off;
+                if p + 8 > dst.len() {
+                    return;
+                }
+                off_row[s] = p;
+            }
+        }
+        // Reject overlapping attribute byte offsets.
+        for v in 0..4usize {
+            for s in 0..4usize {
+                let p = offs[v][s];
+                if p == usize::MAX {
+                    continue;
+                }
+                for (w, off_w) in offs.iter().enumerate().take(v + 1) {
+                    for (t2, &q) in off_w.iter().enumerate() {
+                        if q != usize::MAX && (w != v || t2 != s) && q < p + 8 && p < q + 8 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let k = 1.0 / (scale as f32);
+        let nt = taps.count_ones() as f32;
+        for off_v in &offs {
+            let mut c = [[0.0f32; 2]; 4];
+            let mut mid = [0.0f32; 2];
+            for s in 0..4usize {
+                if ((taps >> s) & 1) != 0 {
+                    let p = off_v[s];
+                    c[s][0] = f32::from_le_bytes([dst[p], dst[p + 1], dst[p + 2], dst[p + 3]]);
+                    c[s][1] = f32::from_le_bytes([dst[p + 4], dst[p + 5], dst[p + 6], dst[p + 7]]);
+                    mid[0] += c[s][0] / nt;
+                    mid[1] += c[s][1] / nt;
+                }
+            }
+            for s in 0..4usize {
+                if ((taps >> s) & 1) != 0 {
+                    let p = off_v[s];
+                    let nx = mid[0] + (c[s][0] - mid[0]) * k;
+                    let ny = mid[1] + (c[s][1] - mid[1]) * k;
+                    dst[p..p + 4].copy_from_slice(&nx.to_le_bytes());
+                    dst[p + 4..p + 8].copy_from_slice(&ny.to_le_bytes());
                 }
             }
         }
     }
 
+    /// Detects wrapping 2D texture stages on a `flat2d == 2` depth-tested
+    /// inline quad whose pixels align to texel centers inside `[0, size)`,
+    /// returning the `HleCmdDraw::tex_edge` clamp mask (`bit s` = U, `bit s+4` = V).
+    fn edge_stages_inline(
+        &self,
+        cmd: &HleCmdDraw,
+        prog_slice: &[[u32; 4]],
+        dst: &[u8],
+        n: u32,
+        vsize: u32,
+        scale: u32,
+    ) -> u32 {
+        if cmd.flat2d != 2
+            || self.reg(0x030C) == 0
+            || self.reg(0x0354) == 0x207
+            || n != 4
+            || scale <= 1
+        {
+            return 0;
+        }
+        let pos_idx = OutputRegister::Pos.index();
+        let mut edge = 0u32;
+        for s in 0..4usize {
+            let f = self.reg(0x1B04 + 64 * (s as u32));
+            let ad = self.reg(0x1B08 + 64 * (s as u32));
+            let wrap = u32::from((ad & 7) == 1) | (u32::from(((ad >> 8) & 7) == 1) << 1);
+            if wrap == 0
+                || cmd.tex[s] == 0
+                || (((cmd.tex_unset | cmd.tex_lin) >> s) & 1) != 0
+                || ((self.reg(0x1E70) >> (5 * s)) & 0x1F) != 1
+                || (f & 0xF4) != 0x20
+                || self.obj_index_by_id(cmd.tex[s]).is_some()
+            {
+                continue;
+            }
+            let unit = [(1u32 << ((f >> 20) & 0xF)) as f32, (1u32 << ((f >> 24) & 0xF)) as f32];
+            let Some((at, _, outputs)) =
+                self.taps_quad_inline(prog_slice, dst, vsize, 1u32 << s, None, unit)
+            else {
+                continue;
+            };
+            let tex_out = OutputRegister::Tex0.index() + s;
+            for a in 0..2usize {
+                if ((wrap >> a) & 1) == 0 {
+                    continue;
+                }
+                let mut lo = 1e30f32;
+                let mut hi = -1e30f32;
+                let mut q1 = true;
+                for out in &outputs {
+                    let p = scr_place(out[pos_idx][a], out[pos_idx][3]);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    q1 &= out[tex_out][3] == 1.0;
+                }
+                let first = at[s][a] + (lo - 0.5).ceil();
+                let last = at[s][a] + (hi - 0.5).ceil() - 1.0;
+                if q1
+                    && (first - first.round()).abs() <= 0.0625
+                    && first > -0.5
+                    && last < unit[a] - 0.5
+                {
+                    edge |= 1u32 << (s + 4 * a);
+                }
+            }
+        }
+        edge
+    }
+
     /// Common draw preparation: binds targets, viewport, draw state, textures,
-    /// shader program, constants, fog carry-over, `flat2d`, `zconst`, and
-    /// `taps`, filling `cmd`. Returns `(is_prog, writes_fog, p_start, p_end)` on
-    /// success.
+    /// shader program, constants, fog carry-over, `flat2d`, `zconst`, `zmin`/`zmax`,
+    /// `one_w`, `aa_corner`, `psize`, and `taps`, filling `cmd`. Returns
+    /// `(is_prog, writes_fog, p_start, p_end)` on success.
     fn prepare_draw(
         &mut self,
         cmd: &mut HleCmdDraw,
@@ -8466,6 +9617,7 @@ impl PbDraw {
             self.skip_reasons[7] += 1;
             return None;
         }
+        self.zalias(io);
         self.rt_first_write(false, io);
         self.send_viewport(io);
 
@@ -8474,6 +9626,10 @@ impl PbDraw {
         let consts_off = self.upload_consts_block(!is_prog, io)?;
 
         // Textures for all 4 stages.
+        cmd.tex_unset = 0;
+        cmd.tex_lin = 0;
+        cmd.tex_zcol = 0;
+        cmd.tex_ord = 0;
         for s in 0..HLE_TSS_STAGES {
             let stex = self.tex_stage(s, io);
             cmd.tex[s] = stex.id;
@@ -8483,17 +9639,24 @@ impl PbDraw {
             if stex.linear {
                 cmd.tex_lin |= 1u32 << s;
             }
+            if stex.zcol {
+                cmd.tex_zcol |= 1u32 << s;
+            }
             cmd.tex_ord |= (stex.order & 3) << (2 * s);
+            if stex.x_alpha {
+                cmd.tex_ord |= hle_draw_ord_xa(s);
+            }
             cmd.tex_rect[s] = stex.rect;
         }
 
-        // Filter taps: one quad into a target no larger than what it taps.
+        // Filter taps: one quad into a target no larger than what it taps, or
+        // all 4 stages sampling the same target, plus single-tap filtered reads.
         cmd.taps = 0;
         if cmd.count <= 6
             && let Some(ri) = self.obj_index_by_id(rt_id)
         {
             let rt_area = u64::from(self.objs[ri].w) * u64::from(self.objs[ri].h);
-            for s in 0..3usize {
+            for s in 0..4usize {
                 if ((cmd.taps >> s) & 1) != 0 || cmd.tex[s] == 0 {
                     continue;
                 }
@@ -8501,18 +9664,21 @@ impl PbDraw {
                     continue;
                 };
                 let src_area = u64::from(self.objs[si].w) * u64::from(self.objs[si].h);
-                if rt_area > src_area {
-                    continue;
-                }
                 let mut m = 1u32 << s;
                 for t in (s + 1)..4usize {
                     if cmd.tex[t] == cmd.tex[s] {
                         m |= 1u32 << t;
                     }
                 }
+                if m != 0xF && rt_area > src_area {
+                    continue;
+                }
+                let mn = (self.reg(0x1B14 + 64 * (s as u32)) >> 16) & 0xFF;
                 if m != (1u32 << s) {
                     self.obj_native(cmd.tex[s], io);
                     cmd.taps |= m;
+                } else if ((cmd.tex_zcol >> s) & 1) == 0 && ((mn & 1) == 0 || mn == 7) {
+                    cmd.taps |= hle_draw_tap1(s);
                 }
             }
         }
@@ -8598,20 +9764,29 @@ impl PbDraw {
         cmd.vsh = vsh_hash;
         cmd.consts_off = consts_off;
         cmd.zscale = zscale;
+        let (zmin, zmax) = self.compute_zrange(zscale);
+        cmd.zmin = zmin;
+        cmd.zmax = zmax;
         cmd.zconst = self.compute_zconst(is_prog, vuse, zscale);
         cmd.rt_xa = u32::from(self.rt_xa);
-        cmd.ff_ubo = HLE_DRAW_NO_UBO;
-        cmd.dbg = 1;
-        cmd.flat2d = if is_prog
-            && io.back.caps().render_scale > 1
-            && (self.bound_ds == 0
-                || self.last_state.rs[RS_ZENABLE] == 0
-                || self.last_state.rs[RS_ZFUNC] == 0x207)
+        cmd.psize = if is_prog
+            && cmd.prim == 0
+            && (self.reg(0x0318) & 1) == 0
+            && (self.reg(0x043C) & 0x1FF) > 8
         {
-            u32::from(self.is_flat2d(is_prog, vuse, io))
+            self.reg(0x043C) & 0x1FF
         } else {
             0
         };
+        cmd.ff_ubo = HLE_DRAW_NO_UBO;
+        cmd.dbg = 1;
+        let (mut flat2d, one_w) = self.flat2d_and_one_w(is_prog, vuse, io);
+        if flat2d == 1 && !self.flat_near(is_prog, p_start, p_end, zscale, io) {
+            flat2d = 2;
+        }
+        cmd.flat2d = flat2d;
+        cmd.one_w = one_w;
+        cmd.aa_corner = u32::from(self.compute_aa_corner(flat2d));
 
         Some((is_prog, writes_fog, p_start, p_end))
     }
@@ -8937,7 +10112,18 @@ impl PbDraw {
                 self.obj_index_by_id(rt_id)
             };
             if let Some(ri) = ri {
+                let prev = self.objs[ri].write_gen;
                 self.mark_target_written_idx(ri, val, io);
+                let ch = self.reg(0x0200);
+                let cv = self.reg(0x0204);
+                let ax = i64::from(self.aa_x.max(1));
+                let ay = i64::from(self.aa_y.max(1));
+                let x0 = i64::from(ch & 0xFFFF) * ax;
+                let y0 = i64::from(cv & 0xFFFF) * ay;
+                let x1 = i64::from((ch & 0xFFFF) + (ch >> 16)) * ax;
+                let y1 = i64::from((cv & 0xFFFF) + (cv >> 16)) * ay;
+                self.obj_part(ri, prev, x0, y0, x1, y1);
+                self.draw_rows(ri, prev, y0, y1);
                 self.objs[ri].mem_pitch = self.rt_view_pitch;
                 self.rt_gpu_rows(ri);
             }
@@ -8985,12 +10171,13 @@ impl PbDraw {
         let hi = first.saturating_add(count - 1);
 
         self.run_close(io);
-        if hi.saturating_sub(lo) >= 0xFFFF {
+        if hi.saturating_sub(lo) > 0xFFFF {
             self.skipped += 1;
             self.skip_reasons[3] += 1;
             return;
         }
         let (binds, nbinds, attrs, mask) = self.collect_vertex_bindings();
+        let mesh = if (mask & 1) != 0 { self.reg(0x1720) & 0x7FFF_FFFF } else { 0 };
 
         self.pbres.arena_hold(true, io.arena, io.fe.last_value());
         let mut cmd = HleCmdDraw {
@@ -8998,6 +10185,7 @@ impl PbDraw {
             count,
             attr: attrs,
             ib_off: u32::MAX,
+            mesh,
             ..Default::default()
         };
 
@@ -9135,6 +10323,18 @@ impl PbDraw {
             } else {
                 self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
             }
+        } else if self.fogc.on && self.reg(0x02A4) != 0 {
+            let tail_start = (first + count).saturating_sub(FOGC_VERTS as u32).max(first);
+            let mut tail_buf = [0u32; FOGC_VERTS];
+            let mut ntail = 0usize;
+            for v in tail_start..first + count {
+                if ntail < FOGC_VERTS {
+                    tail_buf[ntail] = v;
+                    ntail += 1;
+                }
+            }
+            let verts = self.sample_fog_verts_from_arrays(&tail_buf[..ntail], io);
+            self.fogc_after_ff(&verts, count as usize);
         }
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
@@ -9169,7 +10369,7 @@ impl PbDraw {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        if hi.saturating_sub(lo) >= 0xFFFF {
+        if hi.saturating_sub(lo) > 0xFFFF {
             self.skipped += 1;
             self.skip_reasons[3] += 1;
             return;
@@ -9181,11 +10381,13 @@ impl PbDraw {
         self.run_close(io);
 
         let (binds, nbinds, attrs, mask) = self.collect_vertex_bindings();
+        let mesh = if (mask & 1) != 0 { self.reg(0x1720) & 0x7FFF_FFFF } else { 0 };
         self.pbres.arena_hold(true, io.arena, io.fe.last_value());
         let mut cmd = HleCmdDraw {
             prim: prim_topology_with_fans(eff_pt, fans_as_lists),
             count: n,
             attr: attrs,
+            mesh,
             ..Default::default()
         };
 
@@ -9264,6 +10466,9 @@ impl PbDraw {
             } else {
                 self.fogc.next = (self.fogc.next + self.idx.len()) % FOGC_SLOTS;
             }
+        } else if self.fogc.on && self.reg(0x02A4) != 0 {
+            let verts = self.sample_fog_verts_from_arrays(&self.idx, io);
+            self.fogc_after_ff(&verts, self.idx.len());
         }
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
@@ -9356,10 +10561,29 @@ impl PbDraw {
             return;
         };
 
-        if is_prog && cmd.taps != 0 && p_end > p_start {
+        if is_prog && p_end > p_start {
             let prog_slice = self.pmem[p_start..p_end].to_vec();
+            let scale = io.back.caps().render_scale;
             if let Some(vb_dst) = io.arena.slice_mut(vb_slice) {
-                self.comb_taps_inline(&cmd, &prog_slice, vb_dst, count, stride);
+                if (cmd.taps & 0xF) != 0 {
+                    self.comb_taps_inline(&mut cmd, &prog_slice, vb_dst, count, stride);
+                    self.point_taps_inline(
+                        &cmd,
+                        &prog_slice,
+                        vb_dst,
+                        count,
+                        stride,
+                        u32::from(scale),
+                    );
+                }
+                cmd.tex_edge = self.edge_stages_inline(
+                    &cmd,
+                    &prog_slice,
+                    vb_dst,
+                    count,
+                    stride,
+                    u32::from(scale),
+                );
             }
         }
 
@@ -9384,6 +10608,9 @@ impl PbDraw {
             } else {
                 self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
             }
+        } else if self.fogc.on && self.reg(0x02A4) != 0 {
+            let verts = self.sample_fog_verts_from_inline(count as usize, stride as usize);
+            self.fogc_after_ff(&verts, count as usize);
         }
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
@@ -9474,6 +10701,9 @@ impl PbDraw {
             } else {
                 self.fogc.next = (self.fogc.next + count as usize) % FOGC_SLOTS;
             }
+        } else if self.fogc.on && self.reg(0x02A4) != 0 {
+            let verts = self.sample_fog_verts_from_imm(count as usize);
+            self.fogc_after_ff(&verts, count as usize);
         }
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
@@ -10209,6 +11439,7 @@ mod tests {
             h: 240,
             bpp: 4,
             resolve: false,
+            mix: 0,
         };
         assert!(pbd.blit_images(&blit, &mut io));
         assert_eq!(pbd.coh_counts().copies, 1);
@@ -10485,6 +11716,7 @@ mod tests {
             h: 64,
             bpp: 1, // source surface is 4 bpp!
             resolve: false,
+            mix: 0,
         };
         assert!(!pbd.blit_images(&bad_bpp, &mut io));
         let bad_pitch = PbBlitDesc { bpp: 4, src_pitch: 512, ..bad_bpp };

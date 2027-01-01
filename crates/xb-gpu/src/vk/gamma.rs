@@ -10,6 +10,7 @@
 
 use ash::vk;
 
+use crate::hle::cmd::{HLE_MIX_ALPHA, HLE_MIX_BETA};
 use crate::shader::HleShaderStage;
 use crate::vk::compat::CompatRender;
 use crate::vk::dev::VkDevice;
@@ -20,6 +21,8 @@ use crate::vk::surf::{SurfPool, cmd_transition_image};
 const GAMMA_STRIDE: u64 = 1024;
 const GAMMA_BYTES: usize = 768;
 const GAMMA_MAX_VIEWS: usize = 8;
+const MIX_SETS_PER_SLOT: usize = 16;
+const MIX_MAX_PIPES: usize = 4;
 
 /// Vertex shader for fullscreen triangle passes (`gl_VertexIndex` 0..3).
 pub const GAMMA_VS_GLSL: &str = "\
@@ -68,6 +71,36 @@ void main() {
   o = vec4(texture(ov, t / vec2(textureSize(ov, 0))).rgb, 1.0);
 }
 ";
+
+/// Fragment shader blending a 2D blit source over its destination using beta
+/// and optional source alpha.
+pub const MIX_FS_GLSL: &str = "\
+#version 450
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(push_constant) uniform K { vec4 at; vec4 b; } k;
+layout(location = 0) out vec4 o;
+void main() {
+  vec4 c = texelFetch(src, ivec2((gl_FragCoord.xy - k.at.xy) * k.b.z + k.at.zw), 0);
+  o = vec4(c.rgb, k.b.x * mix(1.0, c.a, k.b.y));
+}
+";
+
+/// Parameters for [`GammaPass::record_mix`].
+#[derive(Clone, Copy, Debug)]
+pub struct MixPassReq<'a> {
+    /// Active frame-in-flight slot index.
+    pub slot: usize,
+    /// Monotonic submission counter for per-slot descriptor allocation.
+    pub submit_seq: u64,
+    /// Source surface ID in [`SurfPool`].
+    pub src_id: u32,
+    /// Destination surface ID in [`SurfPool`].
+    pub dst_id: u32,
+    /// Blit regions to blend (`src_offsets[0]` and `dst_offsets[0..2]` used).
+    pub regions: &'a [vk::ImageBlit2<'a>],
+    /// Packed blend control (`HLE_MIX_BETA` | `HLE_MIX_ALPHA`).
+    pub mix: u32,
+}
 
 /// Parameters for [`GammaPass::record_gamma`].
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +189,16 @@ pub struct GammaPass {
     ok_pipe: vk::Pipeline,
     ok_pool: vk::DescriptorPool,
     ok_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+
+    mx_ready: bool,
+    mx_failed: bool,
+    mx_dsl: vk::DescriptorSetLayout,
+    mx_pl: vk::PipelineLayout,
+    mx_pool: vk::DescriptorPool,
+    mx_sets: [[vk::DescriptorSet; MIX_SETS_PER_SLOT]; FRAMES_IN_FLIGHT],
+    mx_gen: [u64; FRAMES_IN_FLIGHT],
+    mx_used: [usize; FRAMES_IN_FLIGHT],
+    mx_pipes: Vec<(vk::Format, vk::Pipeline)>,
 }
 
 // SAFETY: `GammaPass` is exclusively owned by the render thread and only
@@ -195,6 +238,15 @@ impl GammaPass {
             ok_pipe: vk::Pipeline::null(),
             ok_pool: vk::DescriptorPool::null(),
             ok_sets: [vk::DescriptorSet::null(); FRAMES_IN_FLIGHT],
+            mx_ready: false,
+            mx_failed: false,
+            mx_dsl: vk::DescriptorSetLayout::null(),
+            mx_pl: vk::PipelineLayout::null(),
+            mx_pool: vk::DescriptorPool::null(),
+            mx_sets: [[vk::DescriptorSet::null(); MIX_SETS_PER_SLOT]; FRAMES_IN_FLIGHT],
+            mx_gen: [u64::MAX; FRAMES_IN_FLIGHT],
+            mx_used: [0; FRAMES_IN_FLIGHT],
+            mx_pipes: Vec::new(),
         }
     }
 
@@ -526,6 +578,162 @@ impl GammaPass {
         true
     }
 
+    /// Records a blended 2D blit pass from `req.src_id` into `req.dst_id`
+    /// using the beta factor and optional source alpha encoded in `req.mix`.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` must be recording on `dev` outside a render pass, and any prior
+    /// GPU work using `req.slot` must have completed.
+    pub unsafe fn record_mix(
+        &mut self,
+        dev: &VkDevice,
+        compat: &CompatRender,
+        compiler: &dyn GlslCompiler,
+        cmd: vk::CommandBuffer,
+        surf_pool: &mut SurfPool,
+        req: MixPassReq<'_>,
+    ) -> Result<(), &'static str> {
+        let dst_fmt =
+            surf_pool.get_surf(req.dst_id).map(|s| s.vk_fmt).ok_or("missing mix destination")?;
+        if !self.ensure_mix_init(dev, compat, compiler) {
+            return Err("mix setup failed");
+        }
+        let pipe = self.get_mix_pipe(dev, compat, compiler, dst_fmt);
+        if pipe == vk::Pipeline::null() {
+            return Err("no pipeline");
+        }
+        // SAFETY: Recording outside a render pass.
+        unsafe {
+            surf_pool.transition_surf(
+                dev,
+                compat,
+                cmd,
+                req.src_id,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+        }
+        let slot = req.slot % FRAMES_IN_FLIGHT;
+        if self.mx_gen[slot] != req.submit_seq {
+            self.mx_gen[slot] = req.submit_seq;
+            self.mx_used[slot] = 0;
+        }
+        if self.mx_used[slot] >= MIX_SETS_PER_SLOT {
+            return Err("too many in a submission");
+        }
+        let set = self.mx_sets[slot][self.mx_used[slot]];
+        self.mx_used[slot] += 1;
+
+        let (src_view, src_layout, src_scale) = {
+            let s = surf_pool.get_surf(req.src_id).ok_or("missing mix source")?;
+            (s.view, s.layout, s.scale.max(1))
+        };
+        if src_view == vk::ImageView::null() {
+            return Err("missing mix source view");
+        }
+        let ii = [vk::DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: src_view,
+            image_layout: src_layout,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&ii)];
+
+        // SAFETY: Recording outside a render pass.
+        unsafe {
+            dev.device().update_descriptor_sets(&writes, &[]);
+            surf_pool.transition_surf(
+                dev,
+                compat,
+                cmd,
+                req.dst_id,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
+        }
+        let (dst_view, dst_layout, dst_w, dst_h, dst_scale) = {
+            let d = surf_pool.get_surf(req.dst_id).ok_or("missing mix destination")?;
+            (d.view, d.layout, d.scaled_w, d.scaled_h, d.scale.max(1))
+        };
+        if dst_view == vk::ImageView::null() {
+            return Err("missing mix destination view");
+        }
+
+        let beta = ((req.mix & HLE_MIX_BETA) as f32) / 255.0;
+        let use_alpha = if (req.mix & HLE_MIX_ALPHA) != 0 { 1.0f32 } else { 0.0f32 };
+        let scale_ratio = (src_scale as f32) / (dst_scale as f32);
+
+        // SAFETY: Valid handles and recording command buffer.
+        unsafe {
+            let ca = [vk::RenderingAttachmentInfo::default()
+                .image_view(dst_view)
+                .image_layout(dst_layout)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let ri = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width: dst_w, height: dst_h },
+                })
+                .layer_count(1)
+                .color_attachments(&ca);
+            compat.begin_rendering(dev, cmd, &ri).map_err(|_| "begin_rendering failed")?;
+            let vp = [vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: dst_w as f32,
+                height: dst_h as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }];
+            let d = dev.device();
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            d.cmd_set_viewport(cmd, 0, &vp);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.mx_pl,
+                0,
+                &[set],
+                &[],
+            );
+            for reg in req.regions {
+                let so = reg.src_offsets;
+                let o = reg.dst_offsets;
+                let w = o[1].x.saturating_sub(o[0].x).max(0) as u32;
+                let h = o[1].y.saturating_sub(o[0].y).max(0) as u32;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let sc = [vk::Rect2D {
+                    offset: vk::Offset2D { x: o[0].x, y: o[0].y },
+                    extent: vk::Extent2D { width: w, height: h },
+                }];
+                let pc_floats: [f32; 8] = [
+                    o[0].x as f32,
+                    o[0].y as f32,
+                    so[0].x as f32,
+                    so[0].y as f32,
+                    beta,
+                    use_alpha,
+                    scale_ratio,
+                    0.0,
+                ];
+                let mut pc_bytes = [0u8; 32];
+                for (dst_chunk, &f) in pc_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&pc_floats) {
+                    *dst_chunk = f.to_ne_bytes();
+                }
+                d.cmd_set_scissor(cmd, 0, &sc);
+                d.cmd_push_constants(cmd, self.mx_pl, vk::ShaderStageFlags::FRAGMENT, 0, &pc_bytes);
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            }
+            compat.end_rendering(dev, cmd);
+        }
+        Ok(())
+    }
+
     /// Destroys all Vulkan pipelines, layouts, descriptor pools, sampler, UBO,
     /// and cached destination image views owned by this pass.
     ///
@@ -543,6 +751,20 @@ impl GammaPass {
         }
         // SAFETY: Device idle per caller contract.
         unsafe {
+            for (_, pipe) in self.mx_pipes.drain(..) {
+                if pipe != vk::Pipeline::null() {
+                    d.destroy_pipeline(pipe, None);
+                }
+            }
+            if self.mx_pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.mx_pool, None);
+            }
+            if self.mx_pl != vk::PipelineLayout::null() {
+                d.destroy_pipeline_layout(self.mx_pl, None);
+            }
+            if self.mx_dsl != vk::DescriptorSetLayout::null() {
+                d.destroy_descriptor_set_layout(self.mx_dsl, None);
+            }
             if self.ok_pipe != vk::Pipeline::null() {
                 d.destroy_pipeline(self.ok_pipe, None);
             }
@@ -700,7 +922,8 @@ impl GammaPass {
         };
         self.sets.copy_from_slice(&sets);
 
-        let pipe = make_fullscreen_pipe(dev, compat, compiler, pl, self.dst_format, GAMMA_FS_GLSL);
+        let pipe =
+            make_fullscreen_pipe(dev, compat, compiler, pl, self.dst_format, GAMMA_FS_GLSL, false);
         if pipe == vk::Pipeline::null() {
             return false;
         }
@@ -781,8 +1004,15 @@ impl GammaPass {
         };
         self.ok_sets.copy_from_slice(&sets);
 
-        let pipe =
-            make_fullscreen_pipe(dev, compat, compiler, pl, self.dst_format, OVERLAY_KEY_FS_GLSL);
+        let pipe = make_fullscreen_pipe(
+            dev,
+            compat,
+            compiler,
+            pl,
+            self.dst_format,
+            OVERLAY_KEY_FS_GLSL,
+            false,
+        );
         if pipe == vk::Pipeline::null() {
             return false;
         }
@@ -790,6 +1020,99 @@ impl GammaPass {
         self.ok_failed = false;
         self.ok_ready = true;
         true
+    }
+
+    fn ensure_mix_init(
+        &mut self,
+        dev: &VkDevice,
+        compat: &CompatRender,
+        compiler: &dyn GlslCompiler,
+    ) -> bool {
+        if self.mx_ready || self.mx_failed {
+            return self.mx_ready;
+        }
+        self.mx_failed = true;
+        if !self.ensure_init(dev, compat, compiler) {
+            return false;
+        }
+        let d = dev.device();
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let dci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: Valid descriptor set layout create info on `dev`.
+        let Ok(dsl) = (unsafe { d.create_descriptor_set_layout(&dci, None) }) else {
+            return false;
+        };
+        self.mx_dsl = dsl;
+
+        let pc_range = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 32,
+        }];
+        let set_layouts = [dsl];
+        let pli = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&pc_range);
+        // SAFETY: Valid pipeline layout create info on `dev`.
+        let Ok(pl) = (unsafe { d.create_pipeline_layout(&pli, None) }) else {
+            return false;
+        };
+        self.mx_pl = pl;
+
+        let total_sets = (FRAMES_IN_FLIGHT * MIX_SETS_PER_SLOT) as u32;
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: total_sets,
+        }];
+        let dpi =
+            vk::DescriptorPoolCreateInfo::default().max_sets(total_sets).pool_sizes(&pool_sizes);
+        // SAFETY: Valid descriptor pool create info on `dev`.
+        let Ok(pool) = (unsafe { d.create_descriptor_pool(&dpi, None) }) else {
+            return false;
+        };
+        self.mx_pool = pool;
+
+        let layouts = vec![dsl; FRAMES_IN_FLIGHT * MIX_SETS_PER_SLOT];
+        let dai =
+            vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+        // SAFETY: `pool` was sized for `FRAMES_IN_FLIGHT * MIX_SETS_PER_SLOT` sets.
+        let Ok(sets) = (unsafe { d.allocate_descriptor_sets(&dai) }) else {
+            return false;
+        };
+        for (slot_idx, chunk) in sets.as_chunks::<MIX_SETS_PER_SLOT>().0.iter().enumerate() {
+            self.mx_sets[slot_idx] = *chunk;
+        }
+
+        self.mx_failed = false;
+        self.mx_ready = true;
+        true
+    }
+
+    fn get_mix_pipe(
+        &mut self,
+        dev: &VkDevice,
+        compat: &CompatRender,
+        compiler: &dyn GlslCompiler,
+        fmt: vk::Format,
+    ) -> vk::Pipeline {
+        for &(cached_fmt, pipe) in &self.mx_pipes {
+            if cached_fmt == fmt {
+                return pipe;
+            }
+        }
+        if self.mx_pipes.len() >= MIX_MAX_PIPES {
+            return vk::Pipeline::null();
+        }
+        let pipe = make_fullscreen_pipe(dev, compat, compiler, self.mx_pl, fmt, MIX_FS_GLSL, true);
+        if pipe != vk::Pipeline::null() {
+            self.mx_pipes.push((fmt, pipe));
+        }
+        pipe
     }
 
     fn get_dst_view(
@@ -865,6 +1188,7 @@ fn make_fullscreen_pipe(
     layout: vk::PipelineLayout,
     color_fmt: vk::Format,
     fs_src: &str,
+    mix: bool,
 ) -> vk::Pipeline {
     let vm = create_shader_module(dev, compiler, HleShaderStage::Vertex, GAMMA_VS_GLSL);
     let fm = create_shader_module(dev, compiler, HleShaderStage::Fragment, fs_src);
@@ -893,6 +1217,13 @@ fn make_fullscreen_pipe(
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let cba = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(mix)
+            .color_blend_op(vk::BlendOp::ADD)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
