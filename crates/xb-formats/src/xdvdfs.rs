@@ -15,7 +15,9 @@
 //! u8 attributes, u8 name length, name
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{BlockSource, Error, Result, SubSource, le16, le32, le64};
 
@@ -55,6 +57,12 @@ const WALK_DEPTH: usize = 130;
 /// The longest name FATX holds, and so a copy made through a tool that keeps
 /// to it.
 const FATX_NAME_MAX: usize = 42;
+/// Directory table bytes kept in memory at most (matching the reference's
+/// 32 MiB cap).
+const DIR_CACHE_MAX_BYTES: usize = 32 << 20;
+/// Directory tables kept in memory at most, so a disc with many tiny tables
+/// cannot grow the map without bound.
+const DIR_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// A file or directory of the disc.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,10 +217,106 @@ fn each_entry(dir: &[u8], mut f: impl FnMut(RawEntry<'_>) -> bool) -> bool {
     false
 }
 
+/// A cached directory table and when it was last touched.
+struct CachedTable {
+    bytes: Arc<[u8]>,
+    last_used: u64,
+}
+
+/// Mutable state behind [`DirCache`]'s lock.
+struct DirCacheState {
+    entries: HashMap<(u32, u32), CachedTable>,
+    bytes: usize,
+    tick: u64,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+/// Bounded LRU cache of directory tables keyed by `(sector, size)`.
+///
+/// A file open walks every folder on its path, so keeping tables in memory
+/// after their first read avoids re-reading directory sectors from the block
+/// source on repeated lookups and listings, as the reference does.
+struct DirCache {
+    state: Mutex<DirCacheState>,
+}
+
+impl DirCache {
+    fn new() -> Self {
+        Self::with_limits(DIR_CACHE_MAX_BYTES, DIR_CACHE_MAX_ENTRIES)
+    }
+
+    fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            state: Mutex::new(DirCacheState {
+                entries: HashMap::new(),
+                bytes: 0,
+                tick: 0,
+                max_bytes,
+                max_entries,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DirCacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, key: (u32, u32)) -> Option<Arc<[u8]>> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let entry = s.entries.get_mut(&key)?;
+        s.tick += 1;
+        entry.last_used = s.tick;
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn insert(&self, key: (u32, u32), table: Arc<[u8]>) -> Arc<[u8]> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        if let Some(existing) = s.entries.get_mut(&key) {
+            s.tick += 1;
+            existing.last_used = s.tick;
+            return Arc::clone(&existing.bytes);
+        }
+        let len = table.len();
+        if len > s.max_bytes || s.max_entries == 0 {
+            return table;
+        }
+        while (s.bytes.saturating_add(len) > s.max_bytes || s.entries.len() >= s.max_entries)
+            && !s.entries.is_empty()
+        {
+            let Some(&victim) = s.entries.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = s.entries.remove(&victim) {
+                s.bytes -= removed.bytes.len();
+            }
+        }
+        s.tick += 1;
+        s.bytes += len;
+        s.entries.insert(key, CachedTable { bytes: Arc::clone(&table), last_used: s.tick });
+        table
+    }
+}
+
+impl fmt::Debug for DirCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.lock();
+        f.debug_struct("DirCache")
+            .field("entries", &s.entries.len())
+            .field("bytes", &s.bytes)
+            .finish()
+    }
+}
+
 /// An XDVDFS volume on a block source.
 ///
-/// Holds only the volume descriptor's fields; directory tables are read when
-/// asked for. All methods take `&self` and may run on several threads.
+/// Holds the volume descriptor's fields and a bounded LRU cache of directory
+/// tables read so far, so repeated lookups and listings do not re-read
+/// directory sectors from the underlying source. All methods take `&self` and
+/// may run on several threads.
 #[derive(Debug)]
 pub struct Xdvdfs<S> {
     src: S,
@@ -220,6 +324,7 @@ pub struct Xdvdfs<S> {
     root_sector: u32,
     root_size: u32,
     creation_time: u64,
+    dir_cache: DirCache,
 }
 
 impl<S: BlockSource> Xdvdfs<S> {
@@ -240,7 +345,14 @@ impl<S: BlockSource> Xdvdfs<S> {
                 continue;
             };
             log::debug!(target: "disc", "XDVDFS at +{part_off:#x}, root sector {root_sector} ({root_size} bytes)");
-            return Ok(Self { src, part_off, root_sector, root_size, creation_time });
+            return Ok(Self {
+                src,
+                part_off,
+                root_sector,
+                root_size,
+                creation_time,
+                dir_cache: DirCache::new(),
+            });
         }
         log::debug!(target: "disc", "no XDVDFS volume found");
         Err(Error::NoVolume)
@@ -277,17 +389,25 @@ impl<S: BlockSource> Xdvdfs<S> {
         self.part_off + u64::from(entry.sector) * SECTOR64
     }
 
-    /// Reads a directory's table. An empty directory has none.
-    fn table(&self, dir: &DirEntry) -> Result<Vec<u8>> {
+    /// Reads a directory's table, reusing the cached bytes when already read.
+    /// An empty directory has none.
+    fn table(&self, dir: &DirEntry) -> Result<Arc<[u8]>> {
         if !dir.is_dir() {
             return Err(Error::NotADirectory);
         }
         if dir.size > DIR_MAX {
             return Err(Error::Xdvdfs(format!("a directory table of {} bytes", dir.size)));
         }
+        if dir.size == 0 {
+            return Ok(Arc::from([]));
+        }
+        let key = (dir.sector, dir.size);
+        if let Some(cached) = self.dir_cache.get(key) {
+            return Ok(cached);
+        }
         let mut table = vec![0u8; dir.size as usize];
         self.src.read_padded(self.data_offset(dir), &mut table)?;
-        Ok(table)
+        Ok(self.dir_cache.insert(key, Arc::from(table)))
     }
 
     /// Finds `name` in the directory `dir`, ASCII case-insensitively.
@@ -356,6 +476,18 @@ impl<S: BlockSource> Xdvdfs<S> {
     /// the file. Bytes the image does not hold (a trimmed image) are zeros.
     pub fn read_file(&self, entry: &DirEntry, offset: u64, buf: &mut [u8]) -> Result<()> {
         crate::block::check_range(offset, buf.len(), u64::from(entry.size))?;
+        if entry.is_dir() && !buf.is_empty() && entry.size <= DIR_MAX {
+            if offset == 0 && buf.len() == entry.size as usize {
+                let table = self.table(entry)?;
+                buf.copy_from_slice(&table);
+                return Ok(());
+            }
+            if let Some(table) = self.dir_cache.get((entry.sector, entry.size)) {
+                let start = offset as usize;
+                buf.copy_from_slice(&table[start..start + buf.len()]);
+                return Ok(());
+            }
+        }
         self.src.read_padded(self.data_offset(entry) + offset, buf)
     }
 
@@ -826,5 +958,201 @@ pub(crate) mod tests {
         let fs = Xdvdfs::open(MemSource(image)).unwrap();
         assert!(matches!(fs.list("d"), Err(Error::Xdvdfs(_))));
         assert!(matches!(fs.lookup("d\\f"), Err(Error::Xdvdfs(_))));
+    }
+
+    /// A [`MemSource`] that counts how many `read_at` calls hit it.
+    struct CountingSource {
+        inner: MemSource,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSource {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self { inner: MemSource(bytes), reads: std::sync::atomic::AtomicUsize::new(0) }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reset(&self) {
+            self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl BlockSource for CountingSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn directory_table_cache_hits_avoid_rereading_sectors_and_preserve_results() {
+        let tree = sample_tree();
+        let image = build(0, Links::Balanced, &tree);
+        let fs = Xdvdfs::open(CountingSource::new(image.clone())).unwrap();
+        fs.source().reset();
+
+        // First lookup along a 4-directory path reads root, Maps, Deep, Deeper once each.
+        let x_bin = fs.lookup("Maps\\Deep\\Deeper\\x.bin").unwrap();
+        assert_eq!(x_bin.name, "x.bin");
+        assert_eq!(fs.source().reads(), 4);
+
+        // Repeated lookups and listings along the cached directories hit the cache with zero reads.
+        assert_eq!(fs.lookup("MAPS/DEEP/DEEPER/X.BIN").unwrap(), x_bin);
+        let a10 = fs.lookup("Maps\\a10.map").unwrap();
+        let b30 = fs.lookup("maps/b30.map").unwrap();
+        let default_xbe = fs.lookup("default.xbe").unwrap();
+        assert!(matches!(fs.lookup("Maps\\no_such_file"), Err(Error::NotFound)));
+        let root_list = fs.list("").unwrap();
+        let maps_list = fs.list("Maps").unwrap();
+        let deep_list = fs.list("Maps\\Deep").unwrap();
+        let deeper_list = fs.list("Maps\\Deep\\Deeper").unwrap();
+        assert_eq!(fs.source().reads(), 4);
+
+        // Compare cached results with a freshly opened volume.
+        let fresh = Xdvdfs::open(MemSource(image.clone())).unwrap();
+        assert_eq!(a10, fresh.lookup("Maps\\a10.map").unwrap());
+        assert_eq!(b30, fresh.lookup("Maps\\B30.MAP").unwrap());
+        assert_eq!(default_xbe, fresh.lookup("default.xbe").unwrap());
+        assert_eq!(root_list, fresh.list("").unwrap());
+        assert_eq!(maps_list, fresh.list("Maps").unwrap());
+        assert_eq!(deep_list, fresh.list("Maps\\Deep").unwrap());
+        assert_eq!(deeper_list, fresh.list("Maps\\Deep\\Deeper").unwrap());
+
+        // Reading a cached directory's table via read_file (whole or slice) also avoids I/O.
+        let maps_dir = fs.lookup("Maps").unwrap();
+        let maps_off = fs.data_offset(&maps_dir) as usize;
+        let maps_len = maps_dir.size as usize;
+        let mut dir_bytes = vec![0u8; maps_len];
+        fs.read_file(&maps_dir, 0, &mut dir_bytes).unwrap();
+        assert_eq!(dir_bytes, &image[maps_off..maps_off + maps_len]);
+        let mut slice = vec![0u8; 32];
+        fs.read_file(&maps_dir, 16, &mut slice).unwrap();
+        assert_eq!(slice, &image[maps_off + 16..maps_off + 48]);
+        assert_eq!(fs.source().reads(), 4);
+
+        // Reading a regular file still hits the underlying block source.
+        let mut file_buf = vec![0u8; x_bin.size as usize];
+        fs.read_file(&x_bin, 0, &mut file_buf).unwrap();
+        assert_eq!(fs.source().reads(), 5);
+        let mut fresh_buf = vec![0u8; x_bin.size as usize];
+        fresh.read_file(&x_bin, 0, &mut fresh_buf).unwrap();
+        assert_eq!(file_buf, fresh_buf);
+
+        // Visiting an uncached directory reads its table once, then caches it.
+        let many_list = fs.list("many").unwrap();
+        assert_eq!(fs.source().reads(), 6);
+        assert_eq!(many_list, fresh.list("many").unwrap());
+        assert_eq!(
+            fs.lookup("many\\file_050_with_a_long_name.dat").unwrap(),
+            fresh.lookup("many\\file_050_with_a_long_name.dat").unwrap()
+        );
+        assert_eq!(fs.list("many").unwrap(), many_list);
+        assert_eq!(fs.source().reads(), 6);
+    }
+
+    #[test]
+    fn directory_table_cache_evicts_least_recently_used_tables_at_its_limits() {
+        let tree = vec![
+            Node::dir("d0", vec![Node::file("f0", vec![1])]),
+            Node::dir("d1", vec![Node::file("f1", vec![2])]),
+            Node::dir("d2", vec![Node::file("f2", vec![3])]),
+        ];
+        let image = build(0, Links::Balanced, &tree);
+        let mut fs = Xdvdfs::open(CountingSource::new(image)).unwrap();
+        let d0 = fs.lookup("d0").unwrap();
+        let d1 = fs.lookup("d1").unwrap();
+        let d2 = fs.lookup("d2").unwrap();
+        assert_eq!(d0.size as usize, SECTOR);
+        assert_eq!(d1.size as usize, SECTOR);
+        assert_eq!(d2.size as usize, SECTOR);
+
+        // Byte cap holding at most two 1-sector directory tables.
+        fs.dir_cache = DirCache::with_limits(2 * SECTOR, 16);
+        fs.source().reset();
+
+        assert_eq!(fs.lookup_in(&d0, "f0").unwrap().name, "f0");
+        assert_eq!(fs.lookup_in(&d1, "f1").unwrap().name, "f1");
+        assert_eq!(fs.source().reads(), 2);
+
+        // Touch d0 so d1 becomes least recently used.
+        assert_eq!(fs.lookup_in(&d0, "f0").unwrap().name, "f0");
+        assert_eq!(fs.source().reads(), 2);
+
+        // Loading d2 evicts d1 and keeps d0 and d2.
+        assert_eq!(fs.lookup_in(&d2, "f2").unwrap().name, "f2");
+        assert_eq!(fs.source().reads(), 3);
+        assert_eq!(fs.lookup_in(&d0, "f0").unwrap().name, "f0");
+        assert_eq!(fs.lookup_in(&d2, "f2").unwrap().name, "f2");
+        assert_eq!(fs.source().reads(), 3);
+
+        // d1 was evicted, so reading it misses once and re-populates it.
+        assert_eq!(fs.lookup_in(&d1, "f1").unwrap().name, "f1");
+        assert_eq!(fs.source().reads(), 4);
+
+        // Entry-count cap holding at most two directory tables.
+        fs.dir_cache = DirCache::with_limits(DIR_CACHE_MAX_BYTES, 2);
+        fs.source().reset();
+        assert_eq!(fs.read_dir(&d0).unwrap().len(), 1);
+        assert_eq!(fs.read_dir(&d1).unwrap().len(), 1);
+        assert_eq!(fs.read_dir(&d0).unwrap().len(), 1);
+        assert_eq!(fs.source().reads(), 2);
+        assert_eq!(fs.read_dir(&d2).unwrap().len(), 1);
+        assert_eq!(fs.source().reads(), 3);
+        assert_eq!(fs.read_dir(&d0).unwrap().len(), 1);
+        assert_eq!(fs.read_dir(&d2).unwrap().len(), 1);
+        assert_eq!(fs.source().reads(), 3);
+        assert_eq!(fs.read_dir(&d1).unwrap().len(), 1);
+        assert_eq!(fs.source().reads(), 4);
+
+        // A table larger than the byte budget still reads cleanly without caching.
+        fs.dir_cache = DirCache::with_limits(SECTOR / 2, 16);
+        fs.source().reset();
+        assert_eq!(fs.lookup_in(&d0, "f0").unwrap().name, "f0");
+        assert_eq!(fs.lookup_in(&d0, "f0").unwrap().name, "f0");
+        assert_eq!(fs.source().reads(), 2);
+    }
+
+    #[test]
+    fn directory_table_cache_is_send_sync_and_safe_across_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Xdvdfs<CountingSource>>();
+
+        let tree = sample_tree();
+        let image = build(0, Links::Balanced, &tree);
+        let fs = Xdvdfs::open(CountingSource::new(image)).unwrap();
+        let expected_count = count(&tree);
+        fs.source().reset();
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let fs = &fs;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        assert_eq!(fs.lookup("Maps\\Deep\\Deeper\\x.bin").unwrap().name, "x.bin");
+                        assert_eq!(fs.list("many").unwrap().len(), 120);
+                        let mut walked = 0usize;
+                        fs.walk(|_, _| walked += 1).unwrap();
+                        assert_eq!(walked, expected_count);
+                    }
+                });
+            }
+        });
+
+        // After the concurrent pass, every directory table is warm in cache.
+        let after = fs.source().reads();
+        assert!(after > 0);
+        let mut walked = 0usize;
+        fs.walk(|_, _| walked += 1).unwrap();
+        assert_eq!(walked, expected_count);
+        assert_eq!(fs.lookup("Maps\\Deep\\Deeper\\x.bin").unwrap().name, "x.bin");
+        assert_eq!(fs.list("many").unwrap().len(), 120);
+        assert_eq!(fs.source().reads(), after);
     }
 }
