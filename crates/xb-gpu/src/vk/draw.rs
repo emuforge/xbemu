@@ -2208,23 +2208,42 @@ struct UberPipeKey {
     topo_class: u8,
 }
 
+/// Priority rank base for draw-owned pipelines built behind first-draw and
+/// interpreter warm-up jobs.
+const BUILD_RANK_OWN: u32 = 2;
+
+/// Computes the compilation priority rank for a draw's specialized pipeline
+/// (lowest rank compiles first): full-screen / non-depth-laying passes go
+/// ahead of depth-laying scene geometry, and within each tier draws with fewer
+/// vertices (wider screen-space triangles) build first.
+#[inline]
+fn build_rank(draw: &HleCmdDraw, lays: bool) -> u32 {
+    BUILD_RANK_OWN + if lays { 0x10000 } else { 0 } + draw.count.min(0xFFFF)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MirrorSlot {
     views: [vk::ImageView; 3],
     layouts: [vk::ImageLayout; 3],
 }
 
+/// Cross-frame descriptor-set lookup key for non-bindless devices.
+///
+/// Keys each texture stage by the monotonic write generation ID of its slot
+/// rather than raw `VkImageView` handles so recycled view handles after image
+/// destruction can never alias stale sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FixedKey {
-    imgs: [MirrorSlot; 4],
+    ids: [u64; 4],
     smps: [vk::Sampler; 4],
 }
 
 #[derive(Default)]
-struct FixedSlotFrame {
+struct FixedGen {
     pools: Vec<vk::DescriptorPool>,
     cur_pool: usize,
     sets: FastHashMap<FixedKey, vk::DescriptorSet>,
+    retire: u32,
 }
 
 /// Cached dynamic Vulkan graphics state for the active command buffer so
@@ -2558,8 +2577,12 @@ pub struct DrawEngine {
     anisotropy: u8,
     bindless_pool: vk::DescriptorPool,
     bindless_set: vk::DescriptorSet,
-    fixed_frames: [FixedSlotFrame; FRAMES_IN_FLIGHT],
+    fixed_frames: [FixedGen; FRAMES_IN_FLIGHT],
+    fixed_gen: usize,
     mirror: Vec<MirrorSlot>,
+    mirror_id: Vec<u64>,
+    next_mirror_id: u64,
+    last_completed: u64,
     set1_pool: vk::DescriptorPool,
     set1_set: vk::DescriptorSet,
     set1_arena_set: vk::DescriptorSet,
@@ -2708,7 +2731,7 @@ impl DrawEngine {
         } else {
             (vk::DescriptorPool::null(), vk::DescriptorSet::null())
         };
-        let fixed_frames = std::array::from_fn(|_| FixedSlotFrame::default());
+        let fixed_frames = std::array::from_fn(|_| FixedGen::default());
 
         // Shared pool for Set 1 (constants UBO + optional zero-copy arena UBO),
         // optional Set 3 (push SSBO), and UberCfg UBO.
@@ -2817,6 +2840,7 @@ impl DrawEngine {
             };
             MAX_IMAGES as usize
         ];
+        let mirror_id = vec![0u64; MAX_IMAGES as usize];
         let batcher = StripBatcher::new(&dev);
 
         let fb_pooled = caps.fbfetch && dev.khr_push_descriptor().is_none();
@@ -2842,7 +2866,11 @@ impl DrawEngine {
             bindless_pool,
             bindless_set,
             fixed_frames,
+            fixed_gen: 0,
             mirror,
+            mirror_id,
+            next_mirror_id: 0,
+            last_completed: 0,
             set1_pool,
             set1_set,
             set1_arena_set,
@@ -2998,23 +3026,31 @@ impl DrawEngine {
         self.vis_open = open;
     }
 
-    /// Resets per-frame-slot cursors for frame `slot`.
+    /// Resets per-frame-slot cursors for frame `slot` and advances deferred
+    /// retirement counters for full non-bindless descriptor-set generations.
     pub fn begin_slot(&mut self, slot: usize) {
         self.dyn_slot = slot % FRAMES_IN_FLIGHT;
         self.dyn_off = (self.dyn_slot as u64) * DYN_RING_SLOT_BYTES;
         self.stage_off = (self.dyn_slot as u64) * STAGE_BUF_SLOT_BYTES;
         self.const_cache.clear();
         self.uber_cfg_cache.clear();
-        let ff = &mut self.fixed_frames[self.dyn_slot];
-        ff.sets.clear();
-        ff.cur_pool = 0;
-        for &pool in &ff.pools {
-            // SAFETY: Previous GPU work for `self.dyn_slot` has completed.
-            unsafe {
-                let _ = self
-                    .dev
-                    .device()
-                    .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty());
+        for ff in &mut self.fixed_frames {
+            if ff.retire > 0 {
+                ff.retire -= 1;
+                if ff.retire == 0 {
+                    ff.sets.clear();
+                    ff.cur_pool = 0;
+                    for &pool in &ff.pools {
+                        // SAFETY: Every in-flight command buffer that could have
+                        // bound sets from this generation has now completed.
+                        unsafe {
+                            let _ = self
+                                .dev
+                                .device()
+                                .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty());
+                        }
+                    }
+                }
             }
         }
         self.fb_last = FbLast::default();
@@ -4209,6 +4245,7 @@ impl DrawEngine {
     /// Reclaims retired bindless texture slots and destroys retired samplers
     /// whose GPU submissions have completed (`after <= completed`).
     pub fn reap_slots(&mut self, completed: u64) {
+        self.last_completed = self.last_completed.max(completed);
         while let Some(&(after, slot)) = self.retiring_tex_slots.front() {
             if after == 0 || after > completed {
                 break;
@@ -4238,6 +4275,15 @@ impl DrawEngine {
             }
             self.free_smp_slots.push(slot);
         }
+    }
+
+    /// Returns `true` when the bindless texture slot table has no immediately
+    /// free slots left and on-demand reaping of completed retired textures is
+    /// needed.
+    #[inline]
+    #[must_use]
+    pub fn tex_slots_low(&self) -> bool {
+        self.free_tex_slots.is_empty() && self.next_tex_slot >= MAX_IMAGES
     }
 
     /// Removes any bindless slot mapping for destroyed or replaced texture `id`.
@@ -4318,6 +4364,21 @@ impl DrawEngine {
             );
             self.free_tex_slots.push(slot);
         }
+        for ff in &mut self.fixed_frames {
+            ff.sets.clear();
+            ff.cur_pool = 0;
+            ff.retire = 0;
+            for &pool in &ff.pools {
+                // SAFETY: Device is idle per caller contract.
+                unsafe {
+                    let _ = self
+                        .dev
+                        .device()
+                        .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty());
+                }
+            }
+        }
+        self.fixed_gen = 0;
         self.active_snap = None;
         self.active_zsnap = None;
         self.zsnap_cur = None;
@@ -4415,6 +4476,8 @@ impl DrawEngine {
             dry_zeq,
             (decl.in_mask, decl.int_mask, decl.cmp_mask, decl.w1_mask),
         );
+        let lays = built.depth_test && built.depth_write && self.state.rs[RS_ZFUNC] != 0x202;
+        let rank = build_rank(draw, lays);
         let vsh_tag = if draw.vsh != 0 { draw.vsh } else { 1 };
         let mut queued_any = false;
         let keys: [Option<&PipeKey>; 2] = [Some(&built.pipe_key), built.pipe_key2.as_deref()];
@@ -4429,12 +4492,15 @@ impl DrawEngine {
                 continue;
             }
             let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-            if pipe_async.queue(PipeJob {
-                hash: key_hash,
-                key_bytes: key_slice.to_vec(),
-                vsh_hash: draw.vsh,
-                vsh_tokens,
-            }) {
+            if pipe_async.queue_ranked(
+                PipeJob {
+                    hash: key_hash,
+                    key_bytes: key_slice.to_vec(),
+                    vsh_hash: draw.vsh,
+                    vsh_tokens,
+                },
+                rank,
+            ) {
                 self.pending_async.insert(key_hash, vsh_tag);
                 if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
                     *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
@@ -4455,6 +4521,7 @@ impl DrawEngine {
         decl_ad: &[vk::VertexInputAttributeDescription2EXT<'static>],
         rt_target_redrawn: bool,
         vsh_has_pending: bool,
+        rank: u32,
     ) -> Option<(vk::Pipeline, u64, bool)> {
         let prog = draw.vsh != 0;
         let use_psh = self.state.psh != 0;
@@ -4591,12 +4658,15 @@ impl DrawEngine {
                         if let std::collections::hash_map::Entry::Vacant(e) =
                             self.pending_async.entry(key_hash)
                         {
-                            if ctx.pipe_async.queue(PipeJob {
-                                hash: key_hash,
-                                key_bytes,
-                                vsh_hash: draw.vsh,
-                                vsh_tokens,
-                            }) {
+                            if ctx.pipe_async.queue_ranked(
+                                PipeJob {
+                                    hash: key_hash,
+                                    key_bytes,
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens,
+                                },
+                                rank,
+                            ) {
                                 e.insert(vsh_tag);
                                 self.need_ahead = true;
                                 return None;
@@ -4642,49 +4712,72 @@ impl DrawEngine {
                     }
                 }
                 crate::vk::pipeasync::PipeMode::Hybrid => {
-                    let up = if uber_allowed {
-                        self.get_or_create_uber(ctx, pipe_key, topo_class)
-                    } else {
-                        vk::Pipeline::null()
-                    };
-                    if up != vk::Pipeline::null() {
-                        if !self.pending_async.contains_key(&key_hash)
-                            && ctx.pipe_async.queue(PipeJob {
-                                hash: key_hash,
-                                key_bytes: key_bytes.clone(),
-                                vsh_hash: draw.vsh,
-                                vsh_tokens: vsh_tokens.clone(),
-                            })
-                        {
-                            self.pending_async.insert(key_hash, vsh_tag);
-                            *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
-                            self.need_ahead = true;
-                        }
+                    // Check the driver pipeline cache and SPIR-V pack first so
+                    // pipelines built on an earlier run skip the heavier uber
+                    // stand-in entirely.
+                    let (cache_res, cached_p) =
+                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
+                    if cache_res == PipeBuildResult::Ok && cached_p != vk::Pipeline::null() {
+                        self.pipelines.insert(key_hash, cached_p);
                         ctx.pcache.record_recipe(PipelineRecipe {
                             key_hash,
                             key_bytes,
                             vsh_hash: draw.vsh,
                             vsh_tokens,
                         });
-                        using_uber = true;
-                        up
+                        cached_p
                     } else {
-                        self.need_ahead = true;
-                        let (res, p) =
-                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
-                        if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                            self.pipelines.insert(key_hash, p);
+                        let up = if uber_allowed {
+                            self.get_or_create_uber(ctx, pipe_key, topo_class)
+                        } else {
+                            vk::Pipeline::null()
+                        };
+                        if up != vk::Pipeline::null() {
+                            if !self.pending_async.contains_key(&key_hash)
+                                && ctx.pipe_async.queue_ranked(
+                                    PipeJob {
+                                        hash: key_hash,
+                                        key_bytes: key_bytes.clone(),
+                                        vsh_hash: draw.vsh,
+                                        vsh_tokens: vsh_tokens.clone(),
+                                    },
+                                    rank,
+                                )
+                            {
+                                self.pending_async.insert(key_hash, vsh_tag);
+                                *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+                                self.need_ahead = true;
+                            }
                             ctx.pcache.record_recipe(PipelineRecipe {
                                 key_hash,
                                 key_bytes,
                                 vsh_hash: draw.vsh,
                                 vsh_tokens,
                             });
-                            p
-                        } else {
-                            let up2 = try_uber_instead(self, ctx)?;
                             using_uber = true;
-                            up2
+                            up
+                        } else {
+                            self.need_ahead = true;
+                            let (res, p) = self.builder.build_specialized(
+                                &env,
+                                &key_bytes,
+                                &vsh_tokens,
+                                false,
+                            );
+                            if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                                self.pipelines.insert(key_hash, p);
+                                ctx.pcache.record_recipe(PipelineRecipe {
+                                    key_hash,
+                                    key_bytes,
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens,
+                                });
+                                p
+                            } else {
+                                let up2 = try_uber_instead(self, ctx)?;
+                                using_uber = true;
+                                up2
+                            }
                         }
                     }
                 }
@@ -4946,6 +5039,9 @@ impl DrawEngine {
                     self.active_zeq,
                     (decl_in, decl_ints, decl_cmps, decl_w1s),
                 );
+                let lays =
+                    built.depth_test && built.depth_write && self.state.rs[RS_ZFUNC] != 0x202;
+                let rank = build_rank(draw, lays);
                 let Some((p1, h1, u1)) = self.resolve_pipeline(
                     ctx,
                     draw,
@@ -4954,6 +5050,7 @@ impl DrawEngine {
                     decl_ad,
                     rt_target_redrawn,
                     vsh_has_pending,
+                    rank,
                 ) else {
                     return;
                 };
@@ -4966,6 +5063,7 @@ impl DrawEngine {
                         decl_ad,
                         rt_target_redrawn,
                         vsh_has_pending,
+                        rank,
                     ) else {
                         return;
                     };
@@ -5572,6 +5670,7 @@ impl DrawEngine {
             // optional second pass for 2-pass signed blend or 16-bit fade.
             let mut replay_indexed: Option<u32> = None;
             let two_pass = pipe2 != vk::Pipeline::null();
+            let use_restart = draw.ib_off != u32::MAX && draw.restart != 0 && cap_eds2;
             if draw.ib_off != u32::MAX {
                 before_cmd!();
                 let ib_bytes = (draw.count as usize).saturating_mul(2);
@@ -5598,6 +5697,13 @@ impl DrawEngine {
                 } else if let Some((buf, off)) =
                     self.stage_arena_range(ctx.arena, draw.ib_off, ib_bytes as u32, 4)
                 {
+                    if use_restart {
+                        if cap_vk13 {
+                            self.dev.device().cmd_set_primitive_restart_enable(cmd, true);
+                        } else if let Some(eds2) = self.dev.ext_extended_dynamic_state2() {
+                            eds2.cmd_set_primitive_restart_enable(cmd, true);
+                        }
+                    }
                     self.dev.device().cmd_bind_index_buffer(cmd, buf, off, vk::IndexType::UINT16);
                     self.dev.device().cmd_draw_indexed(cmd, draw.count, 1, 0, vfirst as i32, 0);
                     replay_indexed = Some(draw.count);
@@ -5610,7 +5716,9 @@ impl DrawEngine {
                     replay_indexed = Some(tri_indices);
                 }
             } else {
-                let can_batch = nx <= 1 && !two_pass;
+                let can_batch = nx <= 1
+                    && !two_pass
+                    && (!self.batcher.is_sewing() || built.pipe_key.fill_mode == 0);
                 if !(can_batch
                     && self.batcher.try_join(&self.dev, cmd, topology, vfirst, draw.count))
                 {
@@ -5667,6 +5775,13 @@ impl DrawEngine {
                             self.dev.device().cmd_draw(cmd, draw.count, 1, vfirst, 0);
                         }
                     }
+                }
+            }
+            if use_restart && replay_indexed.is_some() {
+                if cap_vk13 {
+                    self.dev.device().cmd_set_primitive_restart_enable(cmd, false);
+                } else if let Some(eds2) = self.dev.ext_extended_dynamic_state2() {
+                    eds2.cmd_set_primitive_restart_enable(cmd, false);
                 }
             }
             self.verts_drawn += u64::from(draw.count);
@@ -7011,6 +7126,13 @@ impl DrawEngine {
             self.next_tex_slot += 1;
             return Some(s);
         }
+        // On-demand reap of completed retired texture slots when full.
+        if self.last_completed != 0 {
+            self.reap_slots(self.last_completed);
+            if let Some(s) = self.free_tex_slots.pop() {
+                return Some(s);
+            }
+        }
         None
     }
 
@@ -7486,6 +7608,8 @@ impl DrawEngine {
                 views: [i0.image_view, i1.image_view, i2.image_view],
                 layouts: [i0.image_layout, i1.image_layout, i2.image_layout],
             };
+            self.next_mirror_id = self.next_mirror_id.wrapping_add(1);
+            self.mirror_id[slot as usize] = self.next_mirror_id;
         }
         if !self.dev.caps().bindless || self.bindless_set == vk::DescriptorSet::null() {
             return;
@@ -7555,27 +7679,44 @@ impl DrawEngine {
         }
     }
 
+    /// Retires the current full non-bindless descriptor-set generation and
+    /// switches to a free generation, returning `false` while every other
+    /// generation is still awaiting GPU completion.
+    fn fx_next_gen(&mut self) -> bool {
+        for i in 0..self.fixed_frames.len() {
+            if i != self.fixed_gen
+                && self.fixed_frames[i].retire == 0
+                && self.fixed_frames[i].sets.is_empty()
+            {
+                self.fixed_frames[self.fixed_gen].retire = FRAMES_IN_FLIGHT as u32;
+                self.fixed_gen = i;
+                return true;
+            }
+        }
+        false
+    }
+
     fn alloc_fixed_set(
         &mut self,
         stage_slots: &[u32; 4],
         stage_smps: &[vk::Sampler; 4],
     ) -> vk::DescriptorSet {
         let mut imgs = [self.mirror[0]; 4];
+        let mut ids = [0u64; 4];
+        let max_idx = self.mirror.len() - 1;
         for s in 0..4 {
-            imgs[s] = self.mirror[(stage_slots[s] as usize).min(self.mirror.len() - 1)];
+            let slot = (stage_slots[s] as usize).min(max_idx);
+            imgs[s] = self.mirror[slot];
+            ids[s] = self.mirror_id[slot];
         }
-        let key = FixedKey { imgs, smps: *stage_smps };
-        let ff = &mut self.fixed_frames[self.dyn_slot];
-        if let Some(&set) = ff.sets.get(&key) {
+        let key = FixedKey { ids, smps: *stage_smps };
+        if let Some(&set) = self.fixed_frames[self.fixed_gen].sets.get(&key) {
             return set;
         }
-        let d = self.dev.device();
         let layouts = [self.builder.set0_layout];
         let set = loop {
+            let ff = &mut self.fixed_frames[self.fixed_gen];
             if ff.cur_pool == ff.pools.len() {
-                if ff.pools.len() >= FIXED_MAX_POOLS {
-                    return vk::DescriptorSet::null();
-                }
                 let sizes = [
                     vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -7589,20 +7730,32 @@ impl DrawEngine {
                 let pci = vk::DescriptorPoolCreateInfo::default()
                     .max_sets(FIXED_SETS_PER_POOL)
                     .pool_sizes(&sizes);
-                // SAFETY: Valid pool create info on `self.dev`.
-                let Ok(pool) = (unsafe { d.create_descriptor_pool(&pci, None) }) else {
-                    return vk::DescriptorSet::null();
+                let created = if ff.pools.len() < FIXED_MAX_POOLS {
+                    // SAFETY: Valid pool create info on `self.dev`.
+                    unsafe { self.dev.device().create_descriptor_pool(&pci, None) }.ok()
+                } else {
+                    None
                 };
-                ff.pools.push(pool);
+                if let Some(pool) = created {
+                    ff.pools.push(pool);
+                } else {
+                    let had_pools = !ff.pools.is_empty();
+                    if !had_pools || !self.fx_next_gen() {
+                        return vk::DescriptorSet::null();
+                    }
+                    continue;
+                }
             }
+            let pool =
+                self.fixed_frames[self.fixed_gen].pools[self.fixed_frames[self.fixed_gen].cur_pool];
             let ai = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(ff.pools[ff.cur_pool])
+                .descriptor_pool(pool)
                 .set_layouts(&layouts);
             // SAFETY: Valid pool and layout on `self.dev`.
-            match unsafe { d.allocate_descriptor_sets(&ai) } {
+            match unsafe { self.dev.device().allocate_descriptor_sets(&ai) } {
                 Ok(mut v) => break v.pop().unwrap_or(vk::DescriptorSet::null()),
                 Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
-                    ff.cur_pool += 1;
+                    self.fixed_frames[self.fixed_gen].cur_pool += 1;
                 }
                 Err(_) => return vk::DescriptorSet::null(),
             }
@@ -7610,6 +7763,7 @@ impl DrawEngine {
         if set == vk::DescriptorSet::null() {
             return set;
         }
+        let d = self.dev.device();
 
         let mut i2d = [vk::DescriptorImageInfo::default(); 4];
         let mut icube = [vk::DescriptorImageInfo::default(); 4];
@@ -7660,11 +7814,11 @@ impl DrawEngine {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&i3d),
         ];
-        // SAFETY: `set` belongs to the current completed frame slot.
+        // SAFETY: `set` belongs to the active generation and views are live.
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
         }
-        ff.sets.insert(key, set);
+        self.fixed_frames[self.fixed_gen].sets.insert(key, set);
         set
     }
 
@@ -8796,5 +8950,44 @@ void main() {
         assert_eq!(stage_color_sign(XFMT_A8R8G8B8, 0b1110), (0b1110, true));
         // R6G5B5 has no alpha channel, so requesting signed alpha must not flip bit 0.
         assert_eq!(stage_color_sign(XFMT_R6G5B5, 0b1111), (0b1110, true));
+    }
+
+    #[test]
+    fn build_rank_orders_fullscreen_passes_before_depth_laying_geometry() {
+        let fullscreen = HleCmdDraw { count: 4, ..Default::default() };
+        let big_mesh = HleCmdDraw { count: 2000, ..Default::default() };
+        let small_mesh = HleCmdDraw { count: 24, ..Default::default() };
+        assert!(build_rank(&fullscreen, false) < build_rank(&big_mesh, false));
+        assert!(build_rank(&big_mesh, false) < build_rank(&small_mesh, true));
+        assert!(build_rank(&small_mesh, true) < build_rank(&big_mesh, true));
+    }
+
+    #[test]
+    fn fixed_gen_keys_distinguish_rewritten_slots_and_retire_after_in_flight_frames() {
+        use ash::vk::Handle;
+        let k1 = FixedKey { ids: [1, 0, 0, 0], smps: [vk::Sampler::null(); 4] };
+        let k2 = FixedKey { ids: [2, 0, 0, 0], smps: [vk::Sampler::null(); 4] };
+        assert_ne!(k1, k2);
+
+        let mut gens: [FixedGen; FRAMES_IN_FLIGHT] = std::array::from_fn(|_| FixedGen::default());
+        gens[0].sets.insert(k1, vk::DescriptorSet::from_raw(77));
+        // Retire generation 0 after FRAMES_IN_FLIGHT new recordings.
+        gens[0].retire = FRAMES_IN_FLIGHT as u32;
+        for step in 0..FRAMES_IN_FLIGHT {
+            for g in &mut gens {
+                if g.retire > 0 {
+                    g.retire -= 1;
+                    if g.retire == 0 {
+                        g.sets.clear();
+                        g.cur_pool = 0;
+                    }
+                }
+            }
+            if step + 1 < FRAMES_IN_FLIGHT {
+                assert!(gens[0].sets.contains_key(&k1));
+            }
+        }
+        assert!(gens[0].sets.is_empty());
+        assert_eq!(gens[0].retire, 0);
     }
 }

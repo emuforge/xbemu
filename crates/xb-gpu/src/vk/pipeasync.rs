@@ -112,6 +112,7 @@ pub type PipeDestroyFn = Arc<dyn Fn(vk::Pipeline) + Send + Sync>;
 struct QueuedJob {
     job: PipeJob,
     run: u32,
+    rank: u32,
 }
 
 struct QueueState {
@@ -305,11 +306,20 @@ impl PipeAsync {
         self.shared.inflight.load(Ordering::Acquire)
     }
 
-    /// Queues a pipeline build on the background worker pool.
+    /// Queues a pipeline build on the background worker pool at default rank.
     ///
     /// Lazily spawns [`PIPE_WORKERS`] joinable worker threads on the first
     /// call. Returns `false` if the queue is full or the pool is shutting down.
     pub fn queue(&mut self, job: PipeJob) -> bool {
+        self.queue_ranked(job, 0)
+    }
+
+    /// Queues a pipeline build on the background worker pool ordered behind
+    /// pending jobs with `<= rank` (lowest rank builds first).
+    ///
+    /// Lazily spawns [`PIPE_WORKERS`] joinable worker threads on the first
+    /// call. Returns `false` if the queue is full or the pool is shutting down.
+    pub fn queue_ranked(&mut self, job: PipeJob, rank: u32) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -324,10 +334,31 @@ impl PipeAsync {
             return false;
         }
         let run = st.run;
-        st.pending.push_back(QueuedJob { job, run });
+        let qj = QueuedJob { job, run, rank };
+        let mut at = st.pending.len();
+        while at > 0 && st.pending[at - 1].rank > rank {
+            at -= 1;
+        }
+        st.pending.insert(at, qj);
         self.shared.inflight.fetch_add(1, Ordering::AcqRel);
         self.shared.cv.notify_one();
         true
+    }
+
+    /// Promotes the queued build for `hash` (if still waiting in the pending
+    /// queue) to rank `0` at the head of the queue so the next idle worker
+    /// takes it immediately.
+    pub fn hurry(&self, hash: u64) {
+        let mut st = match self.shared.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(pos) = st.pending.iter().position(|q| q.job.hash == hash)
+            && let Some(mut item) = st.pending.remove(pos)
+        {
+            item.rank = 0;
+            st.pending.push_front(item);
+        }
     }
 
     /// Pops one completed background pipeline build if ready.
@@ -502,7 +533,7 @@ fn worker_loop(shared: &Shared, builder: &PipeBuildFn) {
             }
         };
 
-        let Some(QueuedJob { job, run }) = job else {
+        let Some(QueuedJob { job, run, .. }) = job else {
             continue;
         };
         let (result, pipeline) = builder(&job.key_bytes, &job.vsh_tokens, false);
@@ -650,6 +681,66 @@ mod tests {
         assert_eq!(*destroyed.lock().unwrap(), vec![42]);
         assert!(pa.drain_done().is_empty());
 
+        pa.shutdown();
+    }
+
+    #[test]
+    fn queue_ranked_orders_lowest_rank_first_and_hurry_promotes_to_front() {
+        let hold = Arc::new(AtomicBool::new(true));
+        let h_cb = Arc::clone(&hold);
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let o_cb = Arc::clone(&order);
+
+        let builder: PipeBuildFn = Arc::new(move |key, _tok, _cache_only| {
+            let id = u64::from(key[0]);
+            o_cb.lock().unwrap().push(id);
+            (PipeBuildResult::Ok, vk::Pipeline::from_raw(id))
+        });
+
+        let mut pa = PipeAsync::new(PipeOptions::from_mode(PipeMode::Async, false), true, builder);
+        pa.set_yield(Some(Arc::new(move || h_cb.load(Ordering::Acquire))));
+
+        // Queue jobs out of rank order while workers yield.
+        assert!(pa.queue_ranked(
+            PipeJob { hash: 100, key_bytes: vec![1], vsh_hash: 0, vsh_tokens: Vec::new() },
+            500,
+        ));
+        assert!(pa.queue_ranked(
+            PipeJob { hash: 200, key_bytes: vec![2], vsh_hash: 0, vsh_tokens: Vec::new() },
+            10,
+        ));
+        assert!(pa.queue_ranked(
+            PipeJob { hash: 300, key_bytes: vec![3], vsh_hash: 0, vsh_tokens: Vec::new() },
+            10,
+        ));
+        assert!(pa.queue_ranked(
+            PipeJob { hash: 400, key_bytes: vec![4], vsh_hash: 0, vsh_tokens: Vec::new() },
+            900,
+        ));
+
+        // Promote hash 400 (rank 900) to the very front.
+        pa.hurry(400);
+
+        {
+            let st = pa.shared.mu.lock().unwrap();
+            let hashes: Vec<u64> = st.pending.iter().map(|q| q.job.hash).collect();
+            assert_eq!(hashes, vec![400, 200, 300, 100]);
+            assert_eq!(st.pending[0].rank, 0);
+        }
+
+        // Release workers and confirm all 4 complete cleanly.
+        hold.store(false, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut taken = 0usize;
+        while taken < 4 {
+            if pa.take_done().is_some() {
+                taken += 1;
+            } else {
+                assert!(std::time::Instant::now() < deadline, "ranked workers timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(order.lock().unwrap().len(), 4);
         pa.shutdown();
     }
 }

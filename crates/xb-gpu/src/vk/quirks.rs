@@ -950,4 +950,26 @@ mod tests {
         assert!(!opts.push_ssbo);
         assert!(!opts.fixed_slots);
     }
+
+    #[test]
+    fn desktop_nvidia_amd_intel_disable_present_cpu_wait() {
+        let nv = make_props(0x10DE, 1, "NVIDIA GeForce RTX 4080");
+        let q_nv = detect_quirks(&nv, &make_drv(vk::DriverId::NVIDIA_PROPRIETARY, "560.0"));
+        let amd = make_props(0x1002, 1, "AMD Radeon 890M");
+        let q_radv = detect_quirks(&amd, &make_drv(vk::DriverId::MESA_RADV, "Mesa"));
+        let q_amd = detect_quirks(&amd, &make_drv(vk::DriverId::AMD_PROPRIETARY, "26.10"));
+        let intel = make_props(0x8086, 1, "Intel UHD Graphics");
+        let q_anv = detect_quirks(&intel, &make_drv(vk::DriverId::INTEL_OPEN_SOURCE_MESA, "Mesa"));
+        let q_intel = detect_quirks(&intel, &make_drv(vk::DriverId::INTEL_PROPRIETARY_WINDOWS, ""));
+        if !cfg!(target_os = "android") {
+            assert!(!q_nv.contains(GpuQuirks::PRESENT_CPU_WAIT));
+            assert!(!q_radv.contains(GpuQuirks::PRESENT_CPU_WAIT));
+            assert!(!q_amd.contains(GpuQuirks::PRESENT_CPU_WAIT));
+            assert!(!q_anv.contains(GpuQuirks::PRESENT_CPU_WAIT));
+            assert!(!q_intel.contains(GpuQuirks::PRESENT_CPU_WAIT));
+        }
+        let apple = make_props(0x106B, 1, "Apple M2");
+        let q_mvk = detect_quirks(&apple, &make_drv(vk::DriverId::MOLTENVK, "MoltenVK"));
+        assert!(q_mvk.contains(GpuQuirks::PRESENT_CPU_WAIT));
+    }
 }

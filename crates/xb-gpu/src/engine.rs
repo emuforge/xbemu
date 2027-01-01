@@ -640,6 +640,7 @@ impl PbDrawBack for EngineDrawBack<'_> {
                 render_scale,
                 anisotropy,
                 is_intel_host_ram: false,
+                restart_ok: c.eds2,
             }
         })
         .unwrap_or_else(|| PbDrawCaps {
@@ -909,6 +910,19 @@ impl PbModeHost for EngineModeHost {
         let bh = self.engine.barrier_host();
         self.engine.barrier.report_reset(&bh);
     }
+
+    fn barrier_set_synced(&self, on: bool) {
+        self.engine.barrier.set_synced(on);
+    }
+
+    fn pbd_rewritten(&self) -> u32 {
+        self.engine
+            .pb_draw_shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |s| s.rewritten())
+    }
 }
 
 /// [`PbDrawOps`] implementation owned by the `hle-pb` decode thread, wrapping
@@ -1094,6 +1108,38 @@ impl PbDrawOps for EngineDrawOps {
 
     fn run_break(&mut self) {
         let _ = self.with_io(|pbd, io| pbd.run_break(io));
+    }
+
+    fn same(&self, m: u32, v: u32, cload: &mut u32) -> bool {
+        self.pbd.same(m, v, cload)
+    }
+
+    fn join_active(&self) -> bool {
+        self.pbd.join_active()
+    }
+
+    fn join_to(&self) -> u32 {
+        self.pbd.join_to()
+    }
+
+    fn cload(&self) -> u32 {
+        self.pbd.cload()
+    }
+
+    fn in_draw(&self) -> bool {
+        self.pbd.in_draw()
+    }
+
+    fn set_next_begin(&mut self, next_prim: u32, to_get: u32) {
+        self.pbd.set_next_begin(next_prim, to_get);
+    }
+
+    fn join_check(&mut self, m: u32, v: u32, kelvin: bool) {
+        let _ = self.with_io(|pbd, io| pbd.join_check(m, v, kelvin, io));
+    }
+
+    fn join_flush(&mut self) {
+        let _ = self.with_io(|pbd, io| pbd.join_flush(io));
     }
 
     fn keep_stalled(&mut self) {

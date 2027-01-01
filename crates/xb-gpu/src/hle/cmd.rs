@@ -756,6 +756,10 @@ pub struct HleCmdDraw {
     /// Guest address of the draw's vertex positions (`0` = inline/unknown) so
     /// multi-pass draws over the same mesh can be correlated.
     pub mesh: u32,
+    /// Nonzero when the 16-bit index buffer separates joined triangle strips
+    /// with `0xFFFF` primitive-restart indices (requires dynamic primitive
+    /// restart).
+    pub restart: u32,
 }
 
 impl Default for HleCmdDraw {
@@ -801,6 +805,7 @@ impl Default for HleCmdDraw {
             psize: 0,
             rt_xa: 0,
             mesh: 0,
+            restart: 0,
         }
     }
 }

@@ -1372,8 +1372,26 @@ impl RenderWorker {
 
     fn flush_idle(&mut self) {
         self.close_pass();
-        let slot = self.cur_slot;
         let d = self.shared.dev.device();
+        if !self.shared.timeline.is_fence_fallback() && !self.shared.dev.is_lost() {
+            // Submit any open recording and signal a fresh timeline value under
+            // the queue lock, then wait on the timeline semaphore outside the
+            // queue lock so the presenter thread is never blocked.
+            let val = self.submit_current(0);
+            while !self.shared.dev.is_lost() && !self.shared.timeline.is_lost() {
+                match self.shared.timeline.wait(Some(&self.shared.dev), val, 100_000_000) {
+                    Ok(true) | Err(_) => break,
+                    Ok(false) => {}
+                }
+            }
+            let completed = self.shared.timeline.completed().max(val);
+            self.surf_pool.stamp_parked(completed);
+            self.vis_stamp(completed);
+            self.draw_engine.stamp_retired_slots(completed);
+            self.retire.stamp_parked(completed);
+            return;
+        }
+        let slot = self.cur_slot;
         if self.frames[slot].recording {
             let cb = self.frames[slot].cb;
             // SAFETY: `cb` is recording outside an active render pass.
@@ -1429,10 +1447,15 @@ impl RenderWorker {
 
         self.vis_reap(completed);
 
+        let now_ns = self.now_ns() as i64;
         // SAFETY: All resources retired at `<= completed` are no longer in use
         // by the GPU.
         unsafe {
-            self.surf_pool.reap(&self.shared.dev, completed);
+            if self.draw_engine.tex_slots_low() {
+                self.surf_pool.reap(&self.shared.dev, completed);
+            } else {
+                self.surf_pool.reap_gradual(&self.shared.dev, completed, now_ns);
+            }
             let _ = self.retire.reap(completed, self.shared.dev.device());
         }
         self.draw_engine.reap_slots(completed);
@@ -2774,7 +2797,7 @@ impl RenderWorker {
         self.stats.swaps += 1;
         self.close_pass();
         self.poll_completions();
-        self.shared.pcache.save(&self.shared.dev, false);
+        self.shared.pcache.save_async(&self.shared.dev, false);
 
         let now = self.now_ns();
         if self.last_swap_written_ns != 0
@@ -3761,7 +3784,8 @@ impl RenderWorker {
                 }
             }
         }
-        self.shared.pcache.save(&self.shared.dev, true);
+        self.shared.pcache.save_async(&self.shared.dev, true);
+        let _ = self.shared.pcache.wait_writes(std::time::Duration::from_secs(5));
 
         // SAFETY: Device is idle and worker threads have exited.
         unsafe {
@@ -4301,7 +4325,8 @@ impl VkBack {
 
     /// Flushes `VkPipelineCache` and SPIR-V packs to disk immediately.
     pub fn save_caches(&self) {
-        self.pcache.save(&self.dev, true);
+        self.pcache.save_async(&self.dev, true);
+        let _ = self.pcache.wait_writes(std::time::Duration::from_secs(5));
     }
 
     /// Updates the live internal resolution scale (`1..=8`, clamped).

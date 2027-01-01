@@ -110,6 +110,12 @@ pub trait PbSink {
     #[inline]
     fn at_get(&mut self, _get: u32) {}
 
+    /// Optional hook called with full packet state (`get`, `left`, `subch`,
+    /// `noninc`, `method`) immediately before dispatching a chunk of data words
+    /// so sinks can peek ahead in the push buffer.
+    #[inline]
+    fn at_chunk(&mut self, _get: u32, _left: u32, _subch: u8, _noninc: bool, _method: u32) {}
+
     /// Optional hook called immediately before a `CALL` or `RETURN` checks
     /// subroutine state, allowing the sink to sync guest writes to
     /// `DMA_SUBROUTINE`.
@@ -334,6 +340,7 @@ impl Pusher {
                     (0, n_sz)
                 };
                 sink.at_get(self.get);
+                sink.at_chunk(self.get, self.left, self.subch, self.noninc, self.method);
                 let (step, invalidate) =
                     self.dispatch_words(&buf[slice_off..slice_off + slice_len], sink);
                 if invalidate {

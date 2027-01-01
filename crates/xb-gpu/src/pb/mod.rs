@@ -12,4 +12,5 @@ pub mod pbmode;
 pub mod pbres;
 pub mod pbstate;
 pub mod pusher;
+pub mod strips;
 pub mod vimm;

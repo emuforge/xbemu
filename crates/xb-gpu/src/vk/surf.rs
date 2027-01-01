@@ -25,7 +25,7 @@ use crate::tex::{
 use crate::vk::compat::CompatRender;
 use crate::vk::dev::VkDevice;
 use crate::vk::quirks::{GpuCaps, GpuQuirks, any_read_access, any_write_access};
-use crate::vk::retire::{RETIRE_PARKED, RetireQueue, RetiredResource};
+use crate::vk::retire::{RETIRE_PARKED, ReapBucket, RetireQueue, RetiredResource};
 
 /// Maximum side length of small swizzled render-to-texture targets kept at 1x
 /// guest resolution.
@@ -874,6 +874,7 @@ pub struct SurfPool {
     parked_surfs: Vec<VkSurf>,
     texs: FastHashMap<u32, VkTex>,
     parked_texs: Vec<VkTex>,
+    tex_reap_bucket: ReapBucket,
     down_scratch: Vec<DownScratch>,
     down_tick: u32,
     rec_gen: u32,
@@ -903,6 +904,7 @@ impl SurfPool {
             parked_surfs: Vec::new(),
             texs: FastHashMap::default(),
             parked_texs: Vec::new(),
+            tex_reap_bucket: ReapBucket::new(),
             down_scratch: Vec::with_capacity(MAX_DOWN_SCRATCH),
             down_tick: 0,
             rec_gen: 0,
@@ -2849,13 +2851,92 @@ impl SurfPool {
         }
     }
 
-    /// Destroys all parked surfaces and textures whose timeline value is
-    /// `<= completed`.
+    /// Returns `true` when completed retired textures remain from the last
+    /// budgeted reap pass and should continue draining on subsequent ticks.
+    #[inline]
+    #[must_use]
+    pub const fn tex_due(&self) -> bool {
+        self.tex_reap_bucket.has_due()
+    }
+
+    /// Destroys all parked surfaces whose timeline value is `<= completed`,
+    /// and destroys all parked textures whose timeline value is `<= completed`.
     ///
     /// # Safety
     ///
     /// All GPU submissions up through `completed` must have finished.
     pub unsafe fn reap(&mut self, dev: &VkDevice, completed: u64) {
+        // SAFETY: Caller guarantees GPU submissions through `completed` finished.
+        unsafe {
+            self.reap_surfs(dev, completed);
+            self.reap_tex_all(dev, completed);
+        }
+    }
+
+    /// Destroys all completed parked surfaces and gradually drains completed
+    /// parked textures under the token-bucket budget so mass texture evictions
+    /// do not stall the render thread.
+    ///
+    /// # Safety
+    ///
+    /// All GPU submissions up through `completed` must have finished.
+    pub unsafe fn reap_gradual(&mut self, dev: &VkDevice, completed: u64, now_ns: i64) {
+        // SAFETY: Caller guarantees GPU submissions through `completed` finished.
+        unsafe {
+            self.reap_surfs(dev, completed);
+        }
+        let max = self.tex_reap_bucket.begin_step(now_ns);
+        let t0 = std::time::Instant::now();
+        let mut keep = Vec::with_capacity(self.parked_texs.len());
+        let mut freed = 0usize;
+        let mut left = 0usize;
+        for t in self.parked_texs.drain(..) {
+            let due = t.destroy_after != RETIRE_PARKED && t.destroy_after <= completed;
+            if due && freed < max {
+                // SAFETY: GPU work through `completed` has finished.
+                unsafe {
+                    destroy_tex_now(dev, &t);
+                }
+                freed += 1;
+            } else {
+                if due {
+                    left += 1;
+                }
+                keep.push(t);
+            }
+        }
+        self.parked_texs = keep;
+        let spent_ns = i64::try_from(t0.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        self.tex_reap_bucket.end_step(freed, spent_ns, left);
+    }
+
+    /// Destroys every completed parked texture immediately (used on demand
+    /// when texture slots run low or on flush/teardown).
+    ///
+    /// # Safety
+    ///
+    /// All GPU submissions up through `completed` must have finished.
+    pub unsafe fn reap_tex_all(&mut self, dev: &VkDevice, completed: u64) {
+        let mut j = 0;
+        while j < self.parked_texs.len() {
+            let due = self.parked_texs[j].destroy_after != RETIRE_PARKED
+                && self.parked_texs[j].destroy_after <= completed;
+            if due {
+                let t = self.parked_texs.swap_remove(j);
+                // SAFETY: GPU work through `completed` has finished.
+                unsafe {
+                    destroy_tex_now(dev, &t);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        self.tex_reap_bucket.clear_due();
+    }
+
+    /// # Safety
+    /// All GPU submissions up through `completed` must have finished.
+    unsafe fn reap_surfs(&mut self, dev: &VkDevice, completed: u64) {
         let mut i = 0;
         while i < self.parked_surfs.len() {
             let due = self.parked_surfs[i].destroy_after != RETIRE_PARKED
@@ -2883,20 +2964,6 @@ impl SurfPool {
                 }
             } else {
                 i += 1;
-            }
-        }
-        let mut j = 0;
-        while j < self.parked_texs.len() {
-            let due = self.parked_texs[j].destroy_after != RETIRE_PARKED
-                && self.parked_texs[j].destroy_after <= completed;
-            if due {
-                let t = self.parked_texs.swap_remove(j);
-                // SAFETY: GPU work through `completed` has finished.
-                unsafe {
-                    destroy_tex_now(dev, &t);
-                }
-            } else {
-                j += 1;
             }
         }
     }

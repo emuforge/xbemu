@@ -46,6 +46,7 @@ use crate::pb::pbres::{
     prim_converted_with_fans, prim_count_with_fans, prim_indices_with_fans,
     prim_topology_with_fans, tex_bytes_hdr, zread_map,
 };
+use crate::pb::strips::{STRIP_SEP, is_strip_kind, strips_make, strips_room, strips_sew};
 use crate::pb::vimm::{
     VIMM_ATTRS, is_vertex_data_method, vimm_element, vimm_element_bytes, vimm_method, vimm_span,
 };
@@ -73,7 +74,7 @@ use crate::tex::{
     xfmt_alpha,
 };
 use crate::vsh_cpu::{
-    CONTEXT_REG_COUNT, ExecutionState, OutputRegister, Program, RegisterType, execute,
+    CONTEXT_REG_COUNT, ExecutionState, Opcode, OutputRegister, Program, RegisterType, execute,
     execute_track_context_writes, parse_program,
 };
 
@@ -106,6 +107,8 @@ const MAX_INDICES: usize = 1 << 20;
 const MAX_INLINE: usize = 1 << 20;
 const FOGC_SLOTS: usize = 6;
 const FOGC_VERTS: usize = 6;
+const FOGC_PROGS: usize = 256;
+const MIX_MAX: usize = 384;
 
 const VB_BLOCKS: usize = 4096; // 256 MiB / 64 KiB
 const VB_BLOCK_SHIFT: u32 = 16;
@@ -145,6 +148,9 @@ pub struct PbDrawCaps {
     pub anisotropy: u8,
     /// Host RAM is coherent/fast enough on Intel integrated graphics.
     pub is_intel_host_ram: bool,
+    /// Dynamic primitive restart (`extendedDynamicState2`) is supported; when
+    /// `false`, joined strips are sewn with degenerate bridge triangles.
+    pub restart_ok: bool,
 }
 
 impl Default for PbDrawCaps {
@@ -158,6 +164,7 @@ impl Default for PbDrawCaps {
             render_scale: 1,
             anisotropy: 0,
             is_intel_host_ram: false,
+            restart_ok: true,
         }
     }
 }
@@ -658,6 +665,7 @@ pub struct PbDrawShared {
     frames_taken: AtomicU32,
     frames_swapped: AtomicU32,
     fogc_idle: AtomicBool,
+    rewritten: AtomicU32,
 
     keep_pending: AtomicBool,
     keep_mu: Mutex<KeepRequest>,
@@ -729,6 +737,7 @@ impl PbDrawShared {
             frames_taken: AtomicU32::new(0),
             frames_swapped: AtomicU32::new(0),
             fogc_idle: AtomicBool::new(false),
+            rewritten: AtomicU32::new(0),
             keep_pending: AtomicBool::new(false),
             keep_mu: Mutex::new(KeepRequest::default()),
             keep_cv: Condvar::new(),
@@ -812,6 +821,14 @@ impl PbDrawShared {
     /// the next draw.
     pub fn idle_seen(&self) {
         self.fogc_idle.store(true, Ordering::Release);
+    }
+
+    /// Returns the cumulative count of vertex-buffer ranges whose bytes
+    /// changed between two draws in the same frame (used by `push_sync`).
+    #[inline]
+    #[must_use]
+    pub fn rewritten(&self) -> u32 {
+        self.rewritten.load(Ordering::Relaxed)
     }
 
     /// Records that the guest CPU wrote `PCRTC_START` to `pa` (used to detect
@@ -1386,51 +1403,362 @@ struct DrawRun {
     phi: [u32; HLE_DRAW_MAX_BIND],
 }
 
+/// Sliced vertex program keeping only the instructions needed to compute `oFog`.
+#[derive(Clone, Debug)]
+struct SlicedFogProg {
+    fog_prog: Program,
+    /// Output component of `oFog` read by hardware (`3` W, `2` Z, `1` Y, `0` X).
+    comp: usize,
+    /// `true` when the slice reads only statically indexed constants and never
+    /// writes context registers or uses `a0` relative addressing.
+    plain: bool,
+    /// Bitmask of vertex input attributes `v0..v15` read by the slice.
+    in_mask: u32,
+    /// Static constant slot indices read when `plain` is `true`.
+    const_indices: Vec<u8>,
+}
+
+/// Extracts the minimal backward slice of `prog` needed to compute `oFog`,
+/// returning `None` if `prog` never writes `oFog`.
+fn fogc_slice(prog: &Program) -> Option<SlicedFogProg> {
+    let mut kept = Vec::with_capacity(prog.steps.len());
+    let mut live = [0u8; 13]; // R0..R11, oPos as R12: writemask bits (x=8, y=4, z=2, w=1)
+    let mut fog = true;
+    let mut comp = 0usize;
+    let mut a0 = false;
+    let mut consts = false;
+    let mut plain = true;
+    let mut wrote = false;
+    let mut in_mask = 0u32;
+    let mut row = [false; CONTEXT_REG_COUNT];
+
+    for step in prog.steps.iter().rev() {
+        let mut st = *step;
+        let mut need = [false; 2];
+        // ILU lands last, so check ILU (index 0) before MAC (index 1).
+        for (h, need_h) in need.iter_mut().enumerate() {
+            let op = if h == 0 { &st.ilu } else { &st.mac };
+            if op.opcode == Opcode::Nop {
+                continue;
+            }
+            for o in &op.outputs {
+                let m = o.writemask.bits();
+                if m == 0 {
+                    continue;
+                }
+                if o.reg_type == RegisterType::Output
+                    && o.index == OutputRegister::FogCoord.index() as u32
+                    && fog
+                {
+                    comp = if o.writemask.has_w() {
+                        3
+                    } else if o.writemask.has_z() {
+                        2
+                    } else if o.writemask.has_y() {
+                        1
+                    } else {
+                        0
+                    };
+                    fog = false;
+                    *need_h = true;
+                } else if (o.reg_type == RegisterType::Temporary && o.index < 12)
+                    || (o.reg_type == RegisterType::Output
+                        && o.index == OutputRegister::Pos.index() as u32)
+                {
+                    let li = if o.reg_type == RegisterType::Output { 12 } else { o.index as usize };
+                    *need_h |= (live[li] & m) != 0;
+                    live[li] &= !m;
+                } else if o.reg_type == RegisterType::Address {
+                    *need_h |= a0;
+                    a0 = false;
+                } else if o.reg_type == RegisterType::Context && consts {
+                    *need_h = true;
+                    wrote = true;
+                }
+            }
+        }
+        for (h, &need_h) in need.iter().enumerate() {
+            let op = if h == 0 { &mut st.ilu } else { &mut st.mac };
+            if !need_h {
+                op.opcode = Opcode::Nop;
+                continue;
+            }
+            let max_in = if h == 1 { 3 } else { 1 };
+            for inp in op.inputs.iter().take(max_in) {
+                match inp.reg_type {
+                    RegisterType::None => break,
+                    RegisterType::Temporary if inp.index < 13 => {
+                        for sw in inp.swizzle {
+                            live[inp.index as usize] |= 8u8 >> sw.index();
+                        }
+                    }
+                    RegisterType::Input => {
+                        in_mask |= 1u32 << (inp.index & 15);
+                    }
+                    RegisterType::Context => {
+                        consts = true;
+                        a0 |= inp.is_relative;
+                        plain &= !inp.is_relative && (inp.index as usize) < CONTEXT_REG_COUNT;
+                        row[(inp.index as usize) % CONTEXT_REG_COUNT] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if need[0] || need[1] {
+            st.is_final = false;
+            kept.push(st);
+        }
+    }
+
+    if fog || kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    if let Some(last) = kept.last_mut() {
+        last.is_final = true;
+    }
+    let plain = plain && !wrote;
+    let mut const_indices = Vec::new();
+    if plain {
+        for (c, &used) in row.iter().enumerate() {
+            if used {
+                const_indices.push(c as u8);
+            }
+        }
+    }
+    Some(SlicedFogProg { fog_prog: Program { steps: kept }, comp, plain, in_mask, const_indices })
+}
+
+#[derive(Clone, Debug)]
+struct FogPlace {
+    fog: f32,
+    prog: Option<usize>,
+    snap: usize,
+    input: [[f32; 4]; VIMM_ATTRS],
+}
+
+impl Default for FogPlace {
+    fn default() -> Self {
+        Self { fog: f32::NAN, prog: None, snap: 0, input: [[0.0; 4]; VIMM_ATTRS] }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FogProgSlot {
+    hash: u64,
+    ok: bool,
+    writes: bool,
+    sliced: Option<SlicedFogProg>,
+}
+
 #[derive(Clone, Debug)]
 struct FogCarry {
     on: bool,
-    slots: [f32; FOGC_SLOTS],
+    place: [FogPlace; FOGC_SLOTS],
     next: usize,
-    /// Pending last 6 vertices from a program that wrote `oFog` (lazy CPU eval).
-    dirty: bool,
-    prog_slots: [[u32; 4]; VSH_MAX_SLOTS],
-    prog_len: usize,
-    consts: [[f32; 4]; VSH_CONSTANTS],
-    verts: [[[f32; 4]; VIMM_ATTRS]; FOGC_VERTS],
-    nverts: usize,
-    vbase: usize,
-    /// Cached parsed VSH program to avoid re-parsing on every draw.
-    cached_hash: u64,
-    cached_prog: Option<Program>,
+    progs: Vec<FogProgSlot>,
+    snap: Box<[[[f32; 4]; CONTEXT_REG_COUNT]; FOGC_SLOTS + 1]>,
 }
 
 impl Default for FogCarry {
     fn default() -> Self {
         Self {
             on: false,
-            slots: [f32::NAN; FOGC_SLOTS],
+            place: std::array::from_fn(|_| FogPlace::default()),
             next: 0,
-            dirty: false,
-            prog_slots: [[0; 4]; VSH_MAX_SLOTS],
-            prog_len: 0,
-            consts: [[0.0; 4]; VSH_CONSTANTS],
-            verts: [[[0.0; 4]; VIMM_ATTRS]; FOGC_VERTS],
-            nverts: 0,
-            vbase: 0,
-            cached_hash: 0,
-            cached_prog: None,
+            progs: vec![FogProgSlot::default(); FOGC_PROGS],
+            snap: Box::new([[[0.0; 4]; CONTEXT_REG_COUNT]; FOGC_SLOTS + 1]),
         }
     }
 }
 
 impl FogCarry {
-    fn parse_cached(&mut self, slots: &[[u32; 4]]) -> Option<&Program> {
-        let hash = hash_slots(slots);
-        if self.cached_hash != hash || self.cached_prog.is_none() {
-            self.cached_hash = hash;
-            self.cached_prog = parse_program(slots).ok();
+    fn reset_places(&mut self) {
+        for p in &mut self.place {
+            p.fog = f32::NAN;
+            p.prog = None;
         }
-        self.cached_prog.as_ref()
+    }
+
+    /// Evaluates deferred vertex `l` using its sliced fog program and stores
+    /// the resulting fog coordinate into `place[l].fog`.
+    fn run_slot(&mut self, l: usize) {
+        let Some(prog_idx) = self.place[l].prog else {
+            return;
+        };
+        if let Some(sliced) = self.progs[prog_idx].sliced.as_ref() {
+            let mut st = ExecutionState::with_context(self.snap[self.place[l].snap]);
+            st.input_regs = self.place[l].input;
+            st.output_regs = [[0.0, 0.0, 0.0, 1.0]; crate::vsh_cpu::OUTPUT_REG_COUNT];
+            st.temp_regs = [[0.0; 4]; crate::vsh_cpu::TEMP_REG_COUNT];
+            st.address_reg = [0.0; 4];
+            execute(&mut st, &sliced.fog_prog);
+            self.place[l].fog = st.output_regs[OutputRegister::FogCoord.index()][sliced.comp];
+        }
+        self.place[l].prog = None;
+    }
+
+    /// Looks up or parses+slices the vertex program identified by `hash` into
+    /// the 256-slot program cache.
+    fn prog_slot(&mut self, hash: u64, slots: &[[u32; 4]]) -> usize {
+        let i = ((hash ^ (hash >> 29)) as usize) % FOGC_PROGS;
+        if hash != 0 && self.progs[i].hash == hash {
+            return i;
+        }
+        if self.on {
+            for l in 0..FOGC_SLOTS {
+                if self.place[l].prog == Some(i) {
+                    self.run_slot(l);
+                }
+            }
+        }
+        let parsed = if slots.is_empty() { None } else { parse_program(slots).ok() };
+        let ok = parsed.is_some();
+        let sliced = parsed.as_ref().and_then(fogc_slice);
+        let writes = sliced.is_some();
+        self.progs[i] = FogProgSlot { hash, ok, writes, sliced };
+        i
+    }
+
+    /// Allocates a constant snapshot slot (`0..=6`) unused by any pending
+    /// deferred place that will survive `overwrite_mask`.
+    fn alloc_snap(&self, overwrite_mask: u8) -> usize {
+        let mut used = 0u8;
+        for (l, p) in self.place.iter().enumerate() {
+            if p.prog.is_some() && (overwrite_mask & (1u8 << l)) == 0 {
+                used |= 1u8 << p.snap;
+            }
+        }
+        for s in 0..=FOGC_SLOTS {
+            if (used & (1u8 << s)) == 0 {
+                return s;
+            }
+        }
+        0
+    }
+}
+
+/// Scratch tables for sparse vertex gathering (`gather_named`) when a few
+/// indices reference a wide vertex span.
+struct GatherScratch {
+    epoch: u32,
+    stamp: Box<[u32]>,
+    vert: Box<[u32]>,
+    place: Box<[u16]>,
+}
+
+impl GatherScratch {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            epoch: 0,
+            stamp: vec![0u32; 0x10000].into_boxed_slice(),
+            vert: vec![0u32; 0x10000].into_boxed_slice(),
+            place: vec![0u16; 0x10000].into_boxed_slice(),
+        })
+    }
+}
+
+/// Gathers unique vertex offsets referenced by `idx` (rebased by `lo`) in
+/// first-seen order, filling `s.vert[..nu]` and `s.place[v - lo]` and
+/// returning the unique vertex count `nu`.
+fn gather_named(idx: &[u32], lo: u32, s: &mut GatherScratch) -> usize {
+    s.epoch = s.epoch.wrapping_add(1);
+    if s.epoch == 0 {
+        s.stamp.fill(0);
+        s.epoch = 1;
+    }
+    let epoch = s.epoch;
+    let mut nu = 0usize;
+    for &raw in idx {
+        let v = (raw - lo) as usize;
+        if s.stamp[v] != epoch {
+            s.stamp[v] = epoch;
+            s.place[v] = nu as u16;
+            s.vert[nu] = v as u32;
+            nu += 1;
+        }
+    }
+    nu
+}
+
+/// Fast 8-sample hash across a vertex-buffer copy used to detect titles that
+/// rewrite vertex data in place between draws of the same frame (`push_sync`).
+fn some_bytes(src: &[u8]) -> u64 {
+    let len = src.len();
+    if len < 8 {
+        return 0;
+    }
+    let span = len - 8;
+    let mut h = 0u64;
+    for k in 0..8usize {
+        let off = (span * k) / 7;
+        let w = u64::from_le_bytes([
+            src[off],
+            src[off + 1],
+            src[off + 2],
+            src[off + 3],
+            src[off + 4],
+            src[off + 5],
+            src[off + 6],
+            src[off + 7],
+        ]);
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+    }
+    h
+}
+
+/// Cached per-run eligibility state for mixed-primitive indexed strip joining.
+#[derive(Clone, Copy, Debug, Default)]
+struct MixState {
+    known: bool,
+    ok: bool,
+    own: bool,
+    dph: bool,
+    target: bool,
+    row: [f32; 4],
+    pos_fmt: u32,
+    pos_nb: u32,
+    pos_base: u64,
+}
+
+/// State for joining consecutive indexed triangle/strip/quad/fan draws into a
+/// single primitive-restart or sewn triangle-strip draw.
+#[derive(Clone, Copy, Debug, Default)]
+struct IdxJoinState {
+    on: bool,
+    to: u32,
+    pending: bool,
+    mix: bool,
+    count: u32,
+    end: usize,
+    start: usize,
+    lo: u32,
+    hi: u32,
+    next: u32,
+    seen: usize,
+    /// Optional lookahead `(next_prim, to_get)` provided by `PbMode` right
+    /// before `SET_BEGIN_END(0)`.
+    hint: Option<(u32, u32)>,
+    mix_st: MixState,
+}
+
+impl IdxJoinState {
+    fn reset(&mut self) {
+        self.on = false;
+        self.to = 0;
+        self.pending = false;
+        self.mix = false;
+        self.count = 0;
+        self.end = 0;
+        self.start = 0;
+        self.lo = 0;
+        self.hi = 0;
+        self.next = 0;
+        self.seen = 0;
+        self.hint = None;
+        self.mix_st.known = false;
     }
 }
 
@@ -1473,6 +1801,8 @@ struct RecopiedEntry {
     pa: u32,
     len: u32,
     swap: u64,
+    was: u64,
+    again: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1604,6 +1934,8 @@ pub struct PbDraw {
     idx: Vec<u32>,
     idx16: Vec<u16>,
     raw16: Vec<u16>,
+    gather: Option<Box<GatherScratch>>,
+    join: IdxJoinState,
     carry: CarryState,
     run: DrawRun,
     fogc: FogCarry,
@@ -2245,6 +2577,8 @@ impl PbDraw {
             idx: Vec::new(),
             idx16: Vec::new(),
             raw16: Vec::new(),
+            gather: None,
+            join: IdxJoinState::default(),
             carry: CarryState::default(),
             run: DrawRun::default(),
             fogc: FogCarry::default(),
@@ -2317,6 +2651,7 @@ impl PbDraw {
         if !self.shared.is_on() {
             return;
         }
+        self.join_flush(io);
         self.run_close(io);
         self.shared.on.store(false, Ordering::Release);
         {
@@ -2359,6 +2694,7 @@ impl PbDraw {
         self.vuse_cur_ok = false;
         self.sprog.clear();
         self.fogc = FogCarry::default();
+        self.join.reset();
         self.shared.fogc_idle.store(false, Ordering::Release);
         self.vb_drawn.fill(0);
         self.vb_z.fill(0);
@@ -2472,6 +2808,7 @@ impl PbDraw {
         self.idx16.clear();
         self.carry = CarryState::default();
         self.run = DrawRun::default();
+        self.join.reset();
         self.fogc = FogCarry::default();
         self.vis_open = false;
         self.coh.clear();
@@ -2913,6 +3250,7 @@ impl PbDraw {
         if !self.shared.is_on() {
             return;
         }
+        self.join_flush(io);
         self.run_close(io);
         let lv = if self.dev_up {
             let ram = self.ram_bytes(io).min(u64::from(u32::MAX)) as u32;
@@ -3129,7 +3467,7 @@ impl PbDraw {
         if self.recopied.len() >= RECOPIED_MAX {
             self.recopied.remove(0);
         }
-        self.recopied.push(RecopiedEntry { pa, len, swap: self.swaps });
+        self.recopied.push(RecopiedEntry { pa, len, swap: self.swaps, was: 0, again: false });
     }
 
     fn was_recopied(&self, pa: u32, len: u32) -> bool {
@@ -6365,6 +6703,7 @@ impl PbDraw {
         if !self.shared.is_on() {
             return 0;
         }
+        self.join_flush(io);
         self.run_close(io);
         self.front_serve(io);
         let last = io.fe.last_value();
@@ -6387,6 +6726,7 @@ impl PbDraw {
         if !self.shared.is_on() {
             return;
         }
+        self.join_flush(io);
         self.run_close(io);
         if self.vis_unsent {
             self.vis_kicks += 1;
@@ -6401,6 +6741,7 @@ impl PbDraw {
         if !self.shared.is_on() {
             return;
         }
+        self.join_flush(io);
         self.run_close(io);
         let ahead = self
             .obj_index_by_id(self.bound_rt)
@@ -8020,54 +8361,26 @@ impl PbDraw {
         Some(slice.off)
     }
 
-    fn fogc_exec_batch(
-        prog: &Program,
-        consts: &[[f32; 4]; CONTEXT_REG_COUNT],
-        verts: &[[[f32; 4]; VIMM_ATTRS]],
-        vbase: usize,
-        slots: &mut [f32; FOGC_SLOTS],
-    ) {
-        let mut st = ExecutionState::with_context(*consts);
-        let fog_idx = OutputRegister::FogCoord.index();
-        for (i, &input) in verts.iter().enumerate() {
-            let slot = (vbase + i) % FOGC_SLOTS;
-            st.input_regs = input;
-            st.output_regs = [[0.0, 0.0, 0.0, 1.0]; crate::vsh_cpu::OUTPUT_REG_COUNT];
-            let prev = slots[slot];
-            st.output_regs[fog_idx][0] = if prev.is_nan() { 0.0 } else { prev };
-            st.temp_regs = [[0.0; 4]; crate::vsh_cpu::TEMP_REG_COUNT];
-            st.address_reg = [0.0; 4];
-            execute(&mut st, prog);
-            slots[slot] = st.output_regs[fog_idx][0];
+    /// Returns `true` when the current programmable draw consumes carried fog
+    /// (fog carry-over active, fog enabled, programmable mode, and current
+    /// program omits `oFog`).
+    fn fogc_takes(&mut self) -> bool {
+        if !self.fogc.on || self.reg(0x02A4) == 0 || (self.reg(0x1E94) & 3) != 2 {
+            return false;
         }
-    }
-
-    /// Evaluates pending `fogc` vertices on the CPU using `vsh_cpu::execute`
-    /// to update the 6 carried `oFog.x` slots.
-    fn fogc_run(&mut self) {
-        if !self.fogc.dirty || self.fogc.prog_len == 0 || self.fogc.nverts == 0 {
-            self.fogc.dirty = false;
-            return;
+        let (p_start, p_end) = self.active_prog_slice();
+        if p_end <= p_start {
+            return false;
         }
-        let hash = hash_slots(&self.fogc.prog_slots[..self.fogc.prog_len]);
-        if self.fogc.cached_hash != hash || self.fogc.cached_prog.is_none() {
-            self.fogc.cached_hash = hash;
-            self.fogc.cached_prog = parse_program(&self.fogc.prog_slots[..self.fogc.prog_len]).ok();
-        }
-        if let Some(prog) = self.fogc.cached_prog.as_ref() {
-            Self::fogc_exec_batch(
-                prog,
-                &self.fogc.consts,
-                &self.fogc.verts[..self.fogc.nverts],
-                self.fogc.vbase,
-                &mut self.fogc.slots,
-            );
-        }
-        self.fogc.dirty = false;
+        let hash = hash_slots(&self.pmem[p_start..p_end]);
+        let idx = self.fogc.prog_slot(hash, &self.pmem[p_start..p_end]);
+        self.fogc.progs[idx].ok && !self.fogc.progs[idx].writes
     }
 
     /// Records the last up to 6 vertices of a programmable draw for deferred
-    /// CPU fog evaluation and ALWAYS advances `self.fogc.next`.
+    /// sliced CPU fog evaluation (copying only the inputs and constants that
+    /// the sliced fog program actually reads) and ALWAYS advances
+    /// `self.fogc.next`.
     fn fogc_after_verts_pmem(
         &mut self,
         writes_fog: bool,
@@ -8078,37 +8391,50 @@ impl PbDraw {
     ) {
         if self.fogc.on && writes_fog && p_end > p_start {
             let n = verts.len().min(FOGC_VERTS);
-            if n == FOGC_VERTS {
-                let len = (p_end - p_start).min(VSH_MAX_SLOTS);
-                self.fogc.prog_slots[..len].copy_from_slice(&self.pmem[p_start..p_start + len]);
-                self.fogc.prog_len = len;
-                for (dst, src) in self.fogc.consts.iter_mut().zip(self.consts.iter()) {
-                    for k in 0..4 {
-                        dst[k] = f32::from_bits(src[k]);
-                    }
-                }
-                self.fogc.verts[..n].copy_from_slice(&verts[..n]);
-                self.fogc.nverts = n;
-                self.fogc.vbase = (self.fogc.next + total_count.saturating_sub(n)) % FOGC_SLOTS;
-                self.fogc.dirty = true;
-            } else if n > 0 {
-                self.fogc_run();
-                if self.fogc.parse_cached(&self.pmem[p_start..p_end]).is_some() {
-                    let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
-                    for (dst, src) in consts.iter_mut().zip(self.consts.iter()) {
-                        for k in 0..4 {
-                            dst[k] = f32::from_bits(src[k]);
-                        }
-                    }
+            if n > 0 {
+                let hash = hash_slots(&self.pmem[p_start..p_end]);
+                let prog_idx = self.fogc.prog_slot(hash, &self.pmem[p_start..p_end]);
+                if self.fogc.progs[prog_idx].writes {
                     let base = (self.fogc.next + total_count.saturating_sub(n)) % FOGC_SLOTS;
-                    if let Some(prog) = self.fogc.cached_prog.as_ref() {
-                        Self::fogc_exec_batch(
-                            prog,
-                            &consts,
-                            &verts[..n],
-                            base,
-                            &mut self.fogc.slots,
-                        );
+                    let mut ov_mask = 0u8;
+                    for i in 0..n {
+                        ov_mask |= 1u8 << ((base + i) % FOGC_SLOTS);
+                    }
+                    let snap_idx = self.fogc.alloc_snap(ov_mask);
+                    let (plain, in_mask) = match self.fogc.progs[prog_idx].sliced.as_ref() {
+                        Some(sl) => {
+                            if sl.plain {
+                                for &c in &sl.const_indices {
+                                    let ci = usize::from(c);
+                                    for k in 0..4 {
+                                        self.fogc.snap[snap_idx][ci][k] =
+                                            f32::from_bits(self.consts[ci][k]);
+                                    }
+                                }
+                            } else {
+                                for (dst, src) in
+                                    self.fogc.snap[snap_idx].iter_mut().zip(self.consts.iter())
+                                {
+                                    for k in 0..4 {
+                                        dst[k] = f32::from_bits(src[k]);
+                                    }
+                                }
+                            }
+                            (sl.plain, sl.in_mask)
+                        }
+                        None => (false, 0),
+                    };
+                    let _ = plain;
+                    for (i, vert) in verts.iter().take(n).enumerate() {
+                        let l = (base + i) % FOGC_SLOTS;
+                        self.fogc.place[l].prog = Some(prog_idx);
+                        self.fogc.place[l].snap = snap_idx;
+                        let mut m = in_mask;
+                        while m != 0 {
+                            let a = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            self.fogc.place[l].input[a] = vert[a];
+                        }
                     }
                 }
             }
@@ -8176,15 +8502,13 @@ impl PbDraw {
         {
             self.fogc.next = 0;
         }
-        if self.fogc.dirty {
-            self.fogc_run();
-        }
         let mode = self.reg(0x02A0) & 7;
         let skin = self.reg(0x0328) & 7;
         let n = verts.len().min(FOGC_VERTS);
         for (i, vert) in verts.iter().take(n).enumerate() {
             let slot = (self.fogc.next + total_count.saturating_sub(n) + i) % FOGC_SLOTS;
-            self.fogc.slots[slot] = self.fogc_ff(vert, mode, skin);
+            self.fogc.place[slot].fog = self.fogc_ff(vert, mode, skin);
+            self.fogc.place[slot].prog = None;
         }
         self.fogc.next = (self.fogc.next + total_count) % FOGC_SLOTS;
     }
@@ -8316,6 +8640,9 @@ impl PbDraw {
                 };
                 dec
             } else {
+                if self.idx[p] == STRIP_SEP {
+                    continue;
+                }
                 if nb == 0 {
                     return (0, 0);
                 }
@@ -8981,6 +9308,7 @@ impl PbDraw {
     /// changes; if a draw was half-gathered (`st == 2`), replays it into the
     /// normal `self.idx` draw buffer so it emits normally.
     pub fn run_break(&mut self, io: &mut PbDrawIo<'_>) {
+        self.join_flush(io);
         if self.run.st == 0 {
             return;
         }
@@ -9057,7 +9385,7 @@ impl PbDraw {
                 self.pbres.arena_hold(false, io.arena, io.fe.last_value());
                 return false;
             }
-            if self.vb_recopied_check(from, len) {
+            if self.vb_recopied_check(from, len, dst) {
                 io.barrier.arm_copied(io.barrier_host, from, len);
             }
             self.vb_copied += 1;
@@ -9749,14 +10077,13 @@ impl PbDraw {
             if fog_en && !writes_fog {
                 if !self.fogc.on {
                     self.fogc.on = true;
-                    self.fogc.slots = [f32::NAN; FOGC_SLOTS];
-                }
-                if self.fogc.dirty {
-                    self.fogc_run();
+                    self.fogc.reset_places();
                 }
                 cmd.fog_carry_on = 1;
-                for j in 0..FOGC_SLOTS {
-                    cmd.fog_carry[j] = self.fogc.slots[(self.fogc.next + j) % FOGC_SLOTS];
+                for (j, carry) in cmd.fog_carry.iter_mut().enumerate().take(FOGC_SLOTS) {
+                    let l = (self.fogc.next + j) % FOGC_SLOTS;
+                    self.fogc.run_slot(l);
+                    *carry = self.fogc.place[l].fog;
                 }
             }
         }
@@ -9858,15 +10185,27 @@ impl PbDraw {
         (binds, nbinds, attrs, mask)
     }
 
-    fn vb_recopied_check(&mut self, from: u32, len: u32) -> bool {
+    fn vb_recopied_check(&mut self, from: u32, len: u32, data: &[u8]) -> bool {
         let i = ((from ^ (from >> 12) ^ len.wrapping_mul(31)) as usize) & (VB_RECOPIED_SLOTS - 1);
         let e = &mut self.vb_recopied[i];
         if e.pa != from || e.len != len {
             e.pa = from;
             e.len = len;
             e.swap = u64::MAX;
+            e.was = 0;
+            e.again = false;
         }
         let again = e.swap == self.swaps;
+        if again {
+            let h = some_bytes(data);
+            if e.again && h != e.was {
+                self.shared.rewritten.fetch_add(1, Ordering::Relaxed);
+            }
+            e.was = h;
+            e.again = true;
+        } else {
+            e.again = false;
+        }
         e.swap = self.swaps;
         again
     }
@@ -9917,14 +10256,14 @@ impl PbDraw {
         if !io.mem.contains(from, len) {
             return false;
         }
-        if self.vb_recopied_check(from, len) {
-            io.barrier.arm_copied(io.barrier_host, from, len);
-        }
         // SAFETY: `io.mem` backs guest RAM and `[from, from + len)` is in
         // bounds; it does not alias the Vulkan upload arena.
         let Some(src_buf) = (unsafe { io.mem.slice(from, len) }) else {
             return false;
         };
+        if self.vb_recopied_check(from, len, src_buf) {
+            io.barrier.arm_copied(io.barrier_host, from, len);
+        }
         let Some(dst) = io.arena.slice_mut(slice) else {
             return false;
         };
@@ -9997,7 +10336,7 @@ impl PbDraw {
             if !io.mem.read_bytes(pa, dst) {
                 return None;
             }
-            if self.vb_recopied_check(pa, len) {
+            if self.vb_recopied_check(pa, len, dst) {
                 io.barrier.arm_copied(io.barrier_host, pa, len);
             }
             cmd.bind_off[bi] = slice.off + pad;
@@ -10007,18 +10346,29 @@ impl PbDraw {
         Some(copied_mask)
     }
 
-    /// Samples up to 6 trailing vertices from guest vertex arrays for fog
-    /// carry-over evaluation.
+    /// Samples up to 6 trailing non-separator vertices from guest vertex arrays
+    /// for fog carry-over evaluation.
     fn sample_fog_verts_from_arrays(
         &self,
         indices: &[u32],
         io: &PbDrawIo<'_>,
     ) -> Vec<[[f32; 4]; VIMM_ATTRS]> {
-        let take = indices.len().min(FOGC_VERTS);
-        let start = indices.len() - take;
+        let mut tail = [0u32; FOGC_VERTS];
+        let mut ntail = 0usize;
+        for &vi in indices.iter().rev() {
+            if vi == STRIP_SEP {
+                continue;
+            }
+            tail[ntail] = vi;
+            ntail += 1;
+            if ntail == FOGC_VERTS {
+                break;
+            }
+        }
+        tail[..ntail].reverse();
         let ram = self.ram_bytes(io);
-        let mut out = Vec::with_capacity(take);
-        for &vi in &indices[start..] {
+        let mut out = Vec::with_capacity(ntail);
+        for &vi in &tail[..ntail] {
             let mut v = self.cur;
             for (a, v_slot) in v.iter_mut().enumerate() {
                 let fword = self.reg(0x1760 + 4 * (a as u32));
@@ -10339,6 +10689,429 @@ impl PbDraw {
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
 
+    /// Stages sparse gathered vertex bindings (`gather_named`) into `cmd`,
+    /// copying only the `nu` unique vertices referenced by `scratch.vert[..nu]`
+    /// rather than the entire `[lo..=hi]` range.
+    fn stage_gathered_bindings(
+        &mut self,
+        binds: &[VertexBind],
+        lo: u32,
+        hi: u32,
+        nu: usize,
+        cmd: &mut HleCmdDraw,
+        io: &mut PbDrawIo<'_>,
+    ) -> bool {
+        let ram = self.ram_bytes(io);
+        cmd.nbind = binds.len() as u32;
+        cmd.guest_vb = 0;
+
+        for (bi, b) in binds.iter().enumerate() {
+            let Some((pa, len)) = vimm_span(b.pa, b.stride, lo, hi, b.end, ram) else {
+                return false;
+            };
+            cmd.bind_stride[bi] = b.stride;
+            self.vb_land(pa, len, io);
+            self.vb_land_depth(pa, len, io);
+            if !io.mem.contains(pa, len) {
+                return false;
+            }
+            let st = b.stride;
+            let dst_len = if st != 0 { (nu as u32).saturating_mul(st) } else { len };
+            let res_host = BackResHost { back: io.back };
+            let Some(slice) = self.pbres.alloc(dst_len, io.arena, io.fe, &res_host) else {
+                return false;
+            };
+            // SAFETY: `[pa, pa + len)` was bounds-checked against guest RAM
+            // and does not alias the upload arena.
+            let Some(src_buf) = (unsafe { io.mem.slice(pa, len) }) else {
+                return false;
+            };
+            if self.vb_recopied_check(pa, len, src_buf) {
+                io.barrier.arm_copied(io.barrier_host, pa, len);
+            }
+            let Some(dst) = io.arena.slice_mut(slice) else {
+                return false;
+            };
+            if st != 0 {
+                let st_u = st as usize;
+                let Some(scratch) = self.gather.as_ref() else {
+                    return false;
+                };
+                for u in 0..nu {
+                    let src_off = (scratch.vert[u] as usize).saturating_mul(st_u);
+                    let copy_n = st_u.min(src_buf.len().saturating_sub(src_off));
+                    let dst_off = u * st_u;
+                    dst[dst_off..dst_off + copy_n]
+                        .copy_from_slice(&src_buf[src_off..src_off + copy_n]);
+                }
+            } else {
+                dst.copy_from_slice(src_buf);
+            }
+            cmd.bind_off[bi] = slice.off;
+            self.vb_copied += 1;
+        }
+        true
+    }
+
+    /// Returns `true` when Kelvin method `m` with value `v` leaves all GPU
+    /// state unchanged (register, matrix, viewport, or constant slot matching
+    /// its current value), advancing `*cload` on constant writes.
+    pub fn same(&self, m: u32, v: u32, cload: &mut u32) -> bool {
+        let i = r_idx(m);
+        if (PBD_CLASS[i] & CLS_ACT) == 0 {
+            return self.r[i] == v;
+        }
+        if m == 0x1EA4 {
+            *cload = v;
+            return true;
+        }
+        if (0x0B80..0x0C00).contains(&m) {
+            let comp = ((m >> 2) & 3) as usize;
+            let slot = *cload as usize;
+            if comp == 3 {
+                *cload = cload.wrapping_add(1);
+            }
+            return slot < VSH_CONSTANTS && self.consts[slot][comp] == v;
+        }
+        if let Some((slot, comp)) = xf_const_slot(m) {
+            return self.consts[slot][comp] == v && self.r[i] == v;
+        }
+        false
+    }
+
+    /// Returns `true` when an indexed strip/mixed-primitive join is open.
+    #[inline]
+    #[must_use]
+    pub const fn join_active(&self) -> bool {
+        self.join.on
+    }
+
+    /// Returns the push-buffer `DMA_GET` byte offset of the next joined draw's
+    /// `SET_BEGIN_END` (`0` if immediately next).
+    #[inline]
+    #[must_use]
+    pub const fn join_to(&self) -> u32 {
+        self.join.to
+    }
+
+    /// Returns the current transform constant load cursor (`SET_TRANSFORM_CONSTANT_LOAD`).
+    #[inline]
+    #[must_use]
+    pub const fn cload(&self) -> u32 {
+        self.cload
+    }
+
+    /// Returns `true` while a `SET_BEGIN_END` primitive batch is open.
+    #[inline]
+    #[must_use]
+    pub const fn in_draw(&self) -> bool {
+        self.in_draw
+    }
+
+    /// Supplies the push-buffer lookahead `(next_prim, to_get)` immediately
+    /// before `SET_BEGIN_END(0)` so consecutive compatible indexed draws can
+    /// merge into one draw call.
+    #[inline]
+    pub fn set_next_begin(&mut self, next_prim: u32, to_get: u32) {
+        self.join.hint = Some((next_prim, to_get));
+    }
+
+    /// Flushes any joined indexed draws held so far before a state-changing
+    /// method or boundary.
+    pub fn join_flush(&mut self, io: &mut PbDrawIo<'_>) {
+        if self.join.on {
+            self.join_flush_done(io);
+        }
+    }
+
+    /// Checks whether incoming method `(m, v)` on `kelvin` continues an active
+    /// indexed strip join; flushes the joined draws first if not.
+    pub fn join_check(&mut self, m: u32, v: u32, kelvin: bool, io: &mut PbDrawIo<'_>) {
+        if !self.join.on {
+            return;
+        }
+        if kelvin {
+            if self.join.pending && m == 0x17FC && v == self.join.next {
+                return;
+            }
+            if self.in_draw
+                && !self.join.pending
+                && (m == 0x17FC || m == 0x1800 || m == 0x1808 || m == 0x1810)
+            {
+                return;
+            }
+        }
+        self.join_flush_done(io);
+    }
+
+    fn join_draw(&mut self, io: &mut PbDrawIo<'_>) {
+        let pt = self.prim;
+        if self.join.mix {
+            self.prim = PT_TRIANGLESTRIP;
+        }
+        self.emit_accumulated(io);
+        self.prim = pt;
+    }
+
+    fn join_flush_done(&mut self, io: &mut PbDrawIo<'_>) {
+        if self.join.count == 0 {
+            self.join.reset();
+            return;
+        }
+        let n = self.idx.len();
+        let start = self.join.start;
+        let keep = !self.join.pending && n > start;
+        let tail = if keep { self.idx[start..n].to_vec() } else { Vec::new() };
+        self.idx.truncate(self.join.end);
+        self.join_draw(io);
+        if keep {
+            self.idx = tail;
+        } else {
+            self.idx.clear();
+        }
+        self.join.reset();
+    }
+
+    /// Evaluates whether the current render state permits converting
+    /// non-strip triangle primitives (lists, quads, fans, polygons) to
+    /// separated strips and joining them with neighbouring draws.
+    fn mix_state(&mut self, io: &mut PbDrawIo<'_>) -> bool {
+        if self.join.mix_st.known {
+            return self.join.mix_st.ok;
+        }
+        self.join.mix_st.known = true;
+        self.join.mix_st.ok = false;
+        self.join.mix_st.target = false;
+
+        // Disallow when fog carry-over, non-fill polygon mode, flat shading, or
+        // two-pass blend modes are active.
+        if self.fogc.on
+            || self.reg(0x038C).wrapping_sub(0x1B00) < 2
+            || self.reg(0x0390).wrapping_sub(0x1B00) < 2
+            || self.reg(0x037C) == 0x1D00
+            || self.reg(0x0348).wrapping_sub(0x8001) < 4
+            || self.reg(0x0350).wrapping_sub(0xF005) < 2
+        {
+            return false;
+        }
+
+        let (rt_id, ds_id) = self.bind_targets(io);
+        for s in 0..HLE_TSS_STAGES {
+            let ctl0 = self.reg(0x1B0C + 64 * (s as u32));
+            if (ctl0 & 0x4000_0000) == 0 {
+                continue;
+            }
+            let xfmt = (self.reg(0x1B04 + 64 * (s as u32)) >> 8) & 0x7F;
+            if fmt_info(xfmt).is_some_and(|fi| (fi.flags & FMT_FLAG_DXT) != 0) {
+                continue;
+            }
+            let pa = self.reg(0x1B00 + 64 * (s as u32)) & 0x0FFF_FFFF;
+            for o in &self.objs {
+                let obytes = o.bytes;
+                if pa.wrapping_sub(o.pa) < obytes {
+                    self.join.mix_st.target = true;
+                    if o.id == rt_id || o.id == ds_id {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let is_prog = (self.reg(0x1E94) & 3) == 2;
+        let mut row = [0.0f32, 0.0, 0.0, 1.0];
+        let mut v0w = false;
+        let mut dph = false;
+        let mut own = false;
+        if !is_prog {
+            for (k, slot) in row.iter_mut().enumerate() {
+                *slot = self.reg_f32(0x06B0 + 4 * (k as u32));
+            }
+            if (self.reg(0x0328) & 7) != 0 {
+                own = true;
+            }
+        } else {
+            let (p_start, p_end) = self.active_prog_slice();
+            if p_end <= p_start {
+                return false;
+            }
+            let hash = hash_slots(&self.pmem[p_start..p_end]);
+            let (vuse, writes_fog) = self.vsh_use_cached_pmem(hash, p_start, p_end);
+            if !self.vuse_cur_ok || (self.reg(0x02A4) != 0 && !writes_fog) {
+                return false;
+            }
+            if vuse.wpos >= 0 && (vuse.wpos as usize) < VSH_CONSTANTS {
+                let c = self.consts[vuse.wpos as usize];
+                for k in 0..4 {
+                    row[k] = f32::from_bits(c[k]);
+                }
+                dph = vuse.wdph;
+            } else if vuse.wdep == 0 {
+                return false;
+            } else if vuse.wdep == VSH_WDEP_V0W {
+                v0w = true;
+            } else {
+                own = true;
+            }
+        }
+
+        if !own && !v0w && row[0] == 0.0 && row[1] == 0.0 && row[2] == 0.0 {
+            return false;
+        }
+        let fmt = self.reg(0x1760);
+        let nb = vimm_element_bytes(fmt & 0xFF);
+        let base = u64::from(self.reg(0x1720) & 0x7FFF_FFFF);
+        self.join.mix_st.own = own;
+        self.join.mix_st.dph = dph;
+        self.join.mix_st.row = row;
+        self.join.mix_st.pos_fmt = fmt;
+        self.join.mix_st.pos_nb = nb;
+        self.join.mix_st.pos_base = base;
+        self.join.mix_st.ok = own || (((fmt >> 4) & 0xF) != 0 && nb != 0);
+        self.join.mix_st.ok
+    }
+
+    /// Returns `true` when the vertices in `self.idx[a..b]` form a 3D solid
+    /// draw (non-constant `w`) rather than a flat 2D sprite or multi-tap quad.
+    fn mix_solid(&self, a: usize, b: usize, prim: u32, io: &PbDrawIo<'_>) -> bool {
+        let ms = self.join.mix_st;
+        if ms.target && prim_count_with_fans(prim, (b - a) as u32, false) <= 6 {
+            return false;
+        }
+        if ms.own {
+            return true;
+        }
+        let stride = u64::from(ms.pos_fmt >> 8);
+        let ram = self.ram_bytes(io);
+        let mut w0 = 0.0f32;
+        for (p, &idx_val) in self.idx[a..b].iter().enumerate() {
+            let pa = ms.pos_base + stride * u64::from(idx_val);
+            if pa + u64::from(ms.pos_nb) > ram {
+                return false;
+            }
+            let mut raw = [0u8; 16];
+            if !io.mem.read_bytes(pa as u32, &mut raw[..ms.pos_nb as usize]) {
+                return false;
+            }
+            let Some(v) = vimm_element(ms.pos_fmt & 0xFF, &raw[..ms.pos_nb as usize]) else {
+                return false;
+            };
+            let vw = if ms.dph { 1.0 } else { v[3] };
+            let wv = v[0] * ms.row[0] + v[1] * ms.row[1] + v[2] * ms.row[2] + vw * ms.row[3];
+            if p == 0 {
+                w0 = wv;
+            } else if (wv - w0).abs() > w0.abs() * 1e-5 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Converts the draw just gathered in `self.idx[start..]` into separated
+    /// strips so it can merge with mixed triangle primitives.
+    fn mix_take(&mut self, start: usize, io: &mut PbDrawIo<'_>) -> bool {
+        let n = self.idx.len() - start;
+        let room = strips_room(self.prim, n);
+        if room == 0
+            || start + room + 2 >= MAX_INDICES
+            || (self.prim != PT_TRIANGLESTRIP && n > MIX_MAX)
+            || !self.mix_state(io)
+        {
+            return false;
+        }
+        let mut a = self.join.seen;
+        while a < start {
+            let mut b = a;
+            while b < start && self.idx[b] != STRIP_SEP {
+                b += 1;
+            }
+            if b > a && !self.mix_solid(a, b, PT_TRIANGLESTRIP, io) {
+                return false;
+            }
+            a = b + 1;
+        }
+        if !self.mix_solid(start, self.idx.len(), self.prim, io) {
+            return false;
+        }
+        if self.idx.len() < start + room {
+            self.idx.resize(start + room, 0);
+        }
+        let made = strips_make(self.prim, &mut self.idx[start..], n);
+        self.idx.truncate(start + made);
+        self.join.seen = self.idx.len();
+        self.join.mix = true;
+        true
+    }
+
+    /// Called at `SET_BEGIN_END(0)` for an indexed draw: either holds the draw
+    /// to join with the upcoming compatible `SET_BEGIN_END` or flushes now.
+    fn join_end_strip(&mut self, io: &mut PbDrawIo<'_>) {
+        let hint = self.join.hint.take();
+        let start = self.join.start;
+        let n = self.idx.len();
+        let pt = self.prim;
+        let restart_or_fill = io.back.caps().restart_ok
+            || (self.reg(0x038C).wrapping_sub(0x1B00) >= 2
+                && self.reg(0x0390).wrapping_sub(0x1B00) >= 2);
+        let mut can = is_strip_kind(pt)
+            && self.imm.is_empty()
+            && self.inl.is_empty()
+            && n > start
+            && n + 2 < MAX_INDICES
+            && (pt == PT_TRIANGLESTRIP || n - start <= MIX_MAX)
+            && restart_or_fill;
+        let (raw_next, to) = if can { hint.unwrap_or((0, 0)) } else { (0, 0) };
+        let mut next = if is_strip_kind(raw_next) { raw_next } else { 0 };
+        can = can && (next != 0 || self.join.count != 0);
+
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        if can {
+            for &v in &self.idx[start..n] {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            can = hi.saturating_sub(lo) < 0xFF00
+                && (pt == PT_TRIANGLESTRIP
+                    || hi.saturating_sub(lo) <= 4 * ((n - start) as u32) + 256);
+        }
+        if can && self.join.count != 0 {
+            lo = lo.min(self.join.lo);
+            hi = hi.max(self.join.hi);
+            can = hi.saturating_sub(lo) < 0xFF00 && hi.saturating_sub(lo) <= 4 * (n as u32) + 256;
+        }
+        if !can {
+            next = 0;
+        }
+        if can
+            && (self.join.mix || pt != PT_TRIANGLESTRIP || (next != 0 && (next != pt || to != 0)))
+            && !self.mix_take(start, io)
+        {
+            can = pt == PT_TRIANGLESTRIP && !self.join.mix;
+            next = 0;
+        }
+        if !can && self.join.count != 0 {
+            self.join_flush_done(io);
+            if !self.idx.is_empty() {
+                self.join.hint = hint;
+                self.join_end_strip(io);
+            }
+            return;
+        }
+        if next != 0 {
+            self.join.count += 1;
+            self.join.end = self.idx.len();
+            self.join.lo = lo;
+            self.join.hi = hi;
+            self.join.next = next;
+            self.join.pending = true;
+            self.join.on = true;
+            self.join.to = to;
+            return;
+        }
+        self.join_draw(io);
+        self.join.reset();
+    }
+
     /// Emits accumulated indexed (`self.idx`), inline (`self.inl`), or
     /// immediate (`self.imm`) vertices when `SET_BEGIN_END(0)` (or a nested
     /// `SET_BEGIN_END` without end) closes a primitive batch.
@@ -10365,16 +11138,33 @@ impl PbDraw {
         }
         let mut lo = u32::MAX;
         let mut hi = 0u32;
+        let mut seps = 0u32;
+        let mut last_v = 0u32;
+        let mut have_v = false;
         for &v in &self.idx {
-            lo = lo.min(v);
-            hi = hi.max(v);
+            if v == STRIP_SEP {
+                seps += 1;
+            } else {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                last_v = v;
+                have_v = true;
+            }
         }
-        if hi.saturating_sub(lo) > 0xFFFF {
+        if !have_v {
+            return;
+        }
+        let joined = self.join.count > 0 && seps > 0;
+        let max_span = if joined { 0xFFFE } else { 0xFFFF };
+        if hi.saturating_sub(lo) > max_span {
             self.skipped += 1;
             self.skip_reasons[3] += 1;
             return;
         }
-        if hi - lo + 1 == n && self.idx.iter().enumerate().all(|(i, &v)| v == lo + i as u32) {
+        if !joined
+            && hi - lo + 1 == n
+            && self.idx.iter().enumerate().all(|(i, &v)| v == lo + i as u32)
+        {
             self.draw_arrays(lo, n, io);
             return;
         }
@@ -10391,7 +11181,45 @@ impl PbDraw {
             ..Default::default()
         };
 
-        if self.stage_vertex_bindings(&binds[..nbinds], lo, hi, &mut cmd, io).is_none() {
+        // Sparse vertex gathering: when a few indices span a wide vertex range
+        // (`hi - lo + 1 > 4 * n + 256`), gather only the unique referenced
+        // vertices instead of copying the entire span (World Racing).
+        let caps = io.back.caps();
+        let mut gat = !joined && (hi - lo + 1) > 4 * n + 256 && !self.fogc_takes();
+        if gat {
+            let ram = self.ram_bytes(io);
+            let mut all_zero_copy = nbinds > 0 && caps.res.zero_copy;
+            for (bi, b) in binds[..nbinds].iter().enumerate() {
+                let realign = caps.vb_align_quirk && Self::vb_misaligned(&cmd, bi, b.pa);
+                if realign || b.end > b.stride {
+                    gat = false;
+                    break;
+                }
+                if all_zero_copy {
+                    if let Some((pa, len)) = vimm_span(b.pa, b.stride, lo, hi, b.end, ram) {
+                        if io.barrier.contended(pa, len) {
+                            all_zero_copy = false;
+                        }
+                    } else {
+                        all_zero_copy = false;
+                    }
+                }
+            }
+            if all_zero_copy {
+                gat = false;
+            }
+        }
+
+        if gat {
+            let scratch = self.gather.get_or_insert_with(GatherScratch::new_boxed);
+            let nu = gather_named(&self.idx, lo, scratch);
+            if !self.stage_gathered_bindings(&binds[..nbinds], lo, hi, nu, &mut cmd, io) {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                self.skipped += 1;
+                self.skip_reasons[4] += 1;
+                return;
+            }
+        } else if self.stage_vertex_bindings(&binds[..nbinds], lo, hi, &mut cmd, io).is_none() {
             self.pbres.arena_hold(false, io.arena, io.fe.last_value());
             self.skipped += 1;
             self.skip_reasons[4] += 1;
@@ -10409,26 +11237,14 @@ impl PbDraw {
             self.pbres.arena_hold(false, io.arena, io.fe.last_value());
             return;
         }
-        let written = if !prim_converted_with_fans(eff_pt, fans_as_lists) {
-            let written = self.idx.len();
-            let ib_bytes = (written * 2 + 4) as u32;
-            let res_host = BackResHost { back: io.back };
-            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
-                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
-                return;
-            };
-            let Some(dst) = io.arena.slice_mut(ib_slice) else {
-                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
-                return;
-            };
-            for (&v, out) in self.idx.iter().zip(dst.as_chunks_mut::<2>().0) {
-                *out = ((v - lo) as u16).to_le_bytes();
-            }
-            cmd.ib_off = ib_slice.off;
-            written
-        } else {
+        let sew = joined && !caps.restart_ok;
+        let written = if prim_converted_with_fans(eff_pt, fans_as_lists) {
             self.raw16.clear();
-            self.raw16.extend(self.idx.iter().map(|&v| (v - lo) as u16));
+            if gat && let Some(scratch) = self.gather.as_ref() {
+                self.raw16.extend(self.idx.iter().map(|&v| scratch.place[(v - lo) as usize]));
+            } else {
+                self.raw16.extend(self.idx.iter().map(|&v| (v - lo) as u16));
+            }
             self.idx16.resize(n_out as usize, 0);
             let written = prim_indices_with_fans(
                 eff_pt,
@@ -10451,10 +11267,56 @@ impl PbDraw {
             copy_u16_slice_le(dst, &self.idx16[..written]);
             cmd.ib_off = ib_slice.off;
             written
+        } else if sew {
+            let max_sewn = (n_out as usize) + 2 * (seps as usize);
+            self.idx16.resize(max_sewn, 0);
+            let written = strips_sew(&self.idx, lo, &mut self.idx16);
+            let ib_bytes = (written * 2 + 4) as u32;
+            let res_host = BackResHost { back: io.back };
+            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            let Some(dst) = io.arena.slice_mut(ib_slice) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            copy_u16_slice_le(dst, &self.idx16[..written]);
+            cmd.ib_off = ib_slice.off;
+            written
+        } else {
+            let written = self.idx.len();
+            let ib_bytes = (written * 2 + 4) as u32;
+            let res_host = BackResHost { back: io.back };
+            let Some(ib_slice) = self.pbres.alloc16(ib_bytes, io.arena, io.fe, &res_host) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            let Some(dst) = io.arena.slice_mut(ib_slice) else {
+                self.pbres.arena_hold(false, io.arena, io.fe.last_value());
+                return;
+            };
+            if joined {
+                for (&v, out) in self.idx.iter().zip(dst.as_chunks_mut::<2>().0) {
+                    let u = if v == STRIP_SEP { 0xFFFFu16 } else { (v - lo) as u16 };
+                    *out = u.to_le_bytes();
+                }
+                cmd.restart = 1;
+            } else if gat && let Some(scratch) = self.gather.as_ref() {
+                for (&v, out) in self.idx.iter().zip(dst.as_chunks_mut::<2>().0) {
+                    *out = scratch.place[(v - lo) as usize].to_le_bytes();
+                }
+            } else {
+                for (&v, out) in self.idx.iter().zip(dst.as_chunks_mut::<2>().0) {
+                    *out = ((v - lo) as u16).to_le_bytes();
+                }
+            }
+            cmd.ib_off = ib_slice.off;
+            written
         };
         cmd.count = written as u32;
 
-        let last_v = *self.idx.last().unwrap_or(&lo);
+        let vert_count = (self.idx.len() as u32).saturating_sub(seps) as usize;
         let _ = io.fe.reserve(HleCmd::Draw(cmd));
         self.pbres.arena_hold(false, io.arena, io.fe.last_value());
         io.fe.commit();
@@ -10462,13 +11324,13 @@ impl PbDraw {
         if is_prog {
             if self.fogc.on && writes_fog {
                 let verts = self.sample_fog_verts_from_arrays(&self.idx, io);
-                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, self.idx.len());
+                self.fogc_after_verts_pmem(writes_fog, p_start, p_end, &verts, vert_count);
             } else {
-                self.fogc.next = (self.fogc.next + self.idx.len()) % FOGC_SLOTS;
+                self.fogc.next = (self.fogc.next + vert_count) % FOGC_SLOTS;
             }
         } else if self.fogc.on && self.reg(0x02A4) != 0 {
             let verts = self.sample_fog_verts_from_arrays(&self.idx, io);
-            self.fogc_after_ff(&verts, self.idx.len());
+            self.fogc_after_ff(&verts, vert_count);
         }
         self.finish_draw_commit(self.bound_rt, self.bound_ds, io);
     }
@@ -10860,12 +11722,32 @@ impl PbDraw {
                 if v == 0 {
                     if self.in_draw {
                         self.in_draw = false;
-                        self.emit_accumulated(io);
+                        if !self.idx.is_empty() && self.imm.is_empty() && self.inl.is_empty() {
+                            self.join_end_strip(io);
+                        } else {
+                            self.join.hint = None;
+                            self.join_flush(io);
+                            self.emit_accumulated(io);
+                        }
+                    } else {
+                        self.join.hint = None;
                     }
-                } else if self.in_draw && v == self.prim {
+                } else if self.join.pending && v == self.join.next {
+                    // Continue an open indexed strip/mixed-primitive join:
+                    // append a separator and start gathering the next draw.
+                    self.idx.push(STRIP_SEP);
+                    self.join.start = self.idx.len();
+                    self.join.pending = false;
+                    self.join.to = 0;
+                    self.in_draw = true;
+                    self.prim = v;
+                    self.imm.clear();
+                    self.inl.clear();
+                } else if self.in_draw && v == self.prim && self.join.count == 0 {
                     // Repeated begin of the same primitive without an end keeps
                     // accumulating vertices/indices into the active draw.
                 } else {
+                    self.join_flush(io);
                     if self.in_draw
                         && (!self.idx.is_empty() || !self.imm.is_empty() || !self.inl.is_empty())
                     {
@@ -10877,6 +11759,7 @@ impl PbDraw {
                     self.idx.clear();
                     self.imm.clear();
                     self.inl.clear();
+                    self.join.start = 0;
                 }
             }
             // VB_ELEMENT_U16 (two packed 16-bit indices)
@@ -11099,6 +11982,7 @@ mod tests {
                     render_scale: 1,
                     anisotropy: 0,
                     is_intel_host_ram: false,
+                    restart_ok: true,
                 },
                 flips: AtomicU32::new(0),
                 shown: AtomicU32::new(0),
@@ -11727,5 +12611,307 @@ mod tests {
         assert!(pbd.obj_room(false));
 
         while cons.pop().is_some() {}
+    }
+
+    #[test]
+    fn fogc_slice_strips_unrelated_ops_and_lazy_fog_carry_evaluates_on_demand() {
+        // Two-slot VSH:
+        //   slot 0: MOV oPos.xyzw, v0 (unrelated to oFog, must be stripped by fogc_slice)
+        //   slot 1 (final): MUL oFog.x, v1.x, c0.x
+        // Encoding matches vsh_cpu:
+        //   slot 0: mac_op=MOV(1), oPos(out=0, mask=0xF), input A = v0 (type=1, idx=0, swz=XYZW)
+        //   slot 1: mac_op=MUL(2), oFog(out=5, mask=0x8), input A = v1 (type=1, idx=1), input B = c0 (type=3, idx=0), final=1
+        use crate::vsh_cpu::{Input, Operation, Output, Step, Swizzle, Writemask};
+
+        let prog = Program {
+            steps: vec![
+                Step {
+                    mac: Operation {
+                        opcode: Opcode::Mov,
+                        inputs: [
+                            Input {
+                                reg_type: RegisterType::Input,
+                                index: 0,
+                                swizzle: [Swizzle::X, Swizzle::Y, Swizzle::Z, Swizzle::W],
+                                is_negated: false,
+                                is_relative: false,
+                            },
+                            Input::default(),
+                            Input::default(),
+                        ],
+                        outputs: [
+                            Output {
+                                reg_type: RegisterType::Output,
+                                index: OutputRegister::Pos.index() as u32,
+                                writemask: Writemask::XYZW,
+                            },
+                            Output::default(),
+                        ],
+                    },
+                    ilu: Operation::default(),
+                    is_final: false,
+                },
+                Step {
+                    mac: Operation {
+                        opcode: Opcode::Mul,
+                        inputs: [
+                            Input {
+                                reg_type: RegisterType::Input,
+                                index: 1,
+                                swizzle: [Swizzle::X, Swizzle::X, Swizzle::X, Swizzle::X],
+                                is_negated: false,
+                                is_relative: false,
+                            },
+                            Input {
+                                reg_type: RegisterType::Context,
+                                index: 3,
+                                swizzle: [Swizzle::X, Swizzle::X, Swizzle::X, Swizzle::X],
+                                is_negated: false,
+                                is_relative: false,
+                            },
+                            Input::default(),
+                        ],
+                        outputs: [
+                            Output {
+                                reg_type: RegisterType::Output,
+                                index: OutputRegister::FogCoord.index() as u32,
+                                writemask: Writemask::X,
+                            },
+                            Output::default(),
+                        ],
+                    },
+                    ilu: Operation::default(),
+                    is_final: true,
+                },
+            ],
+        };
+
+        let sliced = fogc_slice(&prog).expect("program writes oFog");
+        assert_eq!(sliced.fog_prog.steps.len(), 1);
+        assert_eq!(sliced.comp, 0);
+        assert!(sliced.plain);
+        assert_eq!(sliced.in_mask, 1u32 << 1);
+        assert_eq!(sliced.const_indices, vec![3u8]);
+
+        // Verify sliced execution agrees with full program execution.
+        let mut consts = [[0.0f32; 4]; CONTEXT_REG_COUNT];
+        consts[3] = [2.5, 0.0, 0.0, 0.0];
+        let mut full_st = ExecutionState::with_context(consts);
+        full_st.input_regs[1] = [4.0, 0.0, 0.0, 1.0];
+        execute(&mut full_st, &prog);
+
+        let mut sl_st = ExecutionState::with_context(consts);
+        sl_st.input_regs[1] = [4.0, 0.0, 0.0, 1.0];
+        execute(&mut sl_st, &sliced.fog_prog);
+        assert_eq!(
+            sl_st.output_regs[OutputRegister::FogCoord.index()][sliced.comp],
+            full_st.output_regs[OutputRegister::FogCoord.index()][0]
+        );
+        assert_eq!(sl_st.output_regs[OutputRegister::FogCoord.index()][0], 10.0);
+    }
+
+    #[test]
+    fn gather_named_and_sparse_indexed_draw_compact_wide_vertex_spans() {
+        let mut scratch = GatherScratch::new_boxed();
+        let idx = [100u32, 5000, 100, 9999, 5000, 1234];
+        let nu = gather_named(&idx, 100, &mut scratch);
+        assert_eq!(nu, 4);
+        assert_eq!(&scratch.vert[..nu], &[0, 4900, 9899, 1134]);
+        assert_eq!(scratch.place[0], 0);
+        assert_eq!(scratch.place[4900], 1);
+        assert_eq!(scratch.place[9899], 2);
+        assert_eq!(scratch.place[1134], 3);
+
+        // End-to-end sparse indexed draw through PbDraw (non-zero-copy arena copy):
+        // 3 indices spanning 0..=4000 (stride 16 -> full span would be > 64 KiB,
+        // gathered copy is only 3 * 16 = 48 bytes).
+        let (mut arena, reader) = Arena::new(1 << 20);
+        let (mut fe, mut cons) = cmd_ring(256);
+        let mut ram = vec![0u8; 4 << 20];
+        let vb_pa = 0x0010_0000usize;
+        let stride = 16usize;
+        for &(vi, x) in &[(0usize, 1.0f32), (2000, 2.0), (4000, 3.0)] {
+            let off = vb_pa + vi * stride;
+            ram[off..off + 4].copy_from_slice(&x.to_le_bytes());
+            ram[off + 4..off + 8].copy_from_slice(&0.5f32.to_le_bytes());
+            ram[off + 8..off + 12].copy_from_slice(&0.25f32.to_le_bytes());
+            ram[off + 12..off + 16].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        // SAFETY: `ram` outlives `mem`.
+        let mem = unsafe { GuestMem::new(ram.as_mut_ptr(), ram.len(), 0) };
+        let barrier = Barrier::new(ram.len() as u64, 0, false);
+        let bh = MockBarrierHost::new();
+        let back = MockBack::new(false);
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut fe,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bh,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+        setup_surface(&mut pbd, &mut io, 0x0020_0000, 0x0034_0000);
+        pbd.method(0x1720, vb_pa as u32, &mut io);
+        pbd.method(0x1760, ((stride as u32) << 8) | (4 << 4) | 2, &mut io); // float4 stride 16
+
+        // Draw triangle list with sparse indices 0, 2000, 4000.
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+        pbd.method(0x1808, 0, &mut io);
+        pbd.method(0x1808, 2000, &mut io);
+        pbd.method(0x1808, 4000, &mut io);
+        pbd.method(0x17FC, 0, &mut io);
+
+        let mut draw_cmd = None;
+        while let Some(c) = cons.pop() {
+            if let HleCmd::Draw(d) = c {
+                draw_cmd = Some(d);
+            }
+        }
+        let d = draw_cmd.expect("sparse indexed draw emitted");
+        assert_eq!(d.count, 3);
+        assert_eq!(d.nbind, 1);
+        assert_eq!(d.bind_stride[0], 16);
+        // Verify gathered index buffer was remapped to [0, 1, 2].
+        // SAFETY: Producer finished writing and committed `d`; no reuse before read ends.
+        let ib = unsafe { reader.read_slice(d.ib_off, 6) }.unwrap();
+        assert_eq!(u16::from_le_bytes([ib[0], ib[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ib[2], ib[3]]), 1);
+        assert_eq!(u16::from_le_bytes([ib[4], ib[5]]), 2);
+        // Verify gathered vertex buffer contains the 3 gathered x-coordinates [1.0, 2.0, 3.0].
+        // SAFETY: Producer finished writing and committed `d`; no reuse before read ends.
+        let vb = unsafe { reader.read_slice(d.bind_off[0], 48) }.unwrap();
+        assert_eq!(f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]), 1.0);
+        assert_eq!(f32::from_le_bytes([vb[16], vb[17], vb[18], vb[19]]), 2.0);
+        assert_eq!(f32::from_le_bytes([vb[32], vb[33], vb[34], vb[35]]), 3.0);
+    }
+
+    #[test]
+    fn mixed_primitive_indexed_strip_joining_merges_with_restart_and_sew_fallback() {
+        for restart_ok in [true, false] {
+            let (mut arena, reader) = Arena::new(1 << 20);
+            let (mut fe, mut cons) = cmd_ring(256);
+            let mut ram = vec![0u8; 4 << 20];
+            let vb_pa = 0x0010_0000usize;
+            let stride = 16usize;
+            // Populate 16 vertices with varying w so `mix_solid` recognizes 3D geometry.
+            for vi in 0..16usize {
+                let off = vb_pa + vi * stride;
+                let w = 1.0f32 + (vi as f32) * 0.25;
+                ram[off..off + 4].copy_from_slice(&(vi as f32).to_le_bytes());
+                ram[off + 4..off + 8].copy_from_slice(&0.0f32.to_le_bytes());
+                ram[off + 8..off + 12].copy_from_slice(&0.5f32.to_le_bytes());
+                ram[off + 12..off + 16].copy_from_slice(&w.to_le_bytes());
+            }
+            // SAFETY: `ram` outlives `mem`.
+            let mem = unsafe { GuestMem::new(ram.as_mut_ptr(), ram.len(), 0) };
+            let barrier = Barrier::new(ram.len() as u64, 0, false);
+            let bh = MockBarrierHost::new();
+            let mut back = MockBack::new(false);
+            back.caps.restart_ok = restart_ok;
+            let mut pbd = PbDraw::new();
+            let mut io = PbDrawIo {
+                arena: &mut arena,
+                landing: None,
+                fe: &mut fe,
+                mem: &mem,
+                barrier: &barrier,
+                barrier_host: &bh,
+                back: &back,
+            };
+            assert!(pbd.start(&mut io));
+            setup_surface(&mut pbd, &mut io, 0x0020_0000, 0x0034_0000);
+            // Set composite matrix row 3 (0x06B0..0x06BC) = (0, 0, 1, 1) so w varies with z/w.
+            pbd.method(0x06B0, 1.0f32.to_bits(), &mut io);
+            pbd.method(0x06BC, 1.0f32.to_bits(), &mut io);
+            pbd.method(0x1720, vb_pa as u32, &mut io);
+            pbd.method(0x1760, ((stride as u32) << 8) | (4 << 4) | 2, &mut io);
+
+            // Check `same()` reports unchanged register & constant writes accurately.
+            let mut cload = pbd.cload();
+            assert!(pbd.same(0x06B0, 1.0f32.to_bits(), &mut cload));
+            assert!(!pbd.same(0x06B0, 2.0f32.to_bits(), &mut cload));
+
+            // Draw 1: triangle strip (0, 1, 2, 3), hinted next is triangle list (5).
+            pbd.method(0x17FC, PT_TRIANGLESTRIP, &mut io);
+            for v in [0u32, 1, 2, 3] {
+                pbd.method(0x1808, v, &mut io);
+            }
+            pbd.set_next_begin(PT_TRIANGLELIST, 0);
+            pbd.method(0x17FC, 0, &mut io);
+            assert!(pbd.join_active());
+
+            // Draw 2: triangle list (4, 5, 6), hinted next is quads (8).
+            pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+            for v in [4u32, 5, 6] {
+                pbd.method(0x1808, v, &mut io);
+            }
+            pbd.set_next_begin(PT_QUADLIST, 0);
+            pbd.method(0x17FC, 0, &mut io);
+            assert!(pbd.join_active());
+
+            // Draw 3: quad (7, 8, 9, 10), no next draw -> emits single merged draw!
+            pbd.method(0x17FC, PT_QUADLIST, &mut io);
+            for v in [7u32, 8, 9, 10] {
+                pbd.method(0x1808, v, &mut io);
+            }
+            pbd.set_next_begin(0, 0);
+            pbd.method(0x17FC, 0, &mut io);
+            assert!(!pbd.join_active());
+
+            let mut draws = Vec::new();
+            while let Some(c) = cons.pop() {
+                if let HleCmd::Draw(d) = c {
+                    draws.push(d);
+                }
+            }
+            assert_eq!(draws.len(), 1, "3 mixed-primitive draws must merge into 1");
+            let d = draws[0];
+            assert_eq!(d.prim, prim_topology_with_fans(PT_TRIANGLESTRIP, false));
+            if restart_ok {
+                assert_eq!(d.restart, 1);
+                // 4 (strip) + 1 (sep) + 3 (list) + 1 (sep) + 7 (quad -> 3+sep+3) = 16
+                assert_eq!(d.count, 16);
+                // SAFETY: Producer finished writing and committed `d`.
+                let ib = unsafe { reader.read_slice(d.ib_off, 32) }.unwrap();
+                let indices: Vec<u16> =
+                    ib.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+                assert_eq!(
+                    indices,
+                    vec![0, 1, 2, 3, 0xFFFF, 4, 5, 6, 0xFFFF, 7, 8, 9, 0xFFFF, 7, 9, 10]
+                );
+            } else {
+                assert_eq!(d.restart, 0);
+                // Sewn with degenerate bridges instead of 0xFFFF restarts.
+                assert!(d.count > 16);
+                // SAFETY: Producer finished writing and committed `d`.
+                let ib = unsafe { reader.read_slice(d.ib_off, d.count * 2) }.unwrap();
+                let indices: Vec<u16> =
+                    ib.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+                assert!(!indices.contains(&0xFFFF));
+            }
+        }
+    }
+
+    #[test]
+    fn some_bytes_and_vb_recopied_check_detect_in_place_vertex_rewrites() {
+        let a = [1u8; 64];
+        let mut b = [1u8; 64];
+        assert_eq!(some_bytes(&a), some_bytes(&b));
+        b[32] = 99;
+        assert_ne!(some_bytes(&a), some_bytes(&b));
+
+        let mut pbd = PbDraw::new();
+        assert_eq!(pbd.shared().rewritten(), 0);
+        // First copy in frame -> not yet recopied.
+        assert!(!pbd.vb_recopied_check(0x1000, 64, &a));
+        // Second copy with same bytes -> recopied, initializes `was`, not counted as rewritten yet.
+        assert!(pbd.vb_recopied_check(0x1000, 64, &a));
+        assert_eq!(pbd.shared().rewritten(), 0);
+        // Third copy with changed bytes -> detected as rewritten!
+        assert!(pbd.vb_recopied_check(0x1000, 64, &b));
+        assert_eq!(pbd.shared().rewritten(), 1);
     }
 }

@@ -11,12 +11,13 @@
 //!   (or `hle_spirv-vk11/` for Vulkan 1.1 SPIR-V 1.3), and per-title pipeline
 //!   recipes under `hle_pipelines/` for prebuilding on subsequent boots.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle};
@@ -396,19 +397,156 @@ impl RecipeStore {
     }
 }
 
+struct PeriodicSave {
+    dev: Arc<VkDevice>,
+    path: PathBuf,
+    added: u64,
+}
+
+#[derive(Default)]
+struct SaverQueue {
+    writes: VecDeque<(PathBuf, Vec<u8>)>,
+    periodic: Option<PeriodicSave>,
+    busy: bool,
+    stop: bool,
+}
+
+struct SaverShared {
+    mu: Mutex<SaverQueue>,
+    cv: Condvar,
+    vk_cache: Arc<AtomicU64>,
+    live_mu: Arc<Mutex<()>>,
+    saved: Arc<AtomicU64>,
+    last_save: Arc<Mutex<Instant>>,
+}
+
+fn atomic_write_blob(path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let tmp = path.with_extension("bin.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn snapshot_vk_cache(dev: &VkDevice, vk_cache: &AtomicU64, live_mu: &Mutex<()>) -> Option<Vec<u8>> {
+    if dev.is_lost() {
+        return None;
+    }
+    let copy = {
+        let _live = match live_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let live_cache = vk::PipelineCache::from_raw(vk_cache.load(Ordering::Acquire));
+        if live_cache == vk::PipelineCache::null() || dev.is_lost() {
+            return None;
+        }
+        // Merge into an ephemeral copy under `live_mu` so serialization below
+        // does not contend with live cache destruction or render-thread lookups.
+        let empty_ci = vk::PipelineCacheCreateInfo::default();
+        // SAFETY: Creating a temporary empty pipeline cache on `dev`.
+        let Ok(copy) = (unsafe { dev.device().create_pipeline_cache(&empty_ci, None) }) else {
+            return None;
+        };
+        let srcs = [live_cache];
+        // SAFETY: Both `copy` and `live_cache` belong to `dev` and `live_mu` is held.
+        let merged = unsafe { dev.device().merge_pipeline_caches(copy, &srcs) }.is_ok();
+        if !merged {
+            // SAFETY: Cleaning up unused ephemeral cache on merge failure.
+            unsafe {
+                dev.device().destroy_pipeline_cache(copy, None);
+            }
+            return None;
+        }
+        copy
+    };
+    // SAFETY: `copy` is owned exclusively by this call on `dev`.
+    let data = unsafe { dev.device().get_pipeline_cache_data(copy) }.ok();
+    // SAFETY: `copy` is no longer referenced.
+    unsafe {
+        dev.device().destroy_pipeline_cache(copy, None);
+    }
+    data.filter(|b| !b.is_empty())
+}
+
+fn saver_thread_loop(shared: Arc<SaverShared>) {
+    enum Work {
+        Write(PathBuf, Vec<u8>),
+        Periodic(PeriodicSave),
+    }
+
+    loop {
+        let work = {
+            let mut q = match shared.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            loop {
+                if let Some((path, bytes)) = q.writes.pop_front() {
+                    q.busy = true;
+                    break Some(Work::Write(path, bytes));
+                }
+                if let Some(per) = q.periodic.take() {
+                    q.busy = true;
+                    break Some(Work::Periodic(per));
+                }
+                if q.stop {
+                    break None;
+                }
+                q = match shared.cv.wait(q) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+        };
+
+        let Some(job) = work else {
+            return;
+        };
+        match job {
+            Work::Write(path, bytes) => {
+                atomic_write_blob(&path, &bytes);
+            }
+            Work::Periodic(per) => {
+                if let Some(bytes) = snapshot_vk_cache(&per.dev, &shared.vk_cache, &shared.live_mu)
+                {
+                    atomic_write_blob(&per.path, &bytes);
+                    shared.saved.store(per.added, Ordering::Release);
+                    if let Ok(mut last) = shared.last_save.lock() {
+                        *last = Instant::now();
+                    }
+                }
+            }
+        }
+
+        let mut q = match shared.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        q.busy = false;
+        if q.writes.is_empty() && q.periodic.is_none() {
+            shared.cv.notify_all();
+        }
+    }
+}
+
 /// Per-title Vulkan pipeline cache, SPIR-V shader disk cache, and pipeline
 /// recipe recorder.
 pub struct PipelineCache {
-    vk_cache: AtomicU64,
-    live_mu: Mutex<()>,
+    vk_cache: Arc<AtomicU64>,
+    live_mu: Arc<Mutex<()>>,
     blob_path: Option<PathBuf>,
     packs: Mutex<SpvPacks>,
     recipes: Mutex<RecipeStore>,
     added: AtomicU64,
-    saved: AtomicU64,
+    saved: Arc<AtomicU64>,
     spv_hits: AtomicU64,
     spv_misses: AtomicU64,
-    last_save: Mutex<Instant>,
+    last_save: Arc<Mutex<Instant>>,
+    saver: Arc<SaverShared>,
+    saver_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PipelineCache {
@@ -470,17 +608,32 @@ impl PipelineCache {
             recipes = RecipeStore::open(&recipe_dir.join(recipe_name));
         }
 
+        let vk_cache = Arc::new(AtomicU64::new(vk::PipelineCache::null().as_raw()));
+        let live_mu = Arc::new(Mutex::new(()));
+        let saved = Arc::new(AtomicU64::new(0));
+        let last_save = Arc::new(Mutex::new(Instant::now()));
+        let saver = Arc::new(SaverShared {
+            mu: Mutex::new(SaverQueue::default()),
+            cv: Condvar::new(),
+            vk_cache: Arc::clone(&vk_cache),
+            live_mu: Arc::clone(&live_mu),
+            saved: Arc::clone(&saved),
+            last_save: Arc::clone(&last_save),
+        });
+
         Self {
-            vk_cache: AtomicU64::new(vk::PipelineCache::null().as_raw()),
-            live_mu: Mutex::new(()),
+            vk_cache,
+            live_mu,
             blob_path,
             packs: Mutex::new(packs),
             recipes: Mutex::new(recipes),
             added: AtomicU64::new(0),
-            saved: AtomicU64::new(0),
+            saved,
             spv_hits: AtomicU64::new(0),
             spv_misses: AtomicU64::new(0),
-            last_save: Mutex::new(Instant::now()),
+            last_save,
+            saver,
+            saver_thread: Mutex::new(None),
         }
     }
 
@@ -499,19 +652,98 @@ impl PipelineCache {
         self.added.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Saves the `VkPipelineCache` blob to disk via a temporary merged copy
-    /// when new pipelines were compiled since the last save and either `force`
-    /// is `true` or at least 60 seconds have elapsed.
+    fn ensure_saver_started(&self) {
+        let mut slot = match self.saver_thread.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if slot.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.saver);
+        if let Ok(handle) = thread::Builder::new().name("hle.pcache".to_owned()).spawn(move || {
+            saver_thread_loop(shared);
+        }) {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Queues an atomic write of `bytes` to `path` on the background saver
+    /// thread, replacing any not-yet-started queued write to the same `path`.
+    pub fn queue_disk_write(&self, path: PathBuf, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.ensure_saver_started();
+        let mut q = match self.saver.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if q.stop {
+            drop(q);
+            atomic_write_blob(&path, &bytes);
+            return;
+        }
+        if let Some(existing) = q.writes.iter_mut().find(|(p, _)| *p == path) {
+            existing.1 = bytes;
+        } else {
+            q.writes.push_back((path, bytes));
+        }
+        self.saver.cv.notify_one();
+    }
+
+    /// Waits up to `timeout` for all queued background pipeline-cache writes
+    /// to finish, returning `true` if every write completed.
+    #[must_use]
+    pub fn wait_writes(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut q = match self.saver.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while q.busy || q.periodic.is_some() || !q.writes.is_empty() {
+            let Some(rem) = deadline.and_then(|d| d.checked_duration_since(Instant::now())) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, _) = match self.saver.cv.wait_timeout(q, rem) {
+                Ok(r) => r,
+                Err(p) => p.into_inner(),
+            };
+            q = guard;
+        }
+        !q.busy && q.periodic.is_none() && q.writes.is_empty()
+    }
+
+    fn stop_saver(&self) {
+        {
+            let mut q = match self.saver.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            q.stop = true;
+            self.saver.cv.notify_all();
+        }
+        let handle = match self.saver_thread.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    /// Saves the `VkPipelineCache` blob to disk when new pipelines were
+    /// compiled since the last save and either `force` is `true` or at least
+    /// 60 seconds have elapsed, offloading disk I/O to the background saver
+    /// thread.
     pub fn save(&self, dev: &VkDevice, force: bool) {
         let Some(ref path) = self.blob_path else {
             return;
         };
-        let _live = match self.live_mu.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let live_cache = self.vk_cache();
-        if live_cache == vk::PipelineCache::null() || dev.is_lost() {
+        if self.vk_cache() == vk::PipelineCache::null() || dev.is_lost() {
             return;
         }
         let added = self.added.load(Ordering::Acquire);
@@ -525,40 +757,61 @@ impl PipelineCache {
         {
             return;
         }
-
-        // Merge into an ephemeral copy so serialization does not lock the live
-        // cache against render-thread pipeline lookups.
-        let empty_ci = vk::PipelineCacheCreateInfo::default();
-        // SAFETY: Creating a temporary empty pipeline cache on `dev`.
-        let Ok(copy) = (unsafe { dev.device().create_pipeline_cache(&empty_ci, None) }) else {
-            return;
-        };
-        let srcs = [live_cache];
-        // SAFETY: Both `copy` and `live_cache` belong to `dev` and `live_mu` is held.
-        let merged = unsafe { dev.device().merge_pipeline_caches(copy, &srcs) }.is_ok();
-        let data = if merged {
-            // SAFETY: `copy` is a valid pipeline cache on `dev`.
-            unsafe { dev.device().get_pipeline_cache_data(copy) }.ok()
-        } else {
-            None
-        };
-        // SAFETY: `copy` is no longer referenced.
-        unsafe {
-            dev.device().destroy_pipeline_cache(copy, None);
-        }
-
-        if let Some(bytes) = data
-            && !bytes.is_empty()
-        {
-            let tmp = path.with_extension("bin.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::rename(&tmp, path);
-            }
+        if let Some(bytes) = snapshot_vk_cache(dev, &self.vk_cache, &self.live_mu) {
             self.saved.store(added, Ordering::Release);
             if let Ok(mut last) = self.last_save.lock() {
                 *last = Instant::now();
             }
+            self.queue_disk_write(path.clone(), bytes);
         }
+    }
+
+    /// Non-blocking pipeline-cache save using a shared [`Arc<VkDevice>`].
+    ///
+    /// For periodic saves (`force == false`), both Vulkan cache serialization
+    /// and disk I/O run entirely on the background saver thread so the render
+    /// thread never stalls. For forced saves (`force == true`), snapshots the
+    /// current cache immediately and queues the disk write.
+    pub fn save_async(&self, dev: &Arc<VkDevice>, force: bool) {
+        let Some(ref path) = self.blob_path else {
+            return;
+        };
+        if self.vk_cache() == vk::PipelineCache::null() || dev.is_lost() {
+            return;
+        }
+        let added = self.added.load(Ordering::Acquire);
+        let saved = self.saved.load(Ordering::Acquire);
+        if added == saved {
+            return;
+        }
+        if force {
+            if let Some(bytes) = snapshot_vk_cache(dev, &self.vk_cache, &self.live_mu) {
+                self.saved.store(added, Ordering::Release);
+                if let Ok(mut last) = self.last_save.lock() {
+                    *last = Instant::now();
+                }
+                self.queue_disk_write(path.clone(), bytes);
+            }
+            return;
+        }
+        if let Ok(last) = self.last_save.lock()
+            && last.elapsed() < SAVE_INTERVAL
+        {
+            return;
+        }
+        self.ensure_saver_started();
+        let mut q = match self.saver.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if q.stop || q.busy || q.periodic.is_some() || !q.writes.is_empty() {
+            return;
+        }
+        q.periodic = Some(PeriodicSave { dev: Arc::clone(dev), path: path.clone(), added });
+        if let Ok(mut last) = self.last_save.lock() {
+            *last = Instant::now();
+        }
+        self.saver.cv.notify_one();
     }
 
     /// Looks up cached SPIR-V words for `(stage, src)` without invoking a
@@ -625,8 +878,9 @@ impl PipelineCache {
         }
     }
 
-    /// Forces a final cache flush and atomically destroys the `VkPipelineCache`
-    /// handle so concurrent callers observe `null()` and double-destruction is
+    /// Forces a final cache flush, drains and joins the background saver
+    /// thread, and atomically destroys the `VkPipelineCache` handle so
+    /// concurrent callers observe `null()` and double-destruction is
     /// impossible.
     ///
     /// # Safety
@@ -634,6 +888,8 @@ impl PipelineCache {
     /// No concurrent pipeline creation may still use [`Self::vk_cache`].
     pub unsafe fn destroy_shared(&self, dev: &VkDevice) {
         self.save(dev, true);
+        let _ = self.wait_writes(Duration::from_secs(5));
+        self.stop_saver();
         let _live = match self.live_mu.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -659,6 +915,13 @@ impl PipelineCache {
         unsafe {
             self.destroy_shared(dev);
         }
+    }
+}
+
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        let _ = self.wait_writes(Duration::from_secs(5));
+        self.stop_saver();
     }
 }
 
@@ -750,6 +1013,30 @@ mod tests {
         assert_eq!(recipes[0].key_bytes, vec![1, 2, 3, 4]);
         assert_eq!(recipes[0].vsh_tokens, vec![0x10, 0x20, 0x30, 0x40]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_pcache_saver_coalesces_writes_and_joins_cleanly_on_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("xb_gpu_pcache_async_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("title.bin");
+
+        {
+            let pc = PipelineCache::load_disk_only(PipelineCacheConfig {
+                base_dir: Some(dir.clone()),
+                title_id: 0x1234_5678,
+                timedate: 1,
+                vk11: false,
+                variant: String::new(),
+            });
+            pc.queue_disk_write(target.clone(), vec![1, 2, 3, 4]);
+            pc.queue_disk_write(target.clone(), vec![9, 8, 7, 6, 5]);
+            assert!(pc.wait_writes(Duration::from_secs(2)));
+        }
+        assert_eq!(fs::read(&target).unwrap(), vec![9, 8, 7, 6, 5]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

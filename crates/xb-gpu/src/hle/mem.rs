@@ -731,6 +731,7 @@ pub struct Barrier {
     rpt: Mutex<ReportTable>,
     rpt_cv: Condvar,
     rpt_waiting: AtomicBool,
+    synced: AtomicBool,
     traps: AtomicU64,
     waits: AtomicU64,
     wait_ns: AtomicU64,
@@ -788,6 +789,7 @@ impl Barrier {
             rpt: Mutex::new(ReportTable::new()),
             rpt_cv: Condvar::new(),
             rpt_waiting: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
             traps: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
@@ -1412,10 +1414,26 @@ impl Barrier {
         false
     }
 
+    /// Enables or disables push-synchronized mode: when `on` is `true`, the
+    /// guest already catches up with the decoder at each `DMA_PUT` push, so
+    /// [`Self::arm_copied`] skips page-protection overhead on reused vertex
+    /// buffers.
+    #[inline]
+    pub fn set_synced(&self, on: bool) {
+        self.synced.store(on, Ordering::Release);
+    }
+
+    /// Returns `true` when push-synchronized mode is currently enabled.
+    #[inline]
+    #[must_use]
+    pub fn is_synced(&self) -> bool {
+        self.synced.load(Ordering::Acquire)
+    }
+
     /// Arms `[pa, pa + len)` as copied vertex/index data so a subsequent guest
     /// store into those bytes triggers `host.catch_up()`.
     pub fn arm_copied(&self, host: &dyn BarrierHost, pa: u32, len: u32) {
-        if !host.has_catch_up() || !self.in_ram(pa, len) {
+        if self.synced.load(Ordering::Acquire) || !host.has_catch_up() || !self.in_ram(pa, len) {
             return;
         }
         let end = u64::from(pa) + u64::from(len);

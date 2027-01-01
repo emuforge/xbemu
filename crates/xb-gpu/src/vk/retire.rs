@@ -190,19 +190,65 @@ impl RetireQueue {
         }
     }
 
-    /// Removes every entry whose timeline value is `<= completed` (leaving
-    /// parked and later entries in their original order) and passes each
-    /// removed entry to `on_gone`.
-    pub fn reap_with<F: FnMut(RetireEntry)>(&mut self, completed: u64, mut on_gone: F) {
+    /// Removes up to `max` entries whose timeline value is `<= completed`
+    /// (oldest first, leaving parked, later, and remaining completed entries in
+    /// their original order) and passes each removed entry to `on_gone`.
+    ///
+    /// Returns the number of completed entries still left in the queue for a
+    /// subsequent call.
+    pub fn reap_with_limit<F: FnMut(RetireEntry)>(
+        &mut self,
+        completed: u64,
+        mut max: usize,
+        mut on_gone: F,
+    ) -> usize {
         let mut keep = Vec::with_capacity(self.entries.len());
+        let mut left = 0usize;
         for entry in self.entries.drain(..) {
-            if entry.after == RETIRE_PARKED || entry.after > completed {
+            let done = entry.after != RETIRE_PARKED && entry.after <= completed;
+            if !done || max == 0 {
+                if done {
+                    left += 1;
+                }
                 keep.push(entry);
             } else {
                 on_gone(entry);
+                max -= 1;
             }
         }
         self.entries = keep;
+        left
+    }
+
+    /// Removes every entry whose timeline value is `<= completed` (leaving
+    /// parked and later entries in their original order) and passes each
+    /// removed entry to `on_gone`.
+    pub fn reap_with<F: FnMut(RetireEntry)>(&mut self, completed: u64, on_gone: F) {
+        let _ = self.reap_with_limit(completed, usize::MAX, on_gone);
+    }
+
+    /// Destroys up to `max` entries whose timeline value is `<= completed` on
+    /// `device`, returning `(freed_slots, remaining_completed)`.
+    ///
+    /// # Safety
+    ///
+    /// `completed` must reflect a timeline value actually completed by `device`
+    /// so no reaped resource is still in use by the GPU.
+    pub unsafe fn reap_n(
+        &mut self,
+        completed: u64,
+        max: usize,
+        device: &ash::Device,
+    ) -> (Vec<u32>, usize) {
+        let mut freed_slots = Vec::new();
+        let left = self.reap_with_limit(completed, max, |entry| {
+            if entry.slot != 0 {
+                freed_slots.push(entry.slot);
+            }
+            // SAFETY: caller guarantees `completed` has finished on `device`.
+            unsafe { entry.resource.destroy(device) };
+        });
+        (freed_slots, left)
     }
 
     /// Destroys all entries whose timeline value is `<= completed` on `device`
@@ -213,15 +259,8 @@ impl RetireQueue {
     /// `completed` must reflect a timeline value actually completed by `device`
     /// so no reaped resource is still in use by the GPU.
     pub unsafe fn reap(&mut self, completed: u64, device: &ash::Device) -> Vec<u32> {
-        let mut freed_slots = Vec::new();
-        self.reap_with(completed, |entry| {
-            if entry.slot != 0 {
-                freed_slots.push(entry.slot);
-            }
-            // SAFETY: caller guarantees `completed` has finished on `device`.
-            unsafe { entry.resource.destroy(device) };
-        });
-        freed_slots
+        // SAFETY: Caller contract matches `reap_n`.
+        unsafe { self.reap_n(completed, usize::MAX, device).0 }
     }
 
     /// Destroys every queued entry unconditionally (parked and stamped alike).
@@ -234,6 +273,97 @@ impl RetireQueue {
         for entry in self.entries.drain(..) {
             // SAFETY: caller guarantees `device` is idle.
             unsafe { entry.resource.destroy(device) };
+        }
+    }
+}
+
+/// Token-bucket budget pacing gradual destruction of retired Vulkan textures.
+///
+/// Accumulates an eighth of elapsed wall time up to a 2 ms burst cap, sizing
+/// each reaping step from an exponentially smoothed per-texture destruction
+/// cost so hundreds of simultaneously evicted textures (as in Forza Motorsport)
+/// drain across frames without stalling the render thread.
+#[derive(Clone, Copy, Debug)]
+pub struct ReapBucket {
+    tokens_ns: i64,
+    last_at_ns: i64,
+    gone_ns: i64,
+    due: usize,
+}
+
+impl Default for ReapBucket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReapBucket {
+    /// Maximum accumulated burst budget in nanoseconds (2 ms).
+    pub const MAX_TOKENS_NS: i64 = 2_000_000;
+    /// Initial per-object destruction cost estimate in nanoseconds (200 us).
+    pub const INIT_GONE_NS: i64 = 200_000;
+    /// Floor for the EWMA per-object destruction cost estimate (1 us).
+    pub const MIN_GONE_NS: i64 = 1_000;
+
+    /// Creates a fresh [`ReapBucket`] with default cost estimates.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { tokens_ns: 0, last_at_ns: 0, gone_ns: Self::INIT_GONE_NS, due: 0 }
+    }
+
+    /// Resets bucket timing and clears the pending due count.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns `true` when completed retired objects remain from the last
+    /// budgeted reap.
+    #[inline]
+    #[must_use]
+    pub const fn has_due(&self) -> bool {
+        self.due != 0
+    }
+
+    /// Returns the number of completed objects still due after the last
+    /// budgeted reap.
+    #[inline]
+    #[must_use]
+    pub const fn due_count(&self) -> usize {
+        self.due
+    }
+
+    /// Clears the due counter after an on-demand full reap.
+    #[inline]
+    pub fn clear_due(&mut self) {
+        self.due = 0;
+    }
+
+    /// Refills tokens for monotonic timestamp `now_ns` and returns the maximum
+    /// number of retired objects to destroy during this pass.
+    pub fn begin_step(&mut self, now_ns: i64) -> usize {
+        if self.last_at_ns != 0 {
+            let dt = now_ns.saturating_sub(self.last_at_ns).max(0);
+            self.tokens_ns = self.tokens_ns.saturating_add(dt / 8).min(Self::MAX_TOKENS_NS);
+        } else {
+            self.tokens_ns = Self::MAX_TOKENS_NS;
+        }
+        self.last_at_ns = now_ns;
+        if self.tokens_ns <= 0 {
+            return 0;
+        }
+        let step = (self.tokens_ns / self.gone_ns) as usize;
+        step.max(1)
+    }
+
+    /// Records the result of a budgeted reap pass: `freed` objects destroyed in
+    /// `spent_ns` nanoseconds, with `left` completed objects still pending.
+    pub fn end_step(&mut self, freed: usize, spent_ns: i64, left: usize) {
+        self.due = left;
+        if freed > 0 {
+            let spent = spent_ns.max(0);
+            self.tokens_ns = self.tokens_ns.saturating_sub(spent);
+            let per = spent / (freed as i64);
+            self.gone_ns = ((3 * self.gone_ns + per) / 4).max(Self::MIN_GONE_NS);
         }
     }
 }
@@ -272,5 +402,47 @@ mod tests {
         q.reap_with(20, |e| reaped.push(e.slot));
         assert_eq!(reaped, vec![2, 4]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn reap_with_limit_and_token_bucket_pace_large_retire_bursts() {
+        let mut q = RetireQueue::new(16);
+        for slot in 1..=25u32 {
+            q.retire_after(10, slot, RetiredResource::Noop);
+        }
+        q.retire_after(20, 99, RetiredResource::Noop);
+
+        let mut bucket = ReapBucket::new();
+        // First pass gets full 2ms burst -> 2_000_000 / 200_000 = 10 items.
+        let step1 = bucket.begin_step(10_000_000);
+        assert_eq!(step1, 10);
+        let mut freed_slots = Vec::new();
+        let left1 = q.reap_with_limit(10, step1, |e| freed_slots.push(e.slot));
+        assert_eq!(freed_slots.len(), 10);
+        assert_eq!(freed_slots[0], 1);
+        assert_eq!(freed_slots[9], 10);
+        assert_eq!(left1, 15);
+        // Simulate 2.5ms spent -> tokens go negative (-0.5ms), next immediate call yields 0.
+        bucket.end_step(10, 2_500_000, left1);
+        assert!(bucket.has_due());
+        assert_eq!(bucket.due_count(), 15);
+        assert_eq!(bucket.begin_step(10_100_000), 0);
+
+        // After 16ms (one 60 Hz frame), +2ms tokens refill -> net +1.5ms -> drains more.
+        let step2 = bucket.begin_step(26_100_000);
+        assert!(step2 > 0);
+        let mut freed2 = 0usize;
+        let left2 = q.reap_with_limit(10, step2, |_| freed2 += 1);
+        bucket.end_step(freed2, 100_000, left2);
+        assert_eq!(freed2, step2.min(15));
+        assert_eq!(left2, 15 - freed2);
+
+        // On-demand full drain clears remaining completed items while keeping future slot 99.
+        let mut rest = 0usize;
+        q.reap_with(10, |_| rest += 1);
+        bucket.clear_due();
+        assert_eq!(rest, left2);
+        assert!(!bucket.has_due());
+        assert_eq!(q.len(), 1);
     }
 }

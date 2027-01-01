@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
+use crate::pb::strips::strips_gap;
 use crate::vk::dev::VkDevice;
 use crate::vk::quirks::FRAMES_IN_FLIGHT;
 
@@ -30,6 +31,7 @@ pub struct BatchStats {
 /// Per-frame-slot primitive-restart strip draw batcher.
 pub struct StripBatcher {
     enabled: bool,
+    sew: bool,
     buf: vk::Buffer,
     mem: vk::DeviceMemory,
     map: *mut u32,
@@ -43,6 +45,7 @@ pub struct StripBatcher {
     base: u32,
     istart: u32,
     index_count: u32,
+    last_idx: u32,
     draws: u32,
     batches: AtomicU64,
     joined: AtomicU64,
@@ -55,15 +58,17 @@ unsafe impl Send for StripBatcher {}
 impl StripBatcher {
     /// Initializes the strip batcher on `dev`.
     ///
-    /// Automatically disables itself when `XBASED_HLE_BATCH=0`, when the device
-    /// lacks `extendedDynamicState2` (dynamic primitive restart), or if buffer
-    /// allocation fails.
+    /// Automatically disables itself when `XBASED_HLE_BATCH=0` or if buffer
+    /// allocation fails. When `extendedDynamicState2` (dynamic primitive
+    /// restart) is absent, falls back to sewing triangle strips with
+    /// degenerate bridge triangles.
     #[must_use]
     pub fn new(dev: &VkDevice) -> Self {
         let wanted = std::env::var("XBASED_HLE_BATCH").ok().is_none_or(|v| v.trim() != "0");
-        if !wanted || !dev.caps().eds2 {
+        if !wanted {
             return Self::new_disabled();
         }
+        let sew = !dev.caps().eds2;
 
         let total_indices = (FRAMES_IN_FLIGHT as u64) * u64::from(BATCH_SLOT_INDICES);
         let size = total_indices * 4;
@@ -122,6 +127,7 @@ impl StripBatcher {
 
         Self {
             enabled: true,
+            sew,
             buf,
             mem,
             map: ptr.cast::<u32>(),
@@ -135,6 +141,7 @@ impl StripBatcher {
             base: 0,
             istart: 0,
             index_count: 0,
+            last_idx: 0,
             draws: 0,
             batches: AtomicU64::new(0),
             joined: AtomicU64::new(0),
@@ -146,6 +153,7 @@ impl StripBatcher {
     pub const fn new_disabled() -> Self {
         Self {
             enabled: false,
+            sew: false,
             buf: vk::Buffer::null(),
             mem: vk::DeviceMemory::null(),
             map: std::ptr::null_mut(),
@@ -159,6 +167,7 @@ impl StripBatcher {
             base: 0,
             istart: 0,
             index_count: 0,
+            last_idx: 0,
             draws: 0,
             batches: AtomicU64::new(0),
             joined: AtomicU64::new(0),
@@ -170,6 +179,14 @@ impl StripBatcher {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Returns `true` when batching stitches triangle strips via degenerate
+    /// bridge indices instead of dynamic primitive restart.
+    #[inline]
+    #[must_use]
+    pub const fn is_sewing(&self) -> bool {
+        self.sew
     }
 
     /// Returns `true` when a held draw run is waiting to be flushed on `cmd`.
@@ -206,7 +223,11 @@ impl StripBatcher {
         first: u32,
         count: u32,
     ) -> bool {
-        if !self.enabled || count == 0 || !is_batchable_topology(prim) {
+        if !self.enabled
+            || count == 0
+            || !is_batchable_topology(prim)
+            || (self.sew && prim != vk::PrimitiveTopology::TRIANGLE_STRIP)
+        {
             return false;
         }
         if self.active_cb == cmd && self.active_prim == prim {
@@ -309,25 +330,40 @@ impl StripBatcher {
         self.index_count = 0;
     }
 
-    fn write_strip(&mut self, first: u32, count: u32, restart: bool) -> bool {
-        let need = count.saturating_add(u32::from(restart));
+    fn write_strip(&mut self, first: u32, count: u32, next: bool) -> bool {
+        let gap = if !next {
+            0
+        } else if self.sew {
+            strips_gap(self.index_count as usize) as u32
+        } else {
+            1
+        };
+        let need = count.saturating_add(gap);
         if self.pos.saturating_add(need) > self.slot_cap || first < self.base || self.map.is_null()
         {
             return false;
         }
         let mut idx = (self.slot_base + self.pos) as usize;
+        let rel = first - self.base;
         // SAFETY: `self.slot_base + self.pos + need <= FRAMES_IN_FLIGHT * slot_cap`
         // and `self.map` is mapped for the full buffer size.
         unsafe {
-            if restart {
-                self.map.add(idx).write(BATCH_RESTART_INDEX);
+            for g in 0..gap {
+                let w = if !self.sew {
+                    BATCH_RESTART_INDEX
+                } else if g == 0 {
+                    self.last_idx
+                } else {
+                    rel
+                };
+                self.map.add(idx).write(w);
                 idx += 1;
             }
-            let rel = first - self.base;
             for i in 0..count {
                 self.map.add(idx + i as usize).write(rel + i);
             }
         }
+        self.last_idx = rel + count - 1;
         self.pos += need;
         self.index_count += need;
         true
@@ -351,7 +387,8 @@ impl StripBatcher {
 
         let d = dev.device();
         // SAFETY: `self.buf` holds `self.index_count` valid 32-bit indices at
-        // `self.istart * 4`, and `dev.caps().eds2` is verified during `new()`.
+        // `self.istart * 4`; dynamic primitive restart is only toggled when
+        // `!self.sew` (which implies `dev.caps().eds2`).
         unsafe {
             d.cmd_bind_index_buffer(
                 cb,
@@ -359,9 +396,13 @@ impl StripBatcher {
                 u64::from(self.istart) * 4,
                 vk::IndexType::UINT32,
             );
-            set_primitive_restart(dev, cb, true);
+            if !self.sew {
+                set_primitive_restart(dev, cb, true);
+            }
             d.cmd_draw_indexed(cb, self.index_count, 1, 0, self.base as i32, 0);
-            set_primitive_restart(dev, cb, false);
+            if !self.sew {
+                set_primitive_restart(dev, cb, false);
+            }
         }
         self.batches.fetch_add(1, Ordering::Relaxed);
         self.joined.fetch_add(u64::from(self.draws), Ordering::Relaxed);
@@ -406,6 +447,7 @@ mod tests {
         let mut backing = vec![0u32; 64];
         let mut b = StripBatcher {
             enabled: true,
+            sew: false,
             buf: vk::Buffer::null(),
             mem: vk::DeviceMemory::null(),
             map: backing.as_mut_ptr(),
@@ -419,6 +461,7 @@ mod tests {
             base: 10,
             istart: 0,
             index_count: 0,
+            last_idx: 0,
             draws: 0,
             batches: AtomicU64::new(0),
             joined: AtomicU64::new(0),
@@ -435,5 +478,39 @@ mod tests {
         assert!(is_batchable_topology(vk::PrimitiveTopology::TRIANGLE_STRIP));
         assert!(is_batchable_topology(vk::PrimitiveTopology::TRIANGLE_FAN));
         assert!(!is_batchable_topology(vk::PrimitiveTopology::TRIANGLE_LIST));
+    }
+
+    #[test]
+    fn strip_batcher_sew_mode_inserts_even_aligned_degenerate_bridges() {
+        let mut backing = vec![0u32; 64];
+        let mut b = StripBatcher {
+            enabled: true,
+            sew: true,
+            buf: vk::Buffer::null(),
+            mem: vk::DeviceMemory::null(),
+            map: backing.as_mut_ptr(),
+            slot_cap: 32,
+            slot_base: 0,
+            pos: 0,
+            active_cb: vk::CommandBuffer::null(),
+            active_prim: vk::PrimitiveTopology::TRIANGLE_STRIP,
+            first: 0,
+            count: 0,
+            base: 10,
+            istart: 0,
+            index_count: 0,
+            last_idx: 0,
+            draws: 0,
+            batches: AtomicU64::new(0),
+            joined: AtomicU64::new(0),
+        };
+
+        // Odd length 3 -> gap 3 (last, next, next) -> next strip starts at 6 (even).
+        assert!(b.write_strip(10, 3, false));
+        assert!(b.write_strip(20, 4, true));
+        // Total now 10 (even) -> gap 2 (last, next) -> next strip starts at 12 (even).
+        assert!(b.write_strip(30, 3, true));
+        assert_eq!(b.index_count, 15);
+        assert_eq!(&backing[..15], &[0, 1, 2, 2, 10, 10, 10, 11, 12, 13, 13, 20, 20, 21, 22]);
     }
 }

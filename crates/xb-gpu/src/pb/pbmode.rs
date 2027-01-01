@@ -346,6 +346,15 @@ pub trait PbModeHost: Send + Sync {
 
     /// Clears all pending visibility-report barrier state.
     fn report_reset(&self) {}
+
+    /// Enables or disables push-synchronized barrier mode (`push_sync`).
+    fn barrier_set_synced(&self, _on: bool) {}
+
+    /// Returns the cumulative count of rewritten vertex-buffer ranges observed
+    /// by the push-buffer drawer (`push_sync`).
+    fn pbd_rewritten(&self) -> u32 {
+        0
+    }
 }
 
 /// Geometry and surface parameters for a 2D image blit (`NV_CLASS_BLIT`).
@@ -513,6 +522,43 @@ pub trait PbDrawOps: Send {
 
     /// Ends any active run of joined draws before non-3D methods.
     fn run_break(&mut self);
+
+    /// Returns `true` when Kelvin method `m` with value `v` leaves all GPU
+    /// state unchanged (advancing `*cload` on constant writes).
+    fn same(&self, _m: u32, _v: u32, _cload: &mut u32) -> bool {
+        false
+    }
+
+    /// Returns `true` when an indexed strip/mixed-primitive join is open.
+    fn join_active(&self) -> bool {
+        false
+    }
+
+    /// Returns the `DMA_GET` byte offset of the next joined draw's
+    /// `SET_BEGIN_END` (`0` if immediately next).
+    fn join_to(&self) -> u32 {
+        0
+    }
+
+    /// Returns the current transform constant load cursor.
+    fn cload(&self) -> u32 {
+        0
+    }
+
+    /// Returns `true` while a `SET_BEGIN_END` draw is open.
+    fn in_draw(&self) -> bool {
+        false
+    }
+
+    /// Supplies the push-buffer lookahead `(next_prim, to_get)` before
+    /// `SET_BEGIN_END(0)`.
+    fn set_next_begin(&mut self, _next_prim: u32, _to_get: u32) {}
+
+    /// Flushes joined indexed draws unless `(m, v)` on `kelvin` continues them.
+    fn join_check(&mut self, _m: u32, _v: u32, _kelvin: bool) {}
+
+    /// Flushes any joined indexed draws held so far.
+    fn join_flush(&mut self) {}
 
     /// Writes back kept reboot memory when the decoder is stalled.
     fn keep_stalled(&mut self);
@@ -836,10 +882,20 @@ impl FlCostState {
 }
 
 #[derive(Default)]
+struct PushSyncState {
+    on: bool,
+    said: bool,
+    n: u32,
+    with: u32,
+    seen: u32,
+}
+
+#[derive(Default)]
 struct GuestThreadState {
     scout: ScoutState,
     fl: FlState,
     flc: FlCostState,
+    ps: PushSyncState,
 }
 
 /// Shared synchronization state between guest/host threads and the `hle-pb`
@@ -1502,9 +1558,15 @@ struct DecoderBody<D: PbDrawOps> {
     trel_held: u32,
     trel_pending: bool,
 
-    // Live position updated by pusher `at_get` and method/run callbacks
+    // Live position updated by pusher `at_get` / `at_chunk` and method/run callbacks
     cur_dma_base: u32,
+    cur_dma_limit: u32,
+    cur_put: u32,
     cur_get: u32,
+    cur_left: u32,
+    cur_subch: u8,
+    cur_noninc: bool,
+    cur_method: u32,
     cur_sub_active: bool,
     cur_sub_return: u32,
     stats_passes: u32,
@@ -1552,12 +1614,90 @@ impl<D: PbDrawOps> DecoderBody<D> {
             trel_held: 0,
             trel_pending: false,
             cur_dma_base: 0,
+            cur_dma_limit: 0,
+            cur_put: 0,
             cur_get: 0,
+            cur_left: 0,
+            cur_subch: 0,
+            cur_noninc: false,
+            cur_method: 0,
             cur_sub_active: false,
             cur_sub_return: 0,
             stats_passes: 0,
             stats_dirty: false,
         }
+    }
+
+    /// Looks ahead up to 256 words in the already-pushed command stream after
+    /// `SET_BEGIN_END(0)` to find the next `SET_BEGIN_END` primitive when every
+    /// intervening method is a Kelvin no-op or leaves GPU state unchanged.
+    ///
+    /// Returns `(next_prim, to_get)` where `to_get` is the push-buffer offset
+    /// of that `SET_BEGIN_END` word (`0` when no methods came between).
+    fn next_begin(&self) -> (u32, u32) {
+        const NEXT_WORDS: u32 = 256;
+        const NV097_SET_BEGIN_END: u32 = 0x17FC;
+        let first = self.cur_get;
+        let given_end = if self.cur_put > first {
+            self.cur_put
+        } else {
+            self.cur_dma_limit.min(0x0FFF_FFFF) & !3u32
+        };
+        let end = given_end.min(first.saturating_add(4 * NEXT_WORDS));
+        if first >= end {
+            return (0, 0);
+        }
+        let nwords = (end - first).div_ceil(4) as usize;
+        if nwords == 0 || nwords > NEXT_WORDS as usize {
+            return (0, 0);
+        }
+        let mut buf = [0u32; NEXT_WORDS as usize];
+        if !self.shared.mem.read_words(self.cur_dma_base.wrapping_add(first), &mut buf[..nwords]) {
+            return (0, 0);
+        }
+        let mut left = self.cur_left;
+        let mut subch = self.cur_subch;
+        let mut noninc = self.cur_noninc;
+        let mut m = self.cur_method;
+        let mut cload = self.draw.cload();
+        let mut between = false;
+        let mut at = first;
+        for &word in &buf[..nwords] {
+            if left == 0 {
+                if (word & 0xA003_0003) != 0 {
+                    return (0, 0);
+                }
+                m = word & 0x1FFC;
+                subch = ((word >> 13) & 7) as u8;
+                left = (word >> 18) & 0x7FF;
+                noninc = (word & 0x4000_0000) != 0;
+                at = at.wrapping_add(4);
+                continue;
+            }
+            if self.obj_class[(subch & 7) as usize] != NV_CLASS_KELVIN {
+                return (0, 0);
+            }
+            if m == NV097_SET_BEGIN_END {
+                return (word, if between { at } else { 0 });
+            }
+            let unchanged = if m == NV_NO_OPERATION {
+                word == 0
+            } else {
+                m >= 0x0200
+                    && !KELVIN_ACTS[((m >> 2) & 0x7FF) as usize]
+                    && self.draw.same(m, word, &mut cload)
+            };
+            if !unchanged {
+                return (0, 0);
+            }
+            between = true;
+            left -= 1;
+            if !noninc {
+                m = m.wrapping_add(4);
+            }
+            at = at.wrapping_add(4);
+        }
+        (0, 0)
     }
 
     fn sync_draw_mirrors(&self) {
@@ -2211,6 +2351,8 @@ impl<D: PbDrawOps> DecoderBody<D> {
         }
 
         self.cur_dma_base = p.dma_base;
+        self.cur_dma_limit = p.dma_limit;
+        self.cur_put = put;
         self.cur_sub_active = p.sub_active;
         self.cur_sub_return = p.sub_return;
         self.cur_get = p.get;
@@ -2441,13 +2583,27 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
         self.cur_get = get;
     }
 
+    #[inline]
+    fn at_chunk(&mut self, get: u32, left: u32, subch: u8, noninc: bool, method: u32) {
+        self.cur_get = get;
+        self.cur_left = left;
+        self.cur_subch = subch;
+        self.cur_noninc = noninc;
+        self.cur_method = method;
+    }
+
     fn method(&mut self, subch: u8, m: u32, v: u32) -> PbStep {
         self.boundary_take();
         if !self.shared.fifo_open() {
             return PbStep::Hold;
         }
-        let next_get = self.cur_get.wrapping_add(4);
+        let word_get = self.cur_get;
+        let next_get = word_get.wrapping_add(4);
         self.cur_get = next_get;
+        self.cur_left = self.cur_left.saturating_sub(1);
+        if !self.cur_noninc {
+            self.cur_method = self.cur_method.wrapping_add(4);
+        }
         if next_get.wrapping_sub(self.last_get) >= 256 {
             self.publish_get_live();
         }
@@ -2455,6 +2611,9 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
         let sub = (subch & 7) as usize;
         if m == NV_NO_OPERATION && v == 0 {
             return PbStep::Go;
+        }
+        if self.draw.join_active() && word_get >= self.draw.join_to() {
+            self.draw.join_check(m, v, self.obj_class[sub] == NV_CLASS_KELVIN);
         }
         if m == NV_NO_OPERATION
             && self.shared.config.runs_ok
@@ -2495,6 +2654,10 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
         }
         if self.obj_class[sub] == NV_CLASS_KELVIN {
             let step = self.kelvin_act(m, v);
+            if m == 0x17FC && v == 0 && self.draw.in_draw() {
+                let (next_prim, to_get) = self.next_begin();
+                self.draw.set_next_begin(next_prim, to_get);
+            }
             self.draw.method(m, v);
             return step;
         }
@@ -2511,12 +2674,20 @@ impl<D: PbDrawOps> PbSink for DecoderBody<D> {
             return (0, PbStep::Go);
         }
         let sub = (subch & 7) as usize;
+        let word_get = self.cur_get;
+        if self.draw.join_active() && word_get >= self.draw.join_to() {
+            self.draw.join_check(m, 0, self.obj_class[sub] == NV_CLASS_KELVIN);
+        }
         if self.obj_class[sub] == NV_CLASS_KELVIN {
             self.draw.run(m, noninc, words);
         }
         let n = words.len() as u32;
-        let next_get = self.cur_get.wrapping_add(4 * n);
+        let next_get = word_get.wrapping_add(4 * n);
         self.cur_get = next_get;
+        self.cur_left = self.cur_left.saturating_sub(n);
+        if !noninc {
+            self.cur_method = self.cur_method.wrapping_add(4 * n);
+        }
         if next_get.wrapping_sub(self.last_get) >= 256 {
             self.publish_get_live();
         }
@@ -2715,10 +2886,61 @@ impl PbMode {
         self.shared.kick_inner();
     }
 
+    /// Adaptive push synchronization for titles that overwrite vertex buffers
+    /// in place between draws of the same frame: waits for the decoder at
+    /// `DMA_PUT` instead of repeatedly page-protecting and faulting on vertex
+    /// memory.
+    fn push_sync(&self) {
+        const PS_LOOK: u32 = 64;
+        const PS_KEEP: u32 = 256;
+        let on_now = {
+            let gs = self.shared.guest_mu.lock().unwrap_or_else(|e| e.into_inner());
+            gs.ps.on
+        };
+        if on_now {
+            self.catch_up();
+            let synced = self.shared.cur_get.load(Ordering::Acquire)
+                == self.shared.host.gpu_reg(NV_PFIFO_CACHE1_DMA_PUT);
+            self.shared.host.barrier_set_synced(synced);
+        }
+        let r = self.shared.host.pbd_rewritten();
+        let mut gs = self.shared.guest_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let ps = &mut gs.ps;
+        if r != ps.seen {
+            ps.with = ps.with.wrapping_add(1);
+            ps.seen = r;
+        }
+        ps.n = ps.n.wrapping_add(1);
+        let limit = if ps.on { PS_KEEP } else { PS_LOOK };
+        if ps.n < limit {
+            return;
+        }
+        ps.on = ps.with >= PS_LOOK / 2;
+        let turn_off = !ps.on;
+        let log_now = ps.on && !ps.said;
+        if log_now {
+            ps.said = true;
+            log::debug!(
+                target: "gpu",
+                "push_sync active: vertex buffers rewritten in place ({} of {} pushes)",
+                ps.with,
+                ps.n
+            );
+        }
+        ps.n = 0;
+        ps.with = 0;
+        drop(gs);
+        if turn_off {
+            self.shared.host.barrier_set_synced(false);
+        }
+    }
+
     /// Called by the guest vCPU thread after writing `DMA_PUT`: kicks the
-    /// decode thread and applies a frame-latency hold when warranted.
+    /// decode thread, runs adaptive `push_sync`, and applies a frame-latency
+    /// hold when warranted.
     pub fn put(&self) {
         self.kick();
+        self.push_sync();
         self.fl_hold();
     }
 
