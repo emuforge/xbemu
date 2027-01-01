@@ -23,4 +23,4 @@ log = "0.4.35"
 xb-types = { path = "../xb-types" }
 
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))'.dependencies]
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "068ffbc77ed50970cabe0a45cda899983566a5d5" }

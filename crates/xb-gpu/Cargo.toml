@@ -31,4 +31,4 @@ xb-gpu = { path = ".", features = ["testing"] }
 
 # MPL-2.0. The pictures that macOS shows from where they are.
 [target.'cfg(target_os = "macos")'.dependencies]
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "068ffbc77ed50970cabe0a45cda899983566a5d5" }

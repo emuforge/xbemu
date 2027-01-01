@@ -30,7 +30,7 @@ other; when a lower crate needs a machine service, it defines a trait that `xb-c
 | L2 | `xb-devices` | USB OpenHCI 1.0 controller, 4-port root hub, XID gamepad, ACPI/GPIO ports, AC'97 codec interface, nvnet link-down stub |
 | L2 | `xb-gpu` | Pure-Rust NV2A register front end, vblank/PTIMER timing, push-buffer/Kelvin decoder, shader compiler, and `ash` Vulkan 1.1+ renderer |
 | L2 | `xb-apu` | Pure-Rust MCPX APU: registers, 256-voice VP, Motorola DSP56300 GP/EP cores with x86-64 and AArch64 GP JIT, scatter-gather DMA |
-| L3 | `xb-core` | Machine assembly (`Core`), process-lifetime GPU/RAM ownership, `GpuHost`/`ApuHost`/`Bus`/`Platform` wiring, savestates, restarts |
+| L3 | `xb-core` | Machine assembly (`Core`), per-boot GPU/RAM ownership, `GpuHost`/`ApuHost`/`Bus`/`Platform` wiring, savestates, restarts |
 | apps | `apps/xbemu` | Standalone app (`forge-app` wrapper, menu, controls, `--control`, `--core`, Android `NativeActivity`) |
 | apps | `apps/xbemu-core` | Dynamic `forge-c` shared library (`emuforge.h`) for multi-system front ends |
 | apps | `apps/xbemu-lab` | Headless compatibility lab for unattended sweeps, live sessions, and result packing |
@@ -199,10 +199,12 @@ and [Kernel exports](hw/kernel-exports.md). Layout invariants every crate relies
 - `Core::save_state`, `Core::save_state_into`, and `Core::load_state` serialize or restore the
   paused machine ([Savestates](savestates.md)).
 
-**Same-process reload:** Because `xb-gpu` owns one Vulkan device and `Ram` binding per process, the
-first `Core::boot` creates the `Gpu`, `Ram`, `IrqHub`, `WriteTracker`, and shared `PageTable` and
-retains them in `xb-core/src/process.rs`. After `Core::shutdown`, another title of the same RAM
-size (64 MiB retail or 128 MiB debug kit) boots cleanly in the same process with a fresh CPU
-backend, kernel, APU, and devices. Switching RAM sizes or GPU devices requires a new process. Front
-ends call `xb_core::before_exit()` once before process termination to tear down the Vulkan device
-cleanly.
+**Same-process reload:** `xb-gpu` allows one active Vulkan device per process at a time.
+`xb-core/src/process.rs` gates that slot with a per-boot `Claim` and owns the `Gpu`, `Ram`,
+`IrqHub`, `WriteTracker`, and shared `PageTable` in `Arc<Process>`. On `Core::shutdown`,
+`Claim::drop` stops the title, saves its shader caches, detaches `Link`, breaks internal `Arc`
+cycles, and calls `Gpu::shutdown()` to join all renderer threads and destroy the Vulkan device
+before releasing the slot and freeing guest RAM. Another title (including a different RAM size:
+64 MiB retail or 128 MiB debug kit) can then boot cleanly in the same process with zero retained
+threads, GPU memory, or guest RAM. Front ends may still call `xb_core::before_exit()` to mark
+the process as exiting.

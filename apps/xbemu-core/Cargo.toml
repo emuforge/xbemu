@@ -20,5 +20,5 @@ crate-type = ["cdylib"]
 xbemu = { path = "../xbemu", default-features = false, features = ["aa"] }
 xb-core = { path = "../../crates/xb-core" }
 xb-formats = { path = "../../crates/xb-formats" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "068ffbc77ed50970cabe0a45cda899983566a5d5" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "068ffbc77ed50970cabe0a45cda899983566a5d5" }

@@ -3,6 +3,33 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.9
+
+Bugfix release fixing memory, Vulkan device, and thread retention on game exit in multi-system
+front ends and standalone builds.
+
+### Notable changes
+
+- **Clean per-boot GPU and RAM teardown (`xb-core`):** Replaced `Box::leak` in `process.rs` with
+  per-boot `Arc<Process>` ownership. `Core::shutdown()` now saves shader caches, breaks internal
+  `Arc` cycles (`WriteTracker` events and `IrqHub` kick), calls `Gpu::shutdown()` to join all
+  NV2A/Vulkan worker threads and destroy the Vulkan device, and frees the 64/128 MiB guest RAM
+  mapping and 64 MiB command ring arena immediately instead of retaining ~450-550 MB and 10 threads
+  for the rest of the host process lifetime. Also allows sequential boots across different RAM
+  sizes (64 MiB retail and 128 MiB debug kit) in the same process.
+- **Shared `forge` `068ffbc` resource cleanup (`forge-app`):** Reuses a single long-lived `gilrs`
+  gamepad subsystem instead of creating a duplicate instance on pause-menu open or per session,
+  releases imported GPU interop / DMA-BUF / `AHardwareBuffer` / Metal buffers before core drop,
+  and trims glibc malloc arenas on Linux when a game ends.
+
+### Documentation and attribution
+
+- [Using xbemu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Performance](performance.md) | [Architecture](architecture.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md)
+- Credits and GPL-3.0-or-later lineage: [Attribution](../ATTRIBUTION.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/)
+
 ## 0.1.8
 
 Broad emulation accuracy, stability, and performance update across NV2A GPU, x86 CPU, MCPX audio,
