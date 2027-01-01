@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::asm::patch_rel32;
 use crate::host::ExecRegion;
 use crate::mem::Memory;
+use crate::sites::SiteSet;
 use crate::stubs::{self, L1_BITS, L1_SLOT, Stubs};
 use crate::translate::{ExitSite, InsnMap, Translation};
 
@@ -68,6 +69,11 @@ struct Block {
     /// Offset of its code in the region, and the code's length.
     code: u32,
     len: u32,
+    /// Entry offset relative to `code` for normal / backward-edge entry
+    /// (0 for a watched block, or the inline self-check for an unwatched one).
+    entry_poll: u32,
+    /// Entry offset relative to `code` for forward-edge chaining (skips the
+    /// kick poll on watched blocks; still runs the self-check on unwatched ones).
     entry_nopoll: u32,
     map: Vec<InsnMap>,
     exits: Vec<ExitSite>,
@@ -113,6 +119,9 @@ pub(crate) struct Cache {
     incoming: Map<Vec<(u32, u32)>>,
     by_host: BTreeMap<u32, u32>,
     stats: Map<PageStats>,
+    /// Physical page numbers no longer write-protected (mixed code+data pages):
+    /// blocks covering them emit an inline byte-compare self-check at entry.
+    unwatched: SiteSet,
     scratch_map: Vec<InsnMap>,
     scratch_len: usize,
     /// Bumped whenever a block dies.
@@ -149,6 +158,7 @@ impl Cache {
             incoming: Map::default(),
             by_host: BTreeMap::new(),
             stats: Map::default(),
+            unwatched: SiteSet::default(),
             scratch_map: Vec::new(),
             scratch_len: 0,
             generation: 0,
@@ -186,6 +196,12 @@ impl Cache {
     /// Blocks translated and whole-cache flushes so far.
     pub(crate) fn counters(&self) -> (u64, u64) {
         (self.translated, self.flushes)
+    }
+
+    /// Physical page numbers that are no longer write-protected and require
+    /// inline self-checks on blocks touching them.
+    pub(crate) fn unwatched_ppns(&self) -> &SiteSet {
+        &self.unwatched
     }
 
     fn addr(&self, off: usize) -> u64 {
@@ -255,9 +271,10 @@ impl Cache {
     /// (back) in the dispatcher's table.
     pub(crate) fn lookup(&mut self, eip: u32) -> Option<u64> {
         let id = *self.by_eip.get(&eip)?;
-        let code = self.addr(self.blocks[id as usize].as_ref()?.code as usize);
-        self.l1_set(eip, code);
-        Some(code)
+        let b = self.blocks[id as usize].as_ref()?;
+        let entry = self.addr(b.code as usize + b.entry_poll as usize);
+        self.l1_set(eip, entry);
+        Some(entry)
     }
 
     /// Where the next block will be placed. Flushes the cache first if it
@@ -312,6 +329,7 @@ impl Cache {
             eip,
             code: code as u32,
             len: t.code.len() as u32,
+            entry_poll: t.entry_poll,
             entry_nopoll: t.entry_nopoll,
             map: t.map,
             exits: t.exits,
@@ -338,16 +356,18 @@ impl Cache {
                 }
             }
         }
-        let entry = self.addr(code);
+        let entry = self.addr(code + block.entry_poll as usize);
         self.l1_set(eip, entry);
         self.translated += 1;
         entry
     }
 
     /// Points an exit of the block at region offset `from_code` at `target`:
-    /// through the kick poll for a backward edge, past it otherwise.
+    /// through the kick poll for a backward edge, past it otherwise (or
+    /// through the inline self-check on unwatched pages).
     fn chain(&self, from_code: usize, e: &ExitSite, target: &Block) {
-        let to = target.code as usize + if e.backward { 0 } else { target.entry_nopoll as usize };
+        let to = target.code as usize
+            + if e.backward { target.entry_poll as usize } else { target.entry_nopoll as usize };
         // SAFETY: `patch` is the offset of a rel32 inside a live block, and
         // translated code is not running (see the module's documentation).
         unsafe { patch_rel32(self.region.ptr().add(from_code + e.patch as usize), self.addr(to)) };
@@ -407,6 +427,14 @@ impl Cache {
         }
     }
 
+    /// Drops the block starting at `eip`, if there is one (used when an
+    /// unwatched page's inline self-check detects modified guest bytes).
+    pub(crate) fn kill_eip(&mut self, eip: u32, mem: &Memory) {
+        if let Some(&id) = self.by_eip.get(&eip) {
+            self.kill(id, mem);
+        }
+    }
+
     /// Drops the blocks with bytes on guest virtual `[va, va + len)`.
     pub(crate) fn invalidate_virtual(&mut self, va: u32, len: u32, mem: &Memory) {
         if len == 0 {
@@ -451,10 +479,11 @@ impl Cache {
     ///
     /// A write that lands outside every block's bytes is data beside code
     /// (the XDK's libraries keep their variables in their code sections).
-    /// A page that takes such writes continuously stops being protected:
+    /// A page that takes such writes continuously stops being write-protected:
     /// each one costs a fault and the retranslation of the page's blocks.
-    /// From then on a change of the code on that page is not noticed, as in
-    /// the reference.
+    /// From then on, blocks touching that page emit an inline byte-compare
+    /// self-check at entry so dynamically rewritten code (as in Scaler) is
+    /// retranslated instead of running stale host code.
     pub(crate) fn code_written(&mut self, pa: u32, mem: &Memory) {
         let ppn = pa >> 12;
         let off = pa & 0xFFF;
@@ -484,8 +513,9 @@ impl Cache {
         s.hits += 1;
         if s.hits >= SMC_DATA_HITS && !s.unwatched {
             s.unwatched = true;
+            self.unwatched.insert(ppn);
             log::debug!(target: "cpu",
-                "code page at physical {:#010x} is written all the time (data beside code): not watched any more",
+                "code page at physical {:#010x} is written all the time (data beside code): using inline self-check",
                 ppn << 12);
         }
     }

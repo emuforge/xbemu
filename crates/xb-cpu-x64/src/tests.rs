@@ -845,3 +845,272 @@ fn zero_base_runs_memory_strings_calls_and_null_faults() {
         Exit::Exception { vector: 14, error_code: 0, address: 0x10 }
     );
 }
+
+#[test]
+fn mmio_register_compares_and_tests_match_host_flags_at_sites() {
+    const MMIO: u32 = 0xFD00_0000;
+    const PASSES: u32 = 4;
+    const ARITH: u32 = 0x8D5;
+    // Nine MMIO register compare/test instructions covering 0x38..=0x3B and
+    // 0x84..=0x85 across 8-, 16-, and 32-bit widths and high-byte registers.
+    let (mut cpu, ram) = machine();
+    cpu.map_mmio(MMIO, MMIO, 0x1000);
+    let s = asm32(|c| {
+        let mut top = c.create_label();
+        c.mov(esi, MMIO)?;
+        c.mov(edi, t::DATA)?;
+        c.mov(eax, 0x0000_BB80)?; // al=0x80, ah=0xBB
+        c.mov(ebx, 0x8899_AABBu32)?;
+        c.mov(edx, 0x8000_0001u32)?;
+        c.mov(ebp, 0x0000_0080)?;
+        c.mov(ecx, PASSES)?;
+        c.set_label(&mut top)?;
+        // 0x39: cmp dword [esi+0x00], ebx (equal)
+        c.cmp(dword_ptr(esi), ebx)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x3B: cmp edx, dword [esi+0x04] (signed overflow + borrow)
+        c.cmp(edx, dword_ptr(esi + 4))?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x38: cmp byte [esi+0x08], al (0xBB - 0x80 = 0x3B)
+        c.cmp(byte_ptr(esi + 8), al)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x3A: cmp ah, byte [esi+0x09] (0xBB - 0xBB = 0)
+        c.cmp(ah, byte_ptr(esi + 9))?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x66 0x39: cmp word [esi+0x0A], dx (0xAABB - 0x0001)
+        c.cmp(word_ptr(esi + 0x0A), dx)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x66 0x3B: cmp dx, word [esi+0x0C] (0x0001 - 0xAABB: borrow, OF)
+        c.cmp(dx, word_ptr(esi + 0x0C))?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x84: test byte [esi+0x10], al (0xBB & 0x80 = 0x80: SF, !ZF, !PF)
+        c.test(byte_ptr(esi + 0x10), al)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x66 0x85: test word [esi+0x12], dx (0xAABB & 0x0001 = 1)
+        c.test(word_ptr(esi + 0x12), dx)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        // 0x85: test dword [esi+0x14], ebp (0x8899_AABB & 0x80 = 0x80)
+        c.test(dword_ptr(esi + 0x14), ebp)?;
+        c.pushfd()?;
+        c.pop(dword_ptr(edi))?;
+        c.add(edi, 4)?;
+        c.dec(ecx)?;
+        c.jnz(top)
+    });
+    let mut bus = RecBus { read_value: 0x8899_AABB, ..RecBus::default() };
+    s.run(&mut cpu, ram.bytes(), &mut bus).unwrap();
+    // Pass 0 executed via host single-step (hardware flags); passes 1..PASSES
+    // executed through sites::decode + sites::cmp_flags.
+    for pass in 1..PASSES {
+        for idx in 0..9u32 {
+            let want = ram.read_u32(t::DATA + 4 * idx) & ARITH;
+            let got = ram.read_u32(t::DATA + 4 * (pass * 9 + idx)) & ARITH;
+            assert_eq!(
+                got, want,
+                "site pass {pass} op {idx}: flags {got:#x} != hardware {want:#x}"
+            );
+        }
+    }
+    let st = cpu.stats();
+    assert_eq!(st.mmio, u64::from(9 * PASSES));
+    assert_eq!(st.mmio_sites, u64::from(9 * (PASSES - 1)));
+}
+
+#[test]
+fn self_check_retranslates_modified_code_on_an_unwatched_page() {
+    let (mut cpu, ram) = machine();
+    // Place two helpers on the same page as the data counter at CODE + 0x800:
+    // - `helper` at CODE + 0x200 (ordinary short block)
+    // - `edge_helper` at CODE + 0xFFA (6 bytes at the very end of the 4 KiB
+    //   page, exercising page-contained `part` masking in `code_reads`)
+    // Run 100 iterations to trip the unwatched threshold (64 data writes),
+    // then patch both helpers directly on the unwatched page and verify
+    // subsequent calls run the new code while preserving live guest flags.
+    let helper = t::CODE + 0x200;
+    let edge_helper = t::CODE + 0xFFA;
+    let s = asm32(|c| {
+        let mut warm = c.create_label();
+        c.xor(edx, edx)?;
+        c.mov(dword_ptr(t::CODE + 0x800), 0)?;
+        c.mov(ecx, 100)?;
+        c.set_label(&mut warm)?;
+        c.inc(dword_ptr(t::CODE + 0x800))?;
+        c.call(u64::from(helper))?;
+        c.add(edx, eax)?;
+        c.call(u64::from(edge_helper))?;
+        c.add(edx, eax)?;
+        c.dec(ecx)?;
+        c.jnz(warm)?;
+        // Patch `mov eax, 10` at `helper` to `mov eax, 99` and `mov eax, 5`
+        // at `edge_helper` to `mov eax, 77` directly on the unwatched page.
+        // Also flip unrelated bytes adjacent to both helpers to verify `other`
+        // masks ignore non-code bytes.
+        c.mov(dword_ptr(helper + 1), 99)?;
+        c.mov(byte_ptr(helper + 6), 0x5A)?;
+        c.mov(dword_ptr(edge_helper + 1), 77)?;
+        c.mov(byte_ptr(edge_helper - 1), 0xA5)?;
+        // Set CF=1 and call via direct chained calls; adc proves live flags
+        // survive the inline self-check.
+        c.stc()?;
+        c.call(u64::from(helper))?;
+        c.adc(edx, eax)?;
+        c.stc()?;
+        c.call(u64::from(edge_helper))?;
+        c.adc(edx, eax)?;
+        // Also call indirectly via register (L1 / dispatch entry).
+        c.mov(esi, helper)?;
+        c.clc()?;
+        c.call(esi)?;
+        c.adc(edx, eax)?;
+        c.jmp(u64::from(t::END))
+    })
+    .at(0x200, |c| {
+        c.mov(eax, 10)?;
+        c.ret()
+    })
+    .at(0xFFA, |c| {
+        c.mov(eax, 5)?;
+        c.ret()
+    });
+    ram.bytes()[t::CODE as usize + 0x800..][..4].fill(0);
+    let ctx = s.run(&mut cpu, ram.bytes(), &mut NoBus).unwrap();
+    assert_eq!(ram.read_u32(t::CODE + 0x800), 100);
+    // 100 * (10 + 5) + (99 + CF=1) + (77 + CF=1) + (99 + CF=0) = 1500 + 100 + 78 + 99 = 1777
+    assert_eq!(ctx.regs.gpr[reg::EDX], 1777);
+    let writes = cpu.stats().code_writes;
+    assert!(
+        (64..100).contains(&writes),
+        "page should become unwatched after 64 data writes, got {writes}"
+    );
+}
+
+#[test]
+fn pentium3_rcp_and_rsqrt_match_tables_bit_for_bit() {
+    use crate::p3_approx;
+
+    let (mut cpu, ram) = machine();
+    // Force table emulation so this test exercises the translated SSE2 lookup
+    // sequence on both Intel and AMD hosts.
+    cpu.set_p3_approx(true, true);
+
+    let special: [u32; 16] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x0000_0001,
+        0x807F_FFFF,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x7FC0_0000,
+        0xFFC0_0000,
+        0x7F80_0001,
+        0xFF80_0007,
+        0xBF80_0000,
+        0x3F80_0000,
+        0x4000_0000,
+        0x4040_0000,
+        0x7E7F_FFFF,
+        0x7E80_0000,
+    ];
+
+    // Generate 512 16-byte blocks: first 4 blocks are all special values,
+    // remaining 508 blocks are pseudo-random floats covering all table indices.
+    let mut seed = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as u32
+    };
+    let mut inputs = [0u32; 512 * 4];
+    inputs[..16].copy_from_slice(&special);
+    for slot in &mut inputs[16..] {
+        *slot = next_u32();
+    }
+    let in_bytes: Vec<u8> = inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (is_rsqrt, model) in [(false, p3_approx::rcp as fn(u32) -> u32), (true, p3_approx::rsqrt)] {
+        let s = asm32(|c| {
+            let mut top = c.create_label();
+            c.mov(esi, t::DATA)?;
+            c.mov(edi, t::DATA + 0x2000)?;
+            c.mov(ebx, t::DATA + 0x4000)?;
+            c.mov(ecx, 512)?;
+            c.movaps(xmm7, xmmword_ptr(esi))?;
+            c.movaps(xmm5, xmmword_ptr(esi + 16))?;
+            c.movaps(xmm2, xmmword_ptr(esi + 16))?; // lanes 1..3 must survive scalar op
+            c.set_label(&mut top)?;
+            c.movaps(xmm1, xmmword_ptr(esi))?;
+            // Set CF=1 before op and capture flags right after op.
+            c.stc()?;
+            if is_rsqrt {
+                c.rsqrtps(xmm0, xmm1)?;
+                c.rsqrtss(xmm2, dword_ptr(esi + 4))?;
+                c.rsqrtss(xmm4, xmm5)?;
+            } else {
+                c.rcpps(xmm0, xmm1)?;
+                c.rcpss(xmm2, dword_ptr(esi + 4))?;
+                c.rcpss(xmm4, xmm5)?;
+            }
+            c.setc(al)?;
+            c.add(edx, eax)?;
+            c.movaps(xmmword_ptr(edi), xmm0)?;
+            c.movss(dword_ptr(ebx), xmm2)?;
+            c.add(esi, 16)?;
+            c.add(edi, 16)?;
+            c.add(ebx, 4)?;
+            c.dec(ecx)?;
+            c.jnz(top)?;
+            c.movaps(xmmword_ptr(t::DATA + 0x5000), xmm2)?;
+            c.movaps(xmmword_ptr(t::DATA + 0x5010), xmm7)
+        })
+        .mem(t::DATA, &in_bytes);
+        let ctx = s.run(&mut cpu, ram.bytes(), &mut NoBus).unwrap();
+        assert_eq!(ctx.regs.gpr[reg::EDX], 512, "CF must survive RCP/RSQRT in all 512 passes");
+        for i in 0..512usize {
+            for lane in 0..4usize {
+                let x = inputs[i * 4 + lane];
+                let got = ram.read_u32(t::DATA + 0x2000 + (i * 16 + lane * 4) as u32);
+                let want = model(x);
+                assert_eq!(got, want, "packed block {i} lane {lane}: in={x:#010x}");
+            }
+            let x1 = inputs[i * 4 + 1];
+            let got_ss = ram.read_u32(t::DATA + 0x4000 + (i * 4) as u32);
+            assert_eq!(got_ss, model(x1), "scalar block {i}: in={x1:#010x}");
+        }
+        // Upper lanes of xmm2 must still hold inputs[5..8].
+        for lane in 1..4usize {
+            let got = ram.read_u32(t::DATA + 0x5000 + (lane * 4) as u32);
+            assert_eq!(got, inputs[4 + lane], "scalar op clobbered upper lane {lane}");
+        }
+        // Canary xmm7 must still hold inputs[0..4].
+        for (lane, &want) in inputs.iter().take(4).enumerate() {
+            let got = ram.read_u32(t::DATA + 0x5010 + (lane * 4) as u32);
+            assert_eq!(got, want, "xmm7 lane {lane} changed");
+        }
+    }
+
+    // Misaligned packed memory operand must still raise #GP (vector 13).
+    let s_align = asm32(|c| c.rcpps(xmm0, xmmword_ptr(ebx + 4)));
+    s_align.load(&mut cpu, ram.bytes());
+    let mut ctx_align = s_align.context();
+    assert_eq!(
+        cpu.run(&mut ctx_align, &mut NoBus, RunFlags::default()),
+        Exit::Exception { vector: 13, error_code: 0, address: 0 }
+    );
+}

@@ -46,6 +46,7 @@ use crate::emulate::{Adjust, adjust};
 use crate::frame::{Frame, FrameCell, reason};
 use crate::host::{self, CpuRegistration, PollPages, ShadowStack};
 use crate::mem::Memory;
+use crate::p3_approx;
 use crate::sites::{self, Sites};
 use crate::translate::{
     Env, FLAG_AC, FLAG_IF, GUEST_FLAGS, Mode, decode, effective_address, translate,
@@ -138,6 +139,10 @@ pub struct X64Cpu {
     fpu_live: bool,
     /// Translation cache generation the current `Frame::shadow_rsp` belongs to.
     shadow_gen: u64,
+    /// Emulate `RCPSS`/`RCPPS` via Pentium III tables when the host differs.
+    emulate_rcp: bool,
+    /// Emulate `RSQRTSS`/`RSQRTPS` via Pentium III tables when the host differs.
+    emulate_rsqrt: bool,
 }
 
 /// The x87 part of an `FXSAVE` image: the control, status and tag words,
@@ -282,6 +287,8 @@ impl X64Cpu {
             fx_x87: [0; X87_LEN],
             fpu_live: false,
             shadow_gen: 0,
+            emulate_rcp: !p3_approx::host_rcp_matches_p3(),
+            emulate_rsqrt: !p3_approx::host_rsqrt_matches_p3(),
         })
     }
 
@@ -304,6 +311,14 @@ impl X64Cpu {
     #[cfg(test)]
     pub(crate) fn set_code_limit(&mut self, bytes: usize) {
         self.cache.set_code_limit(bytes, &self.mem);
+    }
+
+    /// Forces Pentium III table emulation for `RCP*` and `RSQRT*` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_p3_approx(&mut self, rcp: bool, rsqrt: bool) {
+        self.emulate_rcp = rcp;
+        self.emulate_rsqrt = rsqrt;
+        self.cache.flush(&self.mem);
     }
 
     fn f(&mut self) -> &mut Frame {
@@ -350,7 +365,10 @@ impl X64Cpu {
             trap: self.trap,
             tables: self.tables,
             sites: self.sites.active(),
+            unwatched_ppns: self.cache.unwatched_ppns(),
             zero_base: self.mem.base() == 0,
+            emulate_rcp: self.emulate_rcp,
+            emulate_rsqrt: self.emulate_rsqrt,
         };
         let t = translate(&env, eip, host, Mode::Block).map_err(Exit::Fatal)?;
         if !t.probe {
@@ -373,7 +391,10 @@ impl X64Cpu {
             trap: self.trap,
             tables: self.tables,
             sites: self.sites.active(),
+            unwatched_ppns: self.cache.unwatched_ppns(),
             zero_base: self.mem.base() == 0,
+            emulate_rcp: self.emulate_rcp,
+            emulate_rsqrt: self.emulate_rsqrt,
         };
         match translate(&env, eip, self.cache.scratch_addr(), Mode::Step(device)) {
             Ok(t) => match self.cache.set_scratch(&t) {
@@ -792,7 +813,10 @@ impl X64Cpu {
             let v = bus.mmio_read(pa, op.bytes as u8);
             let v = if op.bytes == 4 { v } else { v & ((1 << (8 * op.bytes)) - 1) };
             if let Some(kind) = op.cmp {
-                let fl = sites::cmp_flags(eflags, kind, v, op.immv, op.bytes);
+                let other =
+                    if op.cmp_reg { sites::get_reg(&gregs, reg, op.bytes) } else { op.immv };
+                let (lhs, rhs) = if op.cmp_swap { (other, v) } else { (v, other) };
+                let fl = sites::cmp_flags(eflags, kind, lhs, rhs, op.bytes);
                 self.f().eflags = u64::from(fl);
             } else {
                 let (r, nv) =
@@ -1295,6 +1319,11 @@ impl Cpu for X64Cpu {
                     Next::Leave(Exit::Exception { vector: 6, error_code: 0, address: 0 })
                 }
                 reason::UNTRANSLATED => self.untranslated(),
+                reason::STALE => {
+                    let eip = self.f().eip;
+                    self.cache.kill_eip(eip, &self.mem);
+                    Next::Lookup
+                }
                 other => self.fatal(&format!("translated code left with unknown reason {other}")),
             };
         };

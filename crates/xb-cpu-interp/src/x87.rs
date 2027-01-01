@@ -566,7 +566,8 @@ impl InterpCpu {
                 self.fpu.top = (self.fpu.top + 7) & 7;
                 next
             }
-            M::Fnop => next,
+            // 8087/287 coprocessor controls that are NOPs on 387 and later.
+            M::Fnop | M::Fneni | M::Feni | M::Fndisi | M::Fdisi | M::Fnsetpm | M::Fsetpm => next,
             M::Fninit | M::Finit => {
                 self.finit();
                 next

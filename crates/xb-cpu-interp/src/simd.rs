@@ -15,8 +15,8 @@
 //! host's: a NaN operand is returned quieted (the first one if both), an
 //! invalid operation gives the default NaN `0xFFC00000`, MIN and MAX return
 //! the second operand unless the comparison holds, and MXCSR's FTZ flushes
-//! denormal results. `RCPPS` and `RSQRTPS` give the exact quotient where
-//! the processor gives a 12-bit approximation.
+//! denormal results. `RCPSS`/`RCPPS` and `RSQRTSS`/`RSQRTPS` use the exact
+//! Pentium III 12-bit lookup tables (`p3_approx`).
 
 use iced_x86::{Instruction, Mnemonic as M, OpKind, Register};
 use xb_cpu::Bus;
@@ -420,17 +420,17 @@ impl InterpCpu {
     }
 
     fn unop(&self, mn: M, b: u32) -> u32 {
-        if is_nan(b) {
-            return quiet(b);
+        match mn {
+            M::Rcpps | M::Rcpss => crate::p3_approx::rcp(b),
+            M::Rsqrtps | M::Rsqrtss => crate::p3_approx::rsqrt(b),
+            _ => {
+                if is_nan(b) {
+                    return quiet(b);
+                }
+                let r = f32::from_bits(b).sqrt().to_bits();
+                if is_nan(r) { DEFAULT_NAN } else { self.ftz(r) }
+            }
         }
-        let x = f32::from_bits(b);
-        let r = match mn {
-            M::Sqrtps | M::Sqrtss => x.sqrt(),
-            M::Rcpps | M::Rcpss => 1.0 / x,
-            _ => 1.0 / x.sqrt(),
-        }
-        .to_bits();
-        if is_nan(r) { DEFAULT_NAN } else { self.ftz(r) }
     }
 
     /// Packed integer (MMX) instructions; `None` when `ins` is not one.

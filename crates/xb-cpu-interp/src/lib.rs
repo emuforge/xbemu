@@ -35,6 +35,7 @@ mod fast;
 mod flags;
 mod jit;
 mod mem;
+mod p3_approx;
 mod simd;
 mod x87;
 

@@ -903,6 +903,42 @@ pub fn snippets() -> Vec<Snippet> {
         .expect_mem(DATA + 0x48, &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]),
     );
     v.push(
+        Snippet::new("Pentium III RCPSS, RCPPS, RSQRTSS and RSQRTPS", |c| {
+            c.movaps(xmm0, xmmword_ptr(ebx))?;
+            c.rcpps(xmm1, xmm0)?;
+            c.movaps(xmmword_ptr(ebx + 0x20), xmm1)?;
+            c.movaps(xmm2, xmmword_ptr(ebx + 0x10))?;
+            c.rcpss(xmm2, dword_ptr(ebx))?; // replaces lane 0, keeps lanes 1..3
+            c.movaps(xmmword_ptr(ebx + 0x30), xmm2)?;
+            c.rsqrtps(xmm3, xmmword_ptr(ebx + 0x10))?;
+            c.movaps(xmmword_ptr(ebx + 0x40), xmm3)?;
+            c.movaps(xmm4, xmmword_ptr(ebx))?;
+            c.rsqrtss(xmm4, dword_ptr(ebx + 0x14))?; // rsqrtss of 2.0 into lane 0
+            c.movaps(xmmword_ptr(ebx + 0x50), xmm4)
+        })
+        .mem32(DATA, &[0x4040_0000, 0x8000_0000, 0x7E80_0000, 0x7F80_0001])
+        .mem32(DATA + 0x10, &[0x3F80_0000, 0x4000_0000, 0xBF80_0000, 0x8000_0001])
+        .expect_mem32(DATA + 0x20, &[0x3EAA_A000, 0xFF80_0000, 0x0000_0000, 0x7FC0_0001])
+        .expect_mem32(DATA + 0x30, &[0x3EAA_A000, 0x4000_0000, 0xBF80_0000, 0x8000_0001])
+        .expect_mem32(DATA + 0x40, &[0x3F7F_F000, 0x3F34_F800, 0xFFC0_0000, 0xFF80_0000])
+        .expect_mem32(DATA + 0x50, &[0x3F34_F800, 0x8000_0000, 0x7E80_0000, 0x7F80_0001]),
+    );
+    v.push(
+        Snippet::new("8087 and 287 coprocessor NOPs leave x87 state untouched", |c| {
+            c.fld1()?;
+            c.db(&[0xDB, 0xE0])?; // fneni
+            c.db(&[0xDB, 0xE1])?; // fndisi
+            c.db(&[0xDB, 0xE4])?; // fnsetpm
+            c.db(&[0x9B, 0xDB, 0xE0])?; // feni
+            c.db(&[0x9B, 0xDB, 0xE1])?; // fdisi
+            c.db(&[0x9B, 0xDB, 0xE4])?; // fsetpm
+            c.fstp(dword_ptr(ebx))?;
+            c.mov(eax, 42)
+        })
+        .expect(EAX, 42)
+        .expect_mem(DATA, &1.0f32.to_le_bytes()),
+    );
+    v.push(
         Snippet::new("code that writes over an instruction ahead in its own block", |c| {
             // mov byte [imm of the mov below], 7; mov eax, 1 (7 once patched)
             c.db(&[0xC6, 0x05])?;

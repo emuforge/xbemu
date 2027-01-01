@@ -7,9 +7,9 @@
 //! faulted becomes a site instead: the blocks holding it are translated again
 //! with an exit to `run` before it (`reason::SYSOP`), and `run` does the move
 //! (MOV/MOVZX between a register or an immediate and memory) or the compare
-//! (TEST/CMP of memory with an immediate: the flags) against the device
-//! directly. An instruction that turns out to touch ordinary memory, or is
-//! not one of those, goes back to running as translated; after three such
+//! (TEST/CMP of memory with an immediate or a register: the flags) against
+//! the device directly. An instruction that turns out to touch ordinary memory,
+//! or is not one of those, goes back to running as translated; after three such
 //! strikes it stays so.
 
 use std::collections::{HashMap, HashSet};
@@ -98,8 +98,12 @@ pub(crate) struct Op {
     pub(crate) reg: Option<usize>,
     /// MOVZX.
     pub(crate) zx: bool,
-    /// TEST or CMP of memory against `immv`: the flags set.
+    /// TEST or CMP of memory against `immv` or `reg`: the flags set.
     pub(crate) cmp: Option<Cmp>,
+    /// Compare against `reg` instead of `immv`.
+    pub(crate) cmp_reg: bool,
+    /// `CMP reg, memory`: the register is the left operand.
+    pub(crate) cmp_swap: bool,
     /// The memory operand's address, FS's base added.
     pub(crate) addr: u32,
 }
@@ -230,6 +234,19 @@ pub(crate) fn decode(gregs: &[u32; 8], fs_base: u32, p: &[u8; 15]) -> Option<Op>
                 op.immv = imm(&p[i..], op.bytes);
                 i += op.bytes as usize;
             }
+        }
+        // CMP r/m, reg; CMP reg, r/m; TEST r/m, reg
+        // DirectSound polls the APU's method FIFO with `CMP [0xFE820010], ECX`
+        // (Project Gotham Racing executes it thousands of times per frame).
+        0x38..=0x3B | 0x84 | 0x85 => {
+            let (addr, n, reg) = modrm_addr(gregs, &p[i..])?;
+            i += n as usize;
+            op.addr = addr;
+            op.reg = Some(reg);
+            op.cmp = Some(if opc >= 0x84 { Cmp::Test } else { Cmp::Cmp });
+            op.cmp_reg = true;
+            op.cmp_swap = opc == 0x3A || opc == 0x3B;
+            op.bytes = if opc & 1 != 0 { if op16 { 2 } else { 4 } } else { 1 };
         }
         0xA0..=0xA3 => {
             op.addr = rd32(&p[i..]);
@@ -369,6 +386,53 @@ mod tests {
         assert_eq!(decode(&g, 0, &bytes(&[0x01, 0x06])), None);
         // mov eax, ebx: no memory
         assert_eq!(decode(&g, 0, &bytes(&[0x8B, 0xC3])), None);
+
+        // cmp [esi+0x10], ecx (39 4E 10)
+        let op = decode(&g, 0, &bytes(&[0x39, 0x4E, 0x10])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0010, 3, 4, Some(1), Some(Cmp::Cmp), true, false)
+        );
+        // cmp byte [esi+3], ah (38 66 03)
+        let op = decode(&g, 0, &bytes(&[0x38, 0x66, 0x03])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0003, 3, 1, Some(4), Some(Cmp::Cmp), true, false)
+        );
+        // cmp al, byte [esi+5] (3A 46 05)
+        let op = decode(&g, 0, &bytes(&[0x3A, 0x46, 0x05])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0005, 3, 1, Some(0), Some(Cmp::Cmp), true, true)
+        );
+        // cmp dx, word [esi+6] (66 3B 56 06)
+        let op = decode(&g, 0, &bytes(&[0x66, 0x3B, 0x56, 0x06])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0006, 4, 2, Some(2), Some(Cmp::Cmp), true, true)
+        );
+        // test byte [esi+7], bl (84 5E 07)
+        let op = decode(&g, 0, &bytes(&[0x84, 0x5E, 0x07])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0007, 3, 1, Some(3), Some(Cmp::Test), true, false)
+        );
+        // test word [esi+8], di (66 85 7E 08)
+        let op = decode(&g, 0, &bytes(&[0x66, 0x85, 0x7E, 0x08])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0008, 4, 2, Some(7), Some(Cmp::Test), true, false)
+        );
+        // test dword [esi+0x10], ecx (85 4E 10)
+        let op = decode(&g, 0, &bytes(&[0x85, 0x4E, 0x10])).unwrap();
+        assert_eq!(
+            (op.addr, op.len, op.bytes, op.reg, op.cmp, op.cmp_reg, op.cmp_swap),
+            (0xFE82_0010, 3, 4, Some(1), Some(Cmp::Test), true, false)
+        );
+        // cmp eax, ebx (reg-reg): not decoded
+        assert_eq!(decode(&g, 0, &bytes(&[0x39, 0xD8])), None);
+        // test eax, ebx (reg-reg): not decoded
+        assert_eq!(decode(&g, 0, &bytes(&[0x85, 0xD8])), None);
     }
 
     #[test]

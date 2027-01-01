@@ -35,6 +35,7 @@ use iced_x86::{
 use crate::asm::{Asm, AsmError, fr, gmem_seg};
 use crate::frame::{Frame, reason};
 use crate::mem::Memory;
+use crate::p3_approx;
 use crate::sites::SiteSet;
 use crate::stubs::Stubs;
 
@@ -59,9 +60,18 @@ pub(crate) struct Env<'a> {
     /// Instructions that touch device registers (`sites.rs`): a block leaves
     /// to `run` before each.
     pub(crate) sites: &'a SiteSet,
+    /// Physical page numbers no longer write-protected (`cache.rs`): blocks
+    /// spanning any of them emit an inline byte-compare self-check at entry.
+    pub(crate) unwatched_ppns: &'a SiteSet,
     /// Guest address space is mapped at host address 0: emit plain 32-bit
     /// addressing without `GS:` prefixes or `R8` string-instruction fixups.
     pub(crate) zero_base: bool,
+    /// Emulate `RCPSS` / `RCPPS` using the Pentium III 12-bit lookup table
+    /// instead of the host's native instruction.
+    pub(crate) emulate_rcp: bool,
+    /// Emulate `RSQRTSS` / `RSQRTPS` using the Pentium III 12-bit lookup table
+    /// instead of the host's native instruction.
+    pub(crate) emulate_rsqrt: bool,
 }
 
 /// Where a host offset in a translation belongs in guest code.
@@ -95,7 +105,11 @@ pub(crate) struct ExitSite {
 pub(crate) struct Translation {
     /// Host code, assembled for the address given to [`translate`].
     pub(crate) code: Vec<u8>,
-    /// Offset of the entry that skips the kick poll.
+    /// Offset of the normal / backward-edge entry (0 for a watched block, or
+    /// the inline self-check for a block touching an unwatched page).
+    pub(crate) entry_poll: u32,
+    /// Offset of the forward-edge entry that skips the kick poll (still points
+    /// to the inline self-check on unwatched pages).
     pub(crate) entry_nopoll: u32,
     /// One entry per guest instruction, in host order.
     pub(crate) map: Vec<InsnMap>,
@@ -541,6 +555,193 @@ impl Translator<'_> {
         self.a.op2(Code::Or_rm32_imm32, Register::R13D, 0x202u32)?;
         self.a.op1(Code::Push_r64, Register::R13)?;
         self.a.op0(Code::Popfq)?;
+        Ok(())
+    }
+
+    /// Loads the source operand of `RCPSS`/`RCPPS`/`RSQRTSS`/`RSQRTPS` into
+    /// `XMM8`, preserving 16-byte alignment faults on packed memory forms.
+    fn rcp_source(&mut self, i: &Instruction, packed: bool) -> R<()> {
+        match i.op_kind(1) {
+            OpKind::Register => {
+                self.a.op2(Code::Movaps_xmm_xmmm128, Register::XMM8, i.op_register(1))?;
+                Ok(())
+            }
+            OpKind::Memory => {
+                let m = self.mem_operand(i, 0)?;
+                let code = if packed { Code::Movaps_xmm_xmmm128 } else { Code::Movss_xmm_xmmm32 };
+                self.a.op2(code, Register::XMM8, m)?;
+                Ok(())
+            }
+            _ => Err(Fail),
+        }
+    }
+
+    /// Emits Pentium III bit-exact `RCPSS` or `RCPPS` using scratch registers
+    /// `XMM8`-`XMM15`, `R10`, `R11`, and `R13` without touching EFLAGS.
+    fn rcp(&mut self, i: &Instruction, packed: bool) -> R<()> {
+        if i.op_kind(0) != OpKind::Register {
+            return Err(Fail);
+        }
+        let dst = i.op_register(0);
+        self.rcp_source(i, packed)?;
+        const X8: Register = Register::XMM8;
+        const X9: Register = Register::XMM9;
+        const X10: Register = Register::XMM10;
+        const X11: Register = Register::XMM11;
+        const X12: Register = Register::XMM12;
+        const X13: Register = Register::XMM13;
+        const X14: Register = Register::XMM14;
+        const X15: Register = Register::XMM15;
+        const K: Register = Register::R13;
+        const T: Register = Register::R10;
+        let c = |idx: i64| MemoryOperand::with_base_displ(K, idx * 16);
+
+        self.a.mov64_imm(K, (&raw const p3_approx::RCP_CONST.0) as u64)?;
+        self.a.mov64_imm(T, (&raw const p3_approx::RCP_TAB.0) as u64)?;
+
+        // Mantissa: table[(x >> 12) & 0x7FF] << 8
+        self.a.op2(Code::Movaps_xmm_xmmm128, X9, X8)?;
+        self.a.op2(Code::Psrld_xmm_imm8, X9, 12u32)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X9, c(p3_approx::RC_7FF))?;
+        self.a.op2(Code::Pxor_xmm_xmmm128, X10, X10)?;
+        let lanes = if packed { 4 } else { 1 };
+        for lane in 0..lanes {
+            self.a.op3(Code::Pextrw_r32_xmm_imm8, Register::R11D, X9, 2 * lane)?;
+            self.a.op2(
+                Code::Movzx_r32_rm16,
+                Register::R11D,
+                MemoryOperand::with_base_index_scale(T, Register::R11, 2),
+            )?;
+            self.a.op3(Code::Pinsrw_xmm_r32m16_imm8, X10, Register::R11D, 2 * lane)?;
+        }
+        self.a.op2(Code::Pslld_xmm_imm8, X10, 8u32)?;
+
+        // Exponent: 253 - e
+        self.a.op2(Code::Movaps_xmm_xmmm128, X13, X8)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X13, c(p3_approx::RC_ABS))?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X13)?;
+        self.a.op2(Code::Psrld_xmm_imm8, X11, 23u32)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X12, c(p3_approx::RC_253))?;
+        self.a.op2(Code::Psubd_xmm_xmmm128, X12, X11)?;
+        self.a.op2(Code::Pslld_xmm_imm8, X12, 23u32)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X12, X10)?;
+
+        // Masks: zero/denormal (X14), NaN (X15), infinity/underflow (X9)
+        self.a.op2(Code::Movaps_xmm_xmmm128, X14, c(p3_approx::RC_MINNORM))?;
+        self.a.op2(Code::Pcmpgtd_xmm_xmmm128, X14, X13)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X15, X13)?;
+        self.a.op2(Code::Pcmpgtd_xmm_xmmm128, X15, c(p3_approx::RC_INF))?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X9, X13)?;
+        self.a.op2(Code::Pcmpgtd_xmm_xmmm128, X9, c(p3_approx::RC_UNDER))?;
+
+        // Select stronger special cases last, then apply input sign.
+        self.a.op2(Code::Pandn_xmm_xmmm128, X9, X12)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X10, X15)?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X10, X9)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X8)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X11, c(p3_approx::RC_QUIET))?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X11, X15)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X10, X11)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X14)?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X11, X10)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X14, c(p3_approx::RC_INF))?;
+        self.a.op2(Code::Por_xmm_xmmm128, X11, X14)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X8, c(p3_approx::RC_SIGN))?;
+        self.a.op2(Code::Por_xmm_xmmm128, X11, X8)?;
+
+        let store = if packed { Code::Movaps_xmm_xmmm128 } else { Code::Movss_xmm_xmmm32 };
+        self.a.op2(store, dst, X11)?;
+        Ok(())
+    }
+
+    /// Emits Pentium III bit-exact `RSQRTSS` or `RSQRTPS` using scratch
+    /// registers `XMM8`-`XMM15`, `R10`, `R11`, and `R13` without touching EFLAGS.
+    fn rsqrt(&mut self, i: &Instruction, packed: bool) -> R<()> {
+        if i.op_kind(0) != OpKind::Register {
+            return Err(Fail);
+        }
+        let dst = i.op_register(0);
+        self.rcp_source(i, packed)?;
+        const X8: Register = Register::XMM8;
+        const X9: Register = Register::XMM9;
+        const X10: Register = Register::XMM10;
+        const X11: Register = Register::XMM11;
+        const X12: Register = Register::XMM12;
+        const X13: Register = Register::XMM13;
+        const X14: Register = Register::XMM14;
+        const X15: Register = Register::XMM15;
+        const K: Register = Register::R13;
+        const T: Register = Register::R10;
+        let c = |idx: i64| MemoryOperand::with_base_displ(K, idx * 16);
+
+        self.a.mov64_imm(K, (&raw const p3_approx::RSQRT_CONST.0) as u64)?;
+        self.a.mov64_imm(T, (&raw const p3_approx::RSQRT_TAB.0) as u64)?;
+
+        // Mantissa: table[(x >> 13) & 0x7FF] << 8
+        self.a.op2(Code::Movaps_xmm_xmmm128, X9, X8)?;
+        self.a.op2(Code::Psrld_xmm_imm8, X9, 13u32)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X9, c(p3_approx::RS_7FF))?;
+        self.a.op2(Code::Pxor_xmm_xmmm128, X10, X10)?;
+        let lanes = if packed { 4 } else { 1 };
+        for lane in 0..lanes {
+            self.a.op3(Code::Pextrw_r32_xmm_imm8, Register::R11D, X9, 2 * lane)?;
+            self.a.op2(
+                Code::Movzx_r32_rm16,
+                Register::R11D,
+                MemoryOperand::with_base_index_scale(T, Register::R11, 2),
+            )?;
+            self.a.op3(Code::Pinsrw_xmm_r32m16_imm8, X10, Register::R11D, 2 * lane)?;
+        }
+        self.a.op2(Code::Pslld_xmm_imm8, X10, 8u32)?;
+
+        // Exponent: 190 - (e + 1) / 2
+        self.a.op2(Code::Movaps_xmm_xmmm128, X13, X8)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X13, c(p3_approx::RS_ABS))?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X13)?;
+        self.a.op2(Code::Psrld_xmm_imm8, X11, 23u32)?;
+        self.a.op2(Code::Paddd_xmm_xmmm128, X11, c(p3_approx::RS_ONE))?;
+        self.a.op2(Code::Psrld_xmm_imm8, X11, 1u32)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X12, c(p3_approx::RS_190))?;
+        self.a.op2(Code::Psubd_xmm_xmmm128, X12, X11)?;
+        self.a.op2(Code::Pslld_xmm_imm8, X12, 23u32)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X12, X10)?;
+
+        // Masks: zero/denormal (X14), NaN (X15)
+        self.a.op2(Code::Movaps_xmm_xmmm128, X14, c(p3_approx::RS_MINNORM))?;
+        self.a.op2(Code::Pcmpgtd_xmm_xmmm128, X14, X13)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X15, X13)?;
+        self.a.op2(Code::Pcmpgtd_xmm_xmmm128, X15, c(p3_approx::RS_INF))?;
+
+        // +infinity -> +0.0
+        self.a.op2(Code::Movaps_xmm_xmmm128, X9, X13)?;
+        self.a.op2(Code::Pcmpeqd_xmm_xmmm128, X9, c(p3_approx::RS_INF))?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X9, X12)?;
+
+        // Negative values (including -infinity) -> default quiet NaN
+        self.a.op2(Code::Movaps_xmm_xmmm128, X10, X8)?;
+        self.a.op2(Code::Psrad_xmm_imm8, X10, 31u32)?;
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X10)?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X10, X9)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X11, c(p3_approx::RS_DNAN))?;
+        self.a.op2(Code::Por_xmm_xmmm128, X10, X11)?;
+
+        // NaN -> quieted (overrides negative)
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X8)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X11, c(p3_approx::RS_QUIET))?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X11, X15)?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X15, X10)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X15, X11)?;
+
+        // Zero or denormal -> infinity with input sign (overrides negative)
+        self.a.op2(Code::Movaps_xmm_xmmm128, X11, X8)?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X11, c(p3_approx::RS_SIGN))?;
+        self.a.op2(Code::Por_xmm_xmmm128, X11, c(p3_approx::RS_INF))?;
+        self.a.op2(Code::Pand_xmm_xmmm128, X11, X14)?;
+        self.a.op2(Code::Pandn_xmm_xmmm128, X14, X15)?;
+        self.a.op2(Code::Por_xmm_xmmm128, X14, X11)?;
+
+        let store = if packed { Code::Movaps_xmm_xmmm128 } else { Code::Movss_xmm_xmmm32 };
+        self.a.op2(store, dst, X14)?;
         Ok(())
     }
 
@@ -1248,6 +1449,14 @@ impl Translator<'_> {
                 self.generic(i)?;
                 Ok(Flow::Continue)
             }
+            Mnemonic::Rcpss | Mnemonic::Rcpps if self.env.emulate_rcp => {
+                self.rcp(i, i.mnemonic() == Mnemonic::Rcpps)?;
+                Ok(Flow::Continue)
+            }
+            Mnemonic::Rsqrtss | Mnemonic::Rsqrtps if self.env.emulate_rsqrt => {
+                self.rsqrt(i, i.mnemonic() == Mnemonic::Rsqrtps)?;
+                Ok(Flow::Continue)
+            }
             _ => {
                 self.generic(i)?;
                 Ok(Flow::Continue)
@@ -1286,7 +1495,8 @@ pub(crate) fn translate(
         t.a.op2(Code::Mov_r64_rm64, Register::R11, fr(Frame::POLL_PTR))?;
         t.a.op2(Code::Mov_r8_rm8, Register::R11L, MemoryOperand::with_base(Register::R11))?;
     }
-    let entry_nopoll = t.a.len() as u32;
+    let mut entry_poll = 0u32;
+    let mut entry_nopoll = t.a.len() as u32;
 
     let mut at = eip;
     let mut n = 0usize;
@@ -1405,7 +1615,144 @@ pub(crate) fn translate(
         t.a.jmp(host + c.back as u64);
     }
 
-    Ok(Translation { code: t.a.bytes().to_vec(), entry_nopoll, map: t.map, exits, dep_end, probe })
+    if block && !probe {
+        let last = ((dep_end - 1) >> 12).min(0xF_FFFF) as u32;
+        let needs_check = (eip >> 12..=last).any(|vpn| {
+            let pte = env.mem.pte(vpn << 12);
+            pte.is_ram() && env.unwatched_ppns.contains(&(pte.pa() >> 12))
+        });
+        if needs_check {
+            let len = (dep_end.min(0x1_0000_0000) - u64::from(eip)) as u32;
+            if let Some(check_off) = emit_self_check(&mut t, eip, len, host, stubs.exit)? {
+                entry_poll = check_off;
+                entry_nopoll = check_off;
+            }
+        }
+    }
+
+    Ok(Translation {
+        code: t.a.bytes().to_vec(),
+        entry_poll,
+        entry_nopoll,
+        map: t.map,
+        exits,
+        dep_end,
+        probe,
+    })
+}
+
+/// One 16-byte page-contained read used by [`emit_self_check`].
+struct CodeRead {
+    va: u32,
+    /// True when only a subrange of the 16 bytes belongs to the block.
+    part: bool,
+    /// Mask of bytes outside the block (`0xFF` ignored, `0x00` compared).
+    other: [u8; 16],
+}
+
+/// Splits guest range `[va, va + len)` into page-contained 16-byte reads so
+/// self-check never crosses onto an adjacent (possibly unmapped) page.
+fn code_reads(va: u32, len: u32) -> Vec<CodeRead> {
+    let mut out = Vec::new();
+    let end = u64::from(va) + u64::from(len);
+    let mut at = u64::from(va);
+    while at < end {
+        let page = at & !0xFFFu64;
+        let stop = end.min(page + 0x1000);
+        if stop - at < 16 {
+            let rva = at.min(page + 0xFF0) as u32;
+            let mut other = [0u8; 16];
+            for (i, slot) in other.iter_mut().enumerate() {
+                let addr = u64::from(rva) + i as u64;
+                *slot = if addr >= at && addr < stop { 0x00 } else { 0xFF };
+            }
+            out.push(CodeRead { va: rva, part: true, other });
+        } else {
+            let mut cur = at;
+            while cur + 16 < stop {
+                out.push(CodeRead { va: cur as u32, part: false, other: [0; 16] });
+                cur += 16;
+            }
+            out.push(CodeRead { va: (stop - 16) as u32, part: false, other: [0; 16] });
+        }
+        at = stop;
+    }
+    out
+}
+
+/// Emits an inline SSE2 byte-compare preamble at the tail of the block for
+/// blocks touching unwatched pages, preserving all guest registers and flags.
+///
+/// If all guest bytes in `[eip, eip + len)` still match the snapshot taken at
+/// translation time, execution jumps to `host` (block start). Otherwise it
+/// exits with [`reason::STALE`] so `X64Cpu::run` kills and retranslates the
+/// block.
+fn emit_self_check(
+    t: &mut Translator<'_>,
+    eip: u32,
+    len: u32,
+    host: u64,
+    exit_stub: u64,
+) -> Result<Option<u32>, String> {
+    let reads = code_reads(eip, len);
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    let mut copies = Vec::with_capacity(reads.len());
+    for r in &reads {
+        let mut buf = [0u8; 16];
+        if t.env.mem.read(r.va, &mut buf) != 16 {
+            return Ok(None);
+        }
+        copies.push(buf);
+    }
+    while t.a.ip() & 15 != 0 {
+        t.a.raw(&[0xCC]);
+    }
+    let copy_addr = t.a.ip();
+    for buf in &copies {
+        t.a.raw(buf);
+    }
+    let mut other_addr = t.a.ip();
+    for r in &reads {
+        if r.part {
+            t.a.raw(&r.other);
+        }
+    }
+    let check_off = t.a.len() as u32;
+    t.map.push(InsnMap { host_off: check_off, eip, borrow: 0 });
+    let seg = t.guest_seg();
+    for (idx, r) in reads.iter().enumerate() {
+        let x = if idx == 0 { Register::XMM8 } else { Register::XMM9 };
+        t.a.op2(Code::Mov_r32_imm32, Register::R11D, r.va)?;
+        let src = MemoryOperand::new(Register::R11, Register::None, 1, 0, 0, false, seg);
+        t.a.op2(Code::Movdqu_xmm_xmmm128, x, src)?;
+        let copy_op =
+            MemoryOperand::with_base_displ(Register::RIP, (copy_addr + (16 * idx) as u64) as i64);
+        t.a.op2(Code::Pcmpeqb_xmm_xmmm128, x, copy_op)?;
+        if r.part {
+            let other_op = MemoryOperand::with_base_displ(Register::RIP, other_addr as i64);
+            t.a.op2(Code::Por_xmm_xmmm128, x, other_op)?;
+            other_addr += 16;
+        }
+        if idx != 0 {
+            t.a.op2(Code::Pand_xmm_xmmm128, Register::XMM8, Register::XMM9)?;
+        }
+    }
+    t.a.op2(Code::Pmovmskb_r32_xmm, Register::R11D, Register::XMM8)?;
+    t.a.op2(Code::Mov_r64_rm64, Register::R10, Register::RCX)?;
+    t.a.op2(
+        Code::Lea_r32_m,
+        Register::ECX,
+        MemoryOperand::with_base_displ(Register::R11, -0xFFFF),
+    )?;
+    let same = t.a.jrcxz();
+    t.a.op2(Code::Mov_r64_rm64, Register::RCX, Register::R10)?;
+    t.a.exit(reason::STALE, eip, exit_stub)?;
+    t.a.bind8(same);
+    t.a.op2(Code::Mov_r64_rm64, Register::RCX, Register::R10)?;
+    t.a.jmp(host);
+    Ok(Some(check_off))
 }
 
 /// The guest address of the explicit memory operand of `i`, computed from

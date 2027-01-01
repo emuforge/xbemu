@@ -69,6 +69,70 @@ fn every_instruction_snippet_passes_with_every_block_compiled() {
     snippets(1);
 }
 
+#[test]
+fn pentium3_rcp_and_rsqrt_tables_handle_special_and_normal_values() {
+    use crate::p3_approx;
+    // Key Pentium III exact values (distinguishing Pentium III from Ryzen/exact).
+    assert_eq!(p3_approx::rcp(3.0f32.to_bits()), 0x3EAA_A000);
+    assert_eq!(p3_approx::rcp(0x0000_0000), 0x7F80_0000); // +0 -> +inf
+    assert_eq!(p3_approx::rcp(0x8000_0000), 0xFF80_0000); // -0 -> -inf
+    assert_eq!(p3_approx::rcp(0x0000_0001), 0x7F80_0000); // +denorm -> +inf
+    assert_eq!(p3_approx::rcp(0x807F_FFFF), 0xFF80_0000); // -denorm -> -inf
+    assert_eq!(p3_approx::rcp(0x7F80_0000), 0x0000_0000); // +inf -> +0
+    assert_eq!(p3_approx::rcp(0xFF80_0000), 0x8000_0000); // -inf -> -0
+    assert_eq!(p3_approx::rcp(0x7E80_0000), 0x0000_0000); // underflow -> +0
+    assert_eq!(p3_approx::rcp(0xFE80_0000), 0x8000_0000); // underflow -> -0
+    assert_eq!(p3_approx::rcp(0x7E7F_FFFF) & 0x7F80_0000, 0x0080_0000); // min normal
+    assert_eq!(p3_approx::rcp(0x7F80_0001), 0x7FC0_0001); // sNaN -> quieted
+    assert_eq!(p3_approx::rcp(0xFF80_0005), 0xFFC0_0005); // -sNaN -> quieted
+
+    assert_eq!(p3_approx::rsqrt(1.0f32.to_bits()), 0x3F7F_F000);
+    assert_eq!(p3_approx::rsqrt(2.0f32.to_bits()), 0x3F34_F800);
+    assert_eq!(p3_approx::rsqrt(0x0000_0000), 0x7F80_0000); // +0 -> +inf
+    assert_eq!(p3_approx::rsqrt(0x8000_0000), 0xFF80_0000); // -0 -> -inf
+    assert_eq!(p3_approx::rsqrt(0x0000_0001), 0x7F80_0000); // +denorm -> +inf
+    assert_eq!(p3_approx::rsqrt(0x807F_FFFF), 0xFF80_0000); // -denorm -> -inf
+    assert_eq!(p3_approx::rsqrt(0x7F80_0000), 0x0000_0000); // +inf -> +0
+    assert_eq!(p3_approx::rsqrt(0xFF80_0000), 0xFFC0_0000); // -inf -> default NaN
+    assert_eq!(p3_approx::rsqrt(0xBF80_0000), 0xFFC0_0000); // -1.0 -> default NaN
+    assert_eq!(p3_approx::rsqrt(0x7F80_0001), 0x7FC0_0001); // +sNaN -> quieted
+    assert_eq!(p3_approx::rsqrt(0xFF80_0005), 0xFFC0_0005); // -sNaN -> quieted
+}
+
+#[test]
+fn x87_8087_and_287_nops_execute_without_changing_state() {
+    use xb_cpu::{Access, Context, Exit, Mapper, RunFlags};
+    const CODE: u32 = 0x0001_0000;
+    const TRAP: u32 = 0x0002_0000;
+    let ram = Ram::new(1 << 20).unwrap();
+    // fld1; fneni; fndisi; fnsetpm; feni; fdisi; fsetpm; jmp TRAP
+    let mut code = vec![
+        0xD9, 0xE8, // fld1
+        0xDB, 0xE0, // fneni
+        0xDB, 0xE1, // fndisi
+        0xDB, 0xE4, // fnsetpm
+        0x9B, 0xDB, 0xE0, // feni
+        0x9B, 0xDB, 0xE1, // fdisi
+        0x9B, 0xDB, 0xE4, // fsetpm
+        0xE9,
+    ];
+    let rel = TRAP.wrapping_sub(CODE + code.len() as u32 + 4);
+    code.extend_from_slice(&rel.to_le_bytes());
+    ram.write(CODE, &code);
+    let mut cpu = InterpCpu::new(ram);
+    cpu.map(CODE, CODE, 0x1000, Access::ReadWrite);
+    cpu.set_trap_range(TRAP, 0x1000);
+    let mut ctx = Context::default();
+    ctx.regs.eip = CODE;
+    ctx.regs.eflags = 0x202;
+    let exit = cpu.run(&mut ctx, &mut xb_cpu_x64::testing::NoBus, RunFlags::default());
+    assert_eq!(exit, Exit::Trap);
+    assert_eq!(ctx.regs.eip, TRAP);
+    // Top of stack holds 1.0 (TOP = 7 -> FSW bits 13:11 = 7 = 0x3800).
+    let fsw = u16::from_le_bytes([ctx.fx.0[2], ctx.fx.0[3]]);
+    assert_eq!(fsw, 0x3800);
+}
+
 mod compiled {
     //! Host code against the interpreter, one instruction at a time.
 

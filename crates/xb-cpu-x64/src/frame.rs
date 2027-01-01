@@ -28,6 +28,9 @@ pub(crate) mod reason {
     pub(crate) const UNTRANSLATED: u32 = 6;
     /// Bytes that are no instruction, or `UD2`; `eip` is their address.
     pub(crate) const INVALID: u32 = 7;
+    /// A block on an unwatched code page saw its guest bytes change; `eip` is
+    /// the block's start address, to kill and retranslate.
+    pub(crate) const STALE: u32 = 8;
 }
 
 /// State shared with translated code. `repr(C)`: the stubs and translations

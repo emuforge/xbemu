@@ -130,6 +130,25 @@ impl Asm {
         self.ins(&i)
     }
 
+    /// Builds and encodes `code r0, r1, imm8`.
+    pub(crate) fn op3(
+        &mut self,
+        code: Code,
+        a: Register,
+        b: Register,
+        imm: u32,
+    ) -> Result<(), AsmError> {
+        let i = Instruction::with3(code, a, b, imm).map_err(|e| format!("{code:?}: {e}"))?;
+        self.ins(&i)
+    }
+
+    /// Encodes `mov r64, imm64`.
+    pub(crate) fn mov64_imm(&mut self, r: Register, v: u64) -> Result<(), AsmError> {
+        let i = Instruction::with2(Code::Mov_r64_imm64, r, v)
+            .map_err(|e| format!("Mov_r64_imm64: {e}"))?;
+        self.ins(&i)
+    }
+
     /// Encodes an instruction without operands.
     pub(crate) fn op0(&mut self, code: Code) -> Result<(), AsmError> {
         self.ins(&Instruction::with(code))
