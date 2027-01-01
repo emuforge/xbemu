@@ -1,18 +1,18 @@
 # xbemu-lab (the compatibility lab)
 
 Runs titles without a window, to find out what they do: unattended over a
-whole collection, or live, driven by an agent or a person. What it finds
-is published through
+whole collection, live driven by an agent, or in the standalone app for human
+playtesting (`play` and `played`). What it finds is published through
 [xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility) and
 shown on [emuforge.org](https://emuforge.org/emulators/xbemu/).
 
 A front end like the standalone app: of the emulator's crates it uses
 `xb-core` alone. It has no `unsafe`. The parts that know nothing of the
-Xbox are [forge](https://github.com/emuforge/forge)'s. It opens no window, plays no sound and reads
-no gamepad. It needs a Vulkan driver with `VK_EXT_headless_surface` (Mesa's
-have it). Live sessions need a Unix host.
+Xbox are [forge](https://github.com/emuforge/forge)'s. It opens no window, plays
+no sound and reads no gamepad. It needs a Vulkan driver with
+`VK_EXT_headless_surface` (Mesa's have it). Live sessions need a Unix host.
 
-```
+```sh
 cargo build --release -p xbemu-lab
 target/release/xbemu-lab help
 cargo test -p xbemu-lab
@@ -20,28 +20,49 @@ cargo test -p xbemu-lab
 
 ## Over a collection
 
-```
+```sh
+xbemu-lab identify ~/games --count 20
 xbemu-lab sweep ~/games --jobs 4
 xbemu-lab summary
-xbemu-lab sweep ~/games --again relaunched
+xbemu-lab sweep ~/games --again crashed
+python3 -B tools/bucket_sweep.py local/lab
 ```
 
 Each title runs in its own process for 45 seconds and is killed if it does
-not end. Once it shows a picture it is sent Start and A in turn, which is
-enough to get through many menus. A sweep takes the titles this build has
-not run, so one that was stopped goes on where it was; `--again` takes
-those whose last sweep ended a certain way, to check a fix.
+not end. Once it shows a picture, the first half alternates Start and A to
+move past title screens and menus; the second half alternates directional
+holds (`lsright` + `right`) and A without Start so in-game titles are not
+paused. `sweep.json` is checkpointed atomically every few seconds so hangs
+and crashes keep their partial progress, and `sweep.stderr` / `sweep.log`
+errors are extracted into `why`.
 
-`summary` groups the failures by cause. Work on the cause with the most
-titles, not on titles one by one.
+Each run records local diagnostic telemetry (`audio_peak`, `audio_frames`,
+`flips`, `draws`, `draws_joined`, `restarts`, `guest_cpu_pct`, `avg_fps`,
+`last_picture`, `went_black`, `tail_static_seconds`) alongside `last.jpg` and
+up to two chosen `sceneNN.jpg` pictures (quality 80 JPEG). None of those local
+fields or host paths are ever written to published batches. Use
+`tools/bucket_sweep.py` to cluster sweep failures and diff two sweeps for
+regressions (`--compare BASELINE_DIR`).
+
+A sweep takes the titles this build has not run, so one that was stopped goes
+on where it was; `--again OUTCOME` reruns a specific failure class, and
+`--count N` takes an evenly stratified sample across the library.
 
 More jobs do not change what a title does until the host runs out of
 processor or GPU, but they do change how fast it runs. **A sweep measures no
 speed**: measure a title's speed with nothing else running.
 
+## Human playtesting (`play`, `played`, `list`)
+
+`list` outputs tab-separated `id`, `release`, `title`, and `path` for
+`./harness games xbemu`. `play` launches the standalone `xbemu` binary with
+`--play-record` (and optional `--state` / `--control`), and `played` records
+the player's observed stage (`nothing`, `picture`, `responds`, `in-game`, or
+`playable`) validated against what the app recorded.
+
 ## Live
 
-```
+```sh
 xbemu-lab serve game.cci        # prints the session's folder; runs until quit
 xbemu-lab ask SESSION 'wait 9000; press start; wait 2000'
 ```
@@ -89,8 +110,9 @@ the same input. The title is then put back to where it was.
 - Prove while the player can act. A cutscene, a player knocked down or a
   parked car rightly proves nothing: drive off first, then prove.
 - A menu answers the stick too. A proof says that input arrives; that it
-  was the game has to be seen. End the session, then say so:
-  `xbemu-lab vouch SESSION --by agent`.
+  was the game has to be seen. End the session, then vouch via a single
+  session folder (`xbemu-lab vouch SESSION --by agent`) or a batch JSON file
+  (`xbemu-lab vouch FILE --by agent --out DIR`).
 
 | Stage | Needs |
 |---|---|
@@ -98,8 +120,7 @@ the same input. The title is then put back to where it was.
 | `picture` | a picture; an unattended run never says more |
 | `responds` | a proof |
 | `in-game` | a proof, and an agent or a person who saw the game |
-
-`playable` is for a title that was run to its end. No command here says that yet: players do.
+| `playable` | a human playtest to the end, or a credited movie |
 
 ## Routes (experimental)
 
@@ -107,14 +128,11 @@ the same input. The title is then put back to where it was.
 still in it, and the session writes its `route.json`: wait for each screen
 marked, then do what was done next. `xbemu-lab replay IMAGE ROUTE --times 6`
 follows it from a new console and then leaves the title alone, to see
-whether it keeps going. A route gets to a point; it does not play. Mark
-every screen before pressing on, since a press that is only timed is the
-first thing to go wrong. A screen that moves too much, or keeps only its
-black bars still, is refused.
+whether it keeps going.
 
 ## Profiling (`profile`)
 
-```
+```sh
 xbemu-lab profile game.cci --load gameplay --warmup 1000 --seconds 7 --out local/prof
 xbemu-lab profile game.cci --state /path/to/slot0.state --hold rt --seconds 7
 ```
@@ -130,29 +148,18 @@ alternating A/B comparisons (`docs/performance.md`).
 
 ## Publishing results
 
-```
-xbemu-lab pack local/batches/first --database compatibility
+```sh
+xbemu-lab pack local/batches/first --database ../xbemu-compatibility
 ```
 
 This writes a new folder with this build's runs: `<batch>.json`, and
-`<batch>.tar` with up to six pictures of each swept title. It needs a build
+`<batch>.tar` with up to two pictures of each swept title. It needs a build
 of a commit, with no local changes, so that anyone can build it again; push
-the commit. Look at the pictures and the JSON. Then:
+the commit. Look at the pictures and the JSON before publishing.
 
-1. Make a release `<batch>` in
-   [xbemu-compatibility](https://github.com/emuforge/xbemu-compatibility)
-   with the tar.
-2. Open a pull request there that adds `results/<batch>.json`, and any title
-   `titles.json` lacks.
-
-Merging it publishes the pictures, and the hub and the site follow. A title
-whose `titles.json` entry has `"pictures": false` gets none.
-
-Everything else stays on this machine. `local/lab` (`--out`) has the names
-of your files, logs that name paths, and savestates, which hold a title's
-memory. A published run has a fixed set of fields
-([forge](https://github.com/emuforge/forge)'s `data.rs`): the title, its
-release, how far it got and how it ended. A batch adds the build and the
+Everything else stays on this machine. A published run has a fixed set of
+fields ([forge](https://github.com/emuforge/forge)'s `data.rs`): the title,
+its release, how far it got and how it ended. A batch adds the build and the
 kind of host: system, processor, and the graphics processor's PCI id.
 
 A sweep replaces its own earlier pictures and record of a title, and clears

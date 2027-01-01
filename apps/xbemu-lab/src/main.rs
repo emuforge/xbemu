@@ -1,6 +1,7 @@
 //! The xbemu compatibility lab: runs titles without a window, unattended
-//! (`sweep`) or driven by an agent or a person (`serve` and `ask`), and
-//! makes what is published of them (`pack`). See `README.md`.
+//! (`sweep`), interactively (`serve` and `ask`), or in the standalone app for
+//! playtesting (`play` and `played`), and makes what is published of them
+//! (`pack`). See `README.md`.
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
@@ -17,21 +18,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use forge_lab::batch::{self, Found};
-use forge_lab::data;
+use forge_lab::data::{self, Movie};
 use forge_lab::queue::{self, Ended};
 use forge_lab::report::{Outcome, Stage, Who};
 use forge_lab::route::Route;
+use serde::Deserialize;
 
 use record::Record;
 use session::{Replay, Session};
 use xb_core::CpuBackend;
 
 const USAGE: &str = "usage:
-  xbemu-lab sweep IMAGE|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--cpu CPU] [--out DIR]
+  xbemu-lab identify IMAGE|FOLDER... [--count N]
+      identify Xbox disc images (id, release, region, title, filename)
+  xbemu-lab list IMAGE|FOLDER...
+      list identified titles (id, release, name, path) for harness play
+  xbemu-lab sweep IMAGE|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME]
+      [--count N] [--cpu CPU] [--out DIR]
       run titles unattended, each in its own process; without --again, those
       this build has not run
   xbemu-lab summary [--out DIR]
       what the sweeps and sessions found, failures grouped by cause
+  xbemu-lab play IMAGE --app APP [--state SLOT] [--control SOCKET] [--out DIR]
+      launch IMAGE in APP with --play-record and keep the session record
+  xbemu-lab played RUN STAGE [--out DIR]
+      record how far a human play session got (nothing|picture|responds|in-game|playable)
   xbemu-lab serve IMAGE [--cpu CPU] [--out DIR]
       start a live session, paused between requests; prints folder and pid
   xbemu-lab ask SESSION 'COMMAND; COMMAND...'
@@ -43,21 +54,25 @@ const USAGE: &str = "usage:
   xbemu-lab replay IMAGE ROUTE [--times N] [--idle SECONDS] [--out DIR]
       follow a session's route.json from a new console, N times one after the
       other, and leave the title alone at its end
-  xbemu-lab vouch SESSION --by agent|person
-      say that a live session was seen to reach the game, after a proof
-  xbemu-lab pack FOLDER [--database DIR] [--out DIR]
+  xbemu-lab vouch FILE|SESSION --by agent|person [--out DIR]
+      vouch for runs in a JSON file ({\"in-game\": [...], \"playable\": {...}})
+      or a single live session folder
+  xbemu-lab pack FOLDER --database DIR [--out DIR]
       write what is published of this build's runs to a new folder: a batch
       for results/ and its pictures, for a release; look at them first
+  xbemu-lab --version
 
 OUTCOME: running relaunched exited fatal boot-error crashed hung
 CPU: auto (the default: translator on Linux x86-64, interpreter elsewhere) kvm translator
-DIR is local/lab unless given. It has pictures, savestates and file names of
-yours, and stays on this machine; only what pack writes is to be shared.";
+DIR is local/lab unless given. It has pictures, savestates and logs of yours,
+and stays on this machine; only what pack writes is to be shared.";
 
 /// How much longer than its running time a sweep's process may take.
 const GRACE: Duration = Duration::from_secs(40);
 /// The longest a sweep runs one title, in seconds.
 const LONGEST: u64 = 3600;
+/// App record written by `forge-app --play-record`.
+const APP_RECORD: &str = "played.json";
 
 /// The command line after the command's name.
 struct Args {
@@ -95,6 +110,14 @@ impl Args {
         number.ok_or_else(|| format!("--{name} is a number from 0 to {most}"))
     }
 
+    fn optional_count(&self) -> Result<Option<usize>, String> {
+        if !self.options.contains_key("count") {
+            return Ok(None);
+        }
+        let n = self.number("count", 1, 100_000)?;
+        Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
+    }
+
     /// The CPU backend `--cpu` names, `auto` unless given.
     fn cpu(&self) -> Result<CpuBackend, String> {
         match self.options.get("cpu").map(String::as_str) {
@@ -125,17 +148,27 @@ fn main() -> ExitCode {
     };
     let read = |known: &[&str]| Args::read(rest, known);
     let result = match command.as_str() {
-        "sweep" => read(&["jobs", "seconds", "again", "cpu", "out"]).and_then(|a| sweep(&a)),
+        "identify" => read(&["count"]).and_then(|a| identify_cmd(&a)),
+        "list" => read(&[]).and_then(|a| list_cmd(&a)),
+        "sweep" => {
+            read(&["jobs", "seconds", "again", "count", "cpu", "out"]).and_then(|a| sweep(&a))
+        }
         "sweep-one" => read(&["seconds", "cpu", "out"]).and_then(|a| sweep_one(&a)),
         "replay" => read(&["times", "idle", "out"]).and_then(|a| replay(&a)),
         "replay-one" => read(&["idle", "out"]).and_then(|a| replay_one(&a)),
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
+        "play" => read(&["app", "state", "control", "out"]).and_then(|a| play_cmd(&a)),
+        "played" => read(&["out"]).and_then(|a| played_cmd(&a)),
         "serve" => read(&["cpu", "out"]).and_then(|a| serve(&a)),
         "ask" => read(&[]).and_then(|a| ask(&a)),
         "profile" => read(&["load", "state", "warmup", "seconds", "hold", "cpu", "out"])
             .and_then(|a| run_profile_cmd(&a)),
-        "vouch" => read(&["by"]).and_then(|a| vouch(&a)),
+        "vouch" => read(&["by", "out"]).and_then(|a| vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| pack(&a)),
+        "--version" | "-V" => {
+            println!("xbemu-lab {} ({})", env!("CARGO_PKG_VERSION"), record::COMMIT);
+            Ok(())
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
@@ -195,9 +228,76 @@ fn is_image(path: &Path) -> bool {
     }
 }
 
+/// Collects sorted disc images from all positional arguments.
+fn collect_images(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut found = BTreeSet::new();
+    for path in paths {
+        images(Path::new(path), &mut found)?;
+    }
+    if found.is_empty() {
+        return Err("no disc images; name some, or folders of them".into());
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Evenly selects up to `count` items across `items` so samples span the library.
+fn stratify_sample<T>(items: Vec<T>, count: Option<usize>) -> Vec<T> {
+    let Some(n) = count else { return items };
+    let len = items.len();
+    if n >= len || n == 0 {
+        return items;
+    }
+    let indices: BTreeSet<usize> = (0..n).map(|i| i * len / n).collect();
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| indices.contains(&idx).then_some(item))
+        .collect()
+}
+
+fn identify_cmd(args: &Args) -> Result<(), String> {
+    let paths = stratify_sample(collect_images(&args.plain)?, args.optional_count()?);
+    let mut errors = 0usize;
+    for disc in &paths {
+        let file = disc.file_name().unwrap_or_default().to_string_lossy();
+        match disc_info(disc) {
+            Ok(info) => {
+                let id = format!("{:08x}", info.title_id);
+                let release = format!("{:x}-{:08x}", info.version, info.built);
+                println!("{id}\t{release}\t{:08x}\t{}\t{file}", info.region, info.title);
+            }
+            Err(why) => {
+                eprintln!("{file}: {why}");
+                errors += 1;
+            }
+        }
+    }
+    if errors > 0 && errors == paths.len() {
+        return Err(format!("failed to identify all {errors} image(s)"));
+    }
+    Ok(())
+}
+
+fn list_cmd(args: &Args) -> Result<(), String> {
+    let paths = collect_images(&args.plain)?;
+    let mut seen = BTreeSet::new();
+    for disc in paths {
+        let Ok(info) = disc_info(&disc) else { continue };
+        let id = format!("{:08x}", info.title_id);
+        let release = format!("{:x}-{:08x}", info.version, info.built);
+        if !seen.insert((id.clone(), release.clone())) {
+            continue;
+        }
+        let title = info.title.replace(['\t', '\n', '\r'], " ");
+        println!("{id}\t{release}\t{title}\t{}", disc.display());
+    }
+    Ok(())
+}
+
 fn sweep(args: &Args) -> Result<(), String> {
     let jobs = args.number("jobs", 4, 256)? as usize;
     let seconds = args.number("seconds", 45, LONGEST)?;
+    let count = args.optional_count()?;
     let cpu = args.options.get("cpu").cloned();
     args.cpu()?;
     let again = args.options.get("again").map(|name| {
@@ -206,13 +306,7 @@ fn sweep(args: &Args) -> Result<(), String> {
     });
     let again = again.transpose()?;
     let out = args.out();
-    let mut paths = BTreeSet::new();
-    for path in &args.plain {
-        images(Path::new(path), &mut paths)?;
-    }
-    if paths.is_empty() {
-        return Err("no disc images; name some, or folders of them".into());
-    }
+    let paths = stratify_sample(collect_images(&args.plain)?, count);
     let (mut work, mut seen) = (Vec::new(), BTreeMap::new());
     for disc in paths {
         let info = match disc_info(&disc) {
@@ -222,7 +316,7 @@ fn sweep(args: &Args) -> Result<(), String> {
                 continue;
             }
         };
-        let record = Record::new(&disc, &info, Who::Unattended);
+        let record = Record::new(&info, Who::Unattended);
         let folder = record.folder(&out);
         if let Some(first) = seen.insert(folder.clone(), disc.clone()) {
             eprintln!("left out, the same release as {}: {}", first.display(), disc.display());
@@ -235,23 +329,31 @@ fn sweep(args: &Args) -> Result<(), String> {
             None => before.is_none_or(|r| r.commit != record.commit),
         };
         if wanted {
-            work.push((record, folder));
+            work.push((disc, record, folder));
         }
     }
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let (total, done) = (work.len(), AtomicUsize::new(0));
     println!("{total} titles to run, {jobs} at a time, {seconds} s each");
-    queue::each(work, jobs, |(record, folder)| {
-        let result = sweep_title(&program, record, &folder, seconds, cpu.as_deref());
+    queue::each(work, jobs, |(disc, record, folder)| {
+        let result = sweep_title(&program, &disc, record, &folder, seconds, cpu.as_deref());
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         match result {
-            Ok(r) => println!(
-                "[{n}/{total}] {}: {}, {}, {} scenes",
-                r.title.escape_debug(),
-                r.stage().name(),
-                r.outcome.name(),
-                r.scenes
-            ),
+            Ok(r) => {
+                let audio = match r.audio_peak {
+                    Some(0) => ", silent",
+                    Some(_) => "",
+                    None => "",
+                };
+                let black = if r.went_black { ", went-black" } else { "" };
+                println!(
+                    "[{n}/{total}] {}: {}, {}, {} scenes{audio}{black}",
+                    r.title.escape_debug(),
+                    r.stage().name(),
+                    r.outcome.name(),
+                    r.scenes
+                );
+            }
             Err(why) => eprintln!("[{n}/{total}] {}: {why}", folder.display()),
         }
     });
@@ -259,10 +361,39 @@ fn sweep(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Extracts a concise crash or fatal reason from a child subprocess's stderr
+/// or session log when the process crashed or timed out.
+fn extract_crash_reason(stderr_path: &Path, log_path: &Path) -> String {
+    if let Ok(text) = std::fs::read_to_string(stderr_path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("panicked at")
+                || trimmed.starts_with("xbemu-lab:")
+                || trimmed.starts_with("fatal:")
+            {
+                return trimmed.chars().take(240).collect();
+            }
+        }
+        if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return first.chars().take(240).collect();
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(log_path) {
+        for line in text.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.contains(" ERROR ") || trimmed.contains("fatal:") {
+                return trimmed.chars().take(240).collect();
+            }
+        }
+    }
+    String::new()
+}
+
 /// Runs one title in its own process and gives its record, which is the
 /// process's own unless that failed.
 fn sweep_title(
     program: &Path,
+    disc: &Path,
     mut record: Record,
     folder: &Path,
     seconds: u64,
@@ -276,11 +407,12 @@ fn sweep_title(
         }
     }
     record.write(folder)?;
-    let errors = std::fs::File::create(folder.join("sweep.stderr")).map_err(|e| e.to_string())?;
+    let stderr_path = folder.join("sweep.stderr");
+    let errors = std::fs::File::create(&stderr_path).map_err(|e| e.to_string())?;
     let mut command = Command::new(program);
     command
         .arg("sweep-one")
-        .arg(&record.disc)
+        .arg(disc)
         .args(["--seconds", &seconds.to_string()])
         .args(cpu.map(|cpu| ["--cpu", cpu]).into_iter().flatten())
         .arg("--out")
@@ -298,6 +430,14 @@ fn sweep_title(
         Ended::TimedOut => Outcome::Hung,
     };
     record.outcome = outcome;
+    if record.why.is_empty() {
+        let extracted = extract_crash_reason(&stderr_path, &folder.join("sweep.log"));
+        if !extracted.is_empty() {
+            record.why = extracted;
+        } else if outcome == Outcome::Hung {
+            record.why = format!("wall-clock timeout at {:.1}s", record.seconds);
+        }
+    }
     record.write(folder)?;
     Ok(record)
 }
@@ -307,8 +447,8 @@ fn sweep_title(
 fn sweep_one(args: &Args) -> Result<(), String> {
     let (disc, folder) = (args.one()?, args.out());
     let info = disc_info(disc)?;
-    let record = Record::new(disc, &info, Who::Unattended);
-    match Session::boot(record, &folder, "sweep-data", args.cpu()?) {
+    let record = Record::new(&info, Who::Unattended);
+    match Session::boot(disc, record, &folder, "sweep-data", args.cpu()?) {
         Ok(mut session) => {
             session.sweep(Duration::from_secs(args.number("seconds", 45, LONGEST)?));
             // Before the machine stops, in case that fails.
@@ -318,6 +458,123 @@ fn sweep_one(args: &Args) -> Result<(), String> {
         }
         Err(record) => record.write(&folder),
     }
+}
+
+/// What `forge-app --play-record` writes when a human play session ends.
+#[derive(Debug, Deserialize)]
+struct AppRecord {
+    version: String,
+    seconds: f64,
+    first_picture: Option<f64>,
+    held: u64,
+    stopped: Option<String>,
+}
+
+fn play_cmd(args: &Args) -> Result<(), String> {
+    let disc = args.one()?;
+    let app = PathBuf::from(args.options.get("app").ok_or("--app is needed")?);
+    let info = disc_info(disc)?;
+    let mut record = Record::new(&info, Who::Person);
+    let folder = record.folder(&args.out());
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let file = folder.join(APP_RECORD);
+    if file.exists() {
+        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    println!("xbemu-lab: playing {} ({}) on {}", record.title, record.release, record.commit);
+    let mut command = Command::new(&app);
+    command.arg(disc).arg("--play-record").arg(&file);
+    if let Some(state) = args.options.get("state") {
+        command.args(["--state", state]);
+    }
+    if let Some(socket) = args.options.get("control") {
+        command.arg(format!("--control={socket}"));
+    }
+    let status = command.status().map_err(|e| format!("{}: {e}", app.display()))?;
+    apply_app_record(&mut record, &file, status.success(), record::COMMIT)?;
+    record.write(&folder)?;
+    let run = record.folder_name();
+    let minutes = record.seconds / 60.0;
+    let ended = match record.outcome {
+        Outcome::Running => "it was still running when the app was closed".to_owned(),
+        outcome if record.why.is_empty() => outcome.name().to_owned(),
+        outcome => format!("{}: {}", outcome.name(), record.why),
+    };
+    let picture = if record.first_picture.is_some() { "a picture" } else { "no picture" };
+    println!(
+        "played {run}: {minutes:.1} minutes, {picture}, held something in {} frames; {ended}",
+        record.held
+    );
+    println!("next: say how far it got (played): nothing, picture, responds, in-game or playable");
+    Ok(())
+}
+
+fn apply_app_record(
+    record: &mut Record,
+    file: &Path,
+    success: bool,
+    lab_commit: &str,
+) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        record.outcome = Outcome::Crashed;
+        record.why =
+            if success { "the app wrote no record".into() } else { "the app failed".into() };
+        return Ok(());
+    };
+    let app: AppRecord =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    if let Some(commit) = app.version.rsplit_once('(').map(|(_, c)| c.trim_end_matches(')'))
+        && !lab_commit.starts_with(commit)
+    {
+        return Err(format!(
+            "the app is of {commit}, and the lab of {lab_commit}: use the two of one build"
+        ));
+    }
+    record.seconds = app.seconds.clamp(0.0, 86_400.0);
+    record.first_picture = app.first_picture.map(|s| s.clamp(0.0, record.seconds));
+    record.held = app.held;
+    (record.outcome, record.why) = match app.stopped {
+        Some(why) => (Outcome::Fatal, why),
+        None => (Outcome::Running, String::new()),
+    };
+    Ok(())
+}
+
+fn played_cmd(args: &Args) -> Result<(), String> {
+    let [run, stage_name] = &args.plain[..] else {
+        return Err("played needs a run and a stage".into());
+    };
+    played_with_commit(run, stage_name, &args.out(), record::COMMIT)
+}
+
+fn played_with_commit(
+    run: &str,
+    stage_name: &str,
+    out: &Path,
+    lab_commit: &str,
+) -> Result<(), String> {
+    let stage = Stage::ALL.into_iter().find(|s| s.name() == stage_name).ok_or_else(|| {
+        format!("{stage_name} is no stage: nothing, picture, responds, in-game or playable")
+    })?;
+    let folder = out.join(run);
+    let mut record = Record::read(&folder.join(Record::file(Who::Person)))
+        .map_err(|_| format!("{run}: no such run"))?;
+    if !record.person {
+        return Err(format!("{run} is not a person's session"));
+    }
+    if record.commit != lab_commit {
+        return Err(format!("{run} was played on {}, and this lab is {lab_commit}", record.commit));
+    }
+    if stage >= Stage::Picture && record.first_picture.is_none() {
+        return Err("the app saw no picture of more than one colour".into());
+    }
+    if stage >= Stage::Responds && record.held == 0 {
+        return Err("no button was held while it ran".into());
+    }
+    record.reached = Some(stage);
+    record.write(&folder)?;
+    println!("{run}: {}, by a person, on {}", stage.name(), record.commit);
+    Ok(())
 }
 
 /// Reads and checks a route.
@@ -345,7 +602,7 @@ fn replay(args: &Args) -> Result<(), String> {
     let (times, idle) = (args.number("times", 1, 100)?, args.number("idle", 60, LONGEST)?);
     let route = read_route(path)?;
     let info = disc_info(Path::new(disc))?;
-    let record = Record::new(Path::new(disc), &info, Who::Unattended);
+    let record = Record::new(&info, Who::Unattended);
     if (&record.id, &record.release) != (&route.id, &route.release) {
         return Err("the route is another release's".into());
     }
@@ -386,7 +643,8 @@ fn replay_one(args: &Args) -> Result<(), String> {
         std::fs::write(folder.join("replay.json"), result.to_string()).map_err(|e| e.to_string())
     };
     match Session::boot(
-        Record::new(Path::new(disc), &info, Who::Unattended),
+        Path::new(disc),
+        Record::new(&info, Who::Unattended),
         &folder,
         "replay-data",
         CpuBackend::Auto,
@@ -407,25 +665,60 @@ fn summary(out: &Path) {
     let records = record::all(out);
     let mut stages: BTreeMap<(Stage, &str), usize> = BTreeMap::new();
     let mut causes: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
+    let (mut audible, mut silent, mut went_black) = (0usize, 0usize, 0usize);
+    let mut fps_samples: Vec<f64> = Vec::new();
     for (_, r) in &records {
         *stages.entry((r.stage(), r.method.name())).or_default() += 1;
+        if r.went_black {
+            went_black += 1;
+        }
+        if let Some(peak) = r.audio_peak {
+            if peak > 0 {
+                audible += 1;
+            } else {
+                silent += 1;
+            }
+        }
+        if r.outcome == Outcome::Running
+            && let Some(fps) = r.avg_fps
+        {
+            fps_samples.push(fps);
+        }
         if r.outcome != Outcome::Running {
             let why = match r.outcome {
-                Outcome::Fatal | Outcome::BootError => forge_lab::report::signature(&r.why),
+                Outcome::Fatal | Outcome::BootError | Outcome::Crashed | Outcome::Hung => {
+                    forge_lab::report::signature(&r.why)
+                }
                 Outcome::Relaunched => "did nothing but restart".to_owned(),
                 _ => String::new(),
             };
             causes.entry((r.outcome.name(), why)).or_default().push(&r.title);
+        } else if r.first_picture.is_none() {
+            causes
+                .entry((r.outcome.name(), "running without a picture".to_owned()))
+                .or_default()
+                .push(&r.title);
         }
     }
     println!("{} sessions in {}", records.len(), out.display());
     for ((stage, method), n) in stages.iter().rev() {
         println!("{n:5}  {} ({method})", stage.name());
     }
+    if audible + silent > 0 {
+        println!("audio: {audible} audible, {silent} silent");
+    }
+    if went_black > 0 {
+        println!("went-black: {went_black}");
+    }
+    if !fps_samples.is_empty() {
+        fps_samples.sort_by(f64::total_cmp);
+        let median = fps_samples[fps_samples.len() / 2];
+        println!("median avg_fps (running): {median:.1}");
+    }
     let mut causes: Vec<_> = causes.into_iter().collect();
     causes.sort_by_key(|(_, titles)| std::cmp::Reverse(titles.len()));
     if !causes.is_empty() {
-        println!("ended early, by cause:");
+        println!("ended early or no picture, by cause:");
     }
     for ((outcome, why), titles) in causes {
         let some: Vec<String> =
@@ -438,10 +731,10 @@ fn summary(out: &Path) {
 fn serve(args: &Args) -> Result<(), String> {
     let disc = args.one()?;
     let info = disc_info(disc)?;
-    let record = Record::new(disc, &info, Who::Agent);
+    let record = Record::new(&info, Who::Agent);
     let folder = record.folder(&args.out());
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    match Session::boot(record, &folder, "data", args.cpu()?) {
+    match Session::boot(disc, record, &folder, "data", args.cpu()?) {
         Ok(mut session) => {
             let served = live::serve(&mut session, &folder);
             session.shutdown();
@@ -476,7 +769,7 @@ fn ask(_: &Args) -> Result<(), String> {
 fn run_profile_cmd(args: &Args) -> Result<(), String> {
     let disc = args.one()?;
     let info = disc_info(disc)?;
-    let record = Record::new(disc, &info, Who::Agent);
+    let record = Record::new(&info, Who::Agent);
     let folder = record.folder(&args.out());
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
 
@@ -496,7 +789,7 @@ fn run_profile_cmd(args: &Args) -> Result<(), String> {
         .ok_or_else(|| format!("unknown button in --hold {hold_buttons:?}"))?;
 
     let cfg = profile::ProfileConfig { state, warmup, seconds, hold };
-    match Session::boot(record, &folder, "data", args.cpu()?) {
+    match Session::boot(disc, record, &folder, "data", args.cpu()?) {
         Ok(mut session) => {
             let report = profile::run_profile(&mut session, &cfg);
             session.shutdown();
@@ -509,13 +802,29 @@ fn run_profile_cmd(args: &Args) -> Result<(), String> {
     }
 }
 
+/// Batch JSON vouch payload used by `./harness vouch xbemu FILE --by ...`.
+#[derive(Debug, Default, Deserialize)]
+struct VouchFile {
+    #[serde(rename = "in-game", default)]
+    in_game: Vec<String>,
+    #[serde(default)]
+    playable: BTreeMap<String, Movie>,
+}
+
 fn vouch(args: &Args) -> Result<(), String> {
-    let folder = args.one()?;
+    let target = args.one()?;
     let who = match args.options.get("by").map(String::as_str) {
         Some("agent") => Who::Agent,
         Some("person") => Who::Person,
         _ => return Err("--by agent or --by person is needed".into()),
     };
+    if target.is_dir() {
+        return vouch_session_dir(target, who);
+    }
+    vouch_file(target, who, &args.out(), record::COMMIT)
+}
+
+fn vouch_session_dir(folder: &Path, who: Who) -> Result<(), String> {
     if folder.join("socket").exists() {
         return Err("end the session first (quit): it writes the same record".into());
     }
@@ -529,6 +838,53 @@ fn vouch(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn vouch_file(file: &Path, who: Who, out: &Path, lab_commit: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let payload: VouchFile =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut updated = 0usize;
+    for run in payload.in_game {
+        let folder = out.join(&run);
+        let mut record = load_run_for_vouch(&folder)?;
+        if record.commit != lab_commit {
+            return Err(format!("{run}: record is of {}, lab is {lab_commit}", record.commit));
+        }
+        if !record.control.is_some_and(|c| c.proven()) {
+            return Err(format!("{run}: no proven control measurement"));
+        }
+        record.vouched = Some((Stage::InGame, who));
+        record.write(&folder)?;
+        updated += 1;
+    }
+    for (run, movie) in payload.playable {
+        let folder = out.join(&run);
+        let mut record = load_run_for_vouch(&folder)?;
+        if record.commit != lab_commit {
+            return Err(format!("{run}: record is of {}, lab is {lab_commit}", record.commit));
+        }
+        if !record.control.is_some_and(|c| c.proven()) {
+            return Err(format!("{run}: no proven control measurement"));
+        }
+        record.movie = Some(movie);
+        record.vouched = Some((Stage::Playable, who));
+        record.write(&folder)?;
+        updated += 1;
+    }
+    println!("vouched {updated} run(s) by {}", who.name());
+    Ok(())
+}
+
+fn load_run_for_vouch(folder: &Path) -> Result<Record, String> {
+    if folder.join("socket").exists() {
+        return Err(format!("{}: end the session first (quit)", folder.display()));
+    }
+    let session = folder.join(Record::file(Who::Agent));
+    if session.is_file() {
+        return Record::read(&session);
+    }
+    Record::read(&folder.join(Record::file(Who::Unattended)))
+}
+
 /// The pictures to publish of a sweep, as forge chooses them.
 fn pictures(folder: &Path) -> Vec<PathBuf> {
     let all: Vec<PathBuf> = (0..)
@@ -540,27 +896,37 @@ fn pictures(folder: &Path) -> Vec<PathBuf> {
 
 fn pack(args: &Args) -> Result<(), String> {
     let to = args.one()?;
-    // The titles whose pictures are not shown.
-    let hidden: BTreeSet<String> = match args.options.get("database") {
-        Some(dir) => {
-            let db = data::load(Path::new(dir)).map_err(|wrong| wrong.join("\n"))?;
-            db.titles.into_values().filter(|t| !t.pictures).map(|t| t.id).collect()
-        }
-        None => return Err("--database is needed: it says whose pictures are not shown".into()),
-    };
+    let db_dir = args
+        .options
+        .get("database")
+        .ok_or("--database is needed: it says whose pictures are not shown")?;
+    pack_with_commit(to, Path::new(db_dir), &args.out(), record::COMMIT)
+}
+
+fn pack_with_commit(to: &Path, db_dir: &Path, out: &Path, commit: &str) -> Result<(), String> {
+    let db = data::load(db_dir).map_err(|wrong| wrong.join("\n"))?;
+    if db.emulator.id != "xbemu" || db.emulator.system != "xbox" {
+        return Err(format!(
+            "database {} is for {} ({}), expected xbemu (xbox)",
+            db_dir.display(),
+            db.emulator.id,
+            db.emulator.system
+        ));
+    }
+    let hidden: BTreeSet<String> =
+        db.titles.into_values().filter(|t| !t.pictures).map(|t| t.id).collect();
     let (mut found, mut other) = (Vec::new(), 0);
-    for (folder, record) in record::all(&args.out()) {
-        if record.commit != record::COMMIT || data::is_blocked("xbox", &record.id) {
+    for (folder, record) in record::all(out) {
+        if record.commit != commit || data::is_blocked("xbox", &record.id) {
             other += 1;
             continue;
         }
         let shown = record.method == Who::Unattended && !hidden.contains(&record.id);
         let pictures = if shown { pictures(&folder) } else { Vec::new() };
-        // Their number is set when the batch is written
         found.push(Found { run: record.run(0), pictures });
     }
     let (emulator, repository) = ("xbemu", "emuforge/xbemu-compatibility");
-    let batch = batch::write(to, emulator, repository, record::COMMIT, record::host(), found)?;
+    let batch = batch::write(to, emulator, repository, commit, record::host(), found)?;
     println!(
         "{}: {} runs, {} MB of pictures; {other} records of other builds left out",
         to.join(&batch.id).display(),
@@ -573,6 +939,18 @@ fn pack(args: &Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_lab::picture::Control;
+    use xb_core::DiscInfo;
+
+    fn sample_info() -> DiscInfo {
+        DiscInfo {
+            title: "Sample Title".into(),
+            title_id: 0x4D53_0004,
+            version: 1,
+            region: 1,
+            built: 0x3C00_0000,
+        }
+    }
 
     #[test]
     fn a_folder_gives_its_images_and_only_the_first_part_of_a_split_one() {
@@ -605,5 +983,110 @@ mod tests {
         assert!(args(&["--job", "1"]).is_err() && args(&["--jobs"]).is_err());
         assert_eq!(args(&["x", "--jobs", "3"]).unwrap().number("jobs", 1, 9), Ok(3));
         assert!(args(&["--jobs", "0"]).unwrap().number("jobs", 1, 9).is_err());
+    }
+
+    #[test]
+    fn stratified_sampling_spans_the_list_evenly() {
+        let items: Vec<usize> = (0..100).collect();
+        let sample = stratify_sample(items, Some(5));
+        assert_eq!(sample, vec![0, 20, 40, 60, 80]);
+    }
+
+    #[test]
+    fn crash_reason_prefers_panic_line_then_log_error() {
+        let dir = std::env::temp_dir().join(format!("xbemu-lab-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stderr = dir.join("sweep.stderr");
+        let log = dir.join("sweep.log");
+        std::fs::write(&stderr, "note\nthread 'main' panicked at foo.rs:42: boom\n").unwrap();
+        std::fs::write(&log, "[ 1.000] ERROR core: fatal: bad\n").unwrap();
+        assert!(extract_crash_reason(&stderr, &log).contains("panicked at foo.rs:42"));
+
+        std::fs::write(&stderr, "").unwrap();
+        assert!(extract_crash_reason(&stderr, &log).contains("fatal: bad"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_vouch_updates_in_game_and_refuses_missing_proof() {
+        let dir = std::env::temp_dir().join(format!("xbemu-lab-vouch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let commit = "0123456789ab";
+        let mut r = Record::with_commit(&sample_info(), Who::Agent, commit);
+        r.first_picture = Some(1.5);
+        r.outcome = Outcome::Running;
+        let run_dir = r.folder(&dir);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        r.write(&run_dir).unwrap();
+
+        let vouch_json = dir.join("vouch.json");
+        std::fs::write(&vouch_json, format!(r#"{{"in-game": ["{}"]}}"#, r.folder_name())).unwrap();
+        assert!(vouch_file(&vouch_json, Who::Agent, &dir, commit).is_err());
+
+        r.control = Some(Control { noise: 0.0, left_right: 20.0, idle_input: 5.0 });
+        r.write(&run_dir).unwrap();
+        vouch_file(&vouch_json, Who::Agent, &dir, commit).unwrap();
+
+        let after = Record::read(&run_dir.join(Record::file(Who::Agent))).unwrap();
+        assert_eq!(after.stage(), Stage::InGame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_validates_evidence_against_app_record() {
+        let dir = std::env::temp_dir().join(format!("xbemu-lab-played-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let commit = "0123456789ab";
+        let mut r = Record::with_commit(&sample_info(), Who::Person, commit);
+        let run_dir = r.folder(&dir);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let app_rec = run_dir.join(APP_RECORD);
+        std::fs::write(
+            &app_rec,
+            r#"{"version":"xbemu 0.1.7 (0123456789ab)","seconds":42.0,"first_picture":2.0,"held":15,"stopped":null}"#,
+        )
+        .unwrap();
+        apply_app_record(&mut r, &app_rec, true, commit).unwrap();
+        r.write(&run_dir).unwrap();
+
+        played_with_commit(&r.folder_name(), "in-game", &dir, commit).unwrap();
+        let after = Record::read(&run_dir.join(Record::file(Who::Person))).unwrap();
+        assert_eq!(after.stage(), Stage::InGame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_refuses_dirty_commits_and_wrong_database_system() {
+        let dir = std::env::temp_dir().join(format!("xbemu-lab-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("db");
+        let out = dir.join("lab");
+        let to = dir.join("batch");
+        std::fs::create_dir_all(db.join("results")).unwrap();
+        std::fs::write(
+            db.join("emulator.json"),
+            r#"{"schema":1,"id":"dcemu","system":"dreamcast","system_name":"Dreamcast","about":"x","source":"emuforge/dcemu","docs":"/dcemu/","media":"/dcemu-compatibility/"}"#,
+        )
+        .unwrap();
+        std::fs::write(db.join("titles.json"), "[]").unwrap();
+
+        let err = pack_with_commit(&to, &db, &out, "0123456789ab").unwrap_err();
+        assert!(err.contains("expected xbemu (xbox)"), "{err}");
+
+        std::fs::write(
+            db.join("emulator.json"),
+            r#"{"schema":1,"id":"xbemu","system":"xbox","system_name":"Xbox","about":"x","source":"emuforge/xbemu","docs":"/xbemu/","media":"/xbemu-compatibility/"}"#,
+        )
+        .unwrap();
+        let mut r = Record::with_commit(&sample_info(), Who::Unattended, "0123456789ab-dirty");
+        r.outcome = Outcome::Running;
+        r.first_picture = Some(1.0);
+        let run_dir = r.folder(&out);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        r.write(&run_dir).unwrap();
+
+        let err = pack_with_commit(&to, &db, &out, "0123456789ab-dirty").unwrap_err();
+        assert!(err.contains("local changes"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

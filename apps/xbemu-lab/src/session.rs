@@ -5,35 +5,101 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-use crate::picture;
 use std::time::{Duration, Instant};
 
 use forge_lab::command::{Command, LONGEST_MS};
+use forge_lab::data;
 use forge_lab::picture::{Control, Print, Screen};
 use forge_lab::report::Outcome;
 use forge_lab::route::{Recorder, Route, STAYS_MS, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xb_core::pad::{analog, button};
-use xb_core::{Core, CoreConfig, CoreState, CpuBackend, NullSink, PORTS, PadState, Settings};
+use xb_core::{
+    AudioSink, Core, CoreConfig, CoreState, CpuBackend, DrainSignal, NullSink, PORTS, PadState,
+    Settings, StreamSpec,
+};
 
+use crate::picture;
 use crate::record::Record;
 
 /// Pictures further apart than this are different scenes.
 const NEW_SCENE: f64 = 12.0;
-/// Pictures closer than this are the same, for `settle`.
+/// Pictures closer than this are the same, for `settle` and static-tail tracking.
 const STILL: f64 = 2.5;
-/// The most pictures of scenes a sweep keeps.
+/// The most pictures of scenes a sweep collects before pruning to `SHOWN`.
 const SCENES_KEPT: usize = 24;
 /// Runs of each input in a proof, after one that does not count: the first
 /// after a savestate is made can differ from all later ones.
 const PROOF_RUNS: usize = 3;
+/// How often a sweep writes an atomic checkpoint of `sweep.json`.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 
 /// Pictures a screen is learned from, and the time between them.
 const SAMPLES: u32 = 8;
 const SAMPLE_EVERY: Duration = Duration::from_millis(400);
+
+/// Audio sink that paces the APU identically to [`NullSink`] while recording
+/// the peak output amplitude and pushed frame count for sweep diagnostics.
+struct PeakSink {
+    inner: NullSink,
+    peak: AtomicU16,
+    frames: AtomicU64,
+    channels: AtomicU16,
+}
+
+impl PeakSink {
+    fn new() -> Self {
+        Self {
+            inner: NullSink::default(),
+            peak: AtomicU16::new(0),
+            frames: AtomicU64::new(0),
+            channels: AtomicU16::new(2),
+        }
+    }
+
+    fn peak(&self) -> u16 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+}
+
+impl AudioSink for PeakSink {
+    fn open(&self, spec: &StreamSpec, drained: DrainSignal) -> Result<usize, String> {
+        self.channels.store(spec.channels.count().max(1) as u16, Ordering::Relaxed);
+        self.inner.open(spec, drained)
+    }
+
+    fn push(&self, samples: &[i16]) {
+        let mut local_peak = 0u16;
+        for &s in samples {
+            local_peak = local_peak.max(s.unsigned_abs());
+        }
+        if local_peak > 0 {
+            self.peak.fetch_max(local_peak, Ordering::Relaxed);
+        }
+        let ch = u64::from(self.channels.load(Ordering::Relaxed)).max(1);
+        self.frames.fetch_add(samples.len() as u64 / ch, Ordering::Relaxed);
+        self.inner.push(samples);
+    }
+
+    fn queued_frames(&self) -> usize {
+        self.inner.queued_frames()
+    }
+
+    fn largest_period_frames(&self) -> usize {
+        self.inner.largest_period_frames()
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.inner.set_paused(paused);
+    }
+}
 
 /// What replaying a route found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,12 +164,16 @@ impl log::Log for FileLog {
 /// A running title, its folder and its record.
 pub struct Session {
     core: Core,
+    audio: Arc<PeakSink>,
     folder: PathBuf,
     state: CoreState,
     ran: Duration,
     /// What is known of the session so far.
     pub record: Record,
     scenes: Vec<Print>,
+    scene_files: Vec<PathBuf>,
+    last_print: Option<Print>,
+    static_since: Option<f64>,
     /// The title's picture as it was read last, and the window's picture made of it.
     frame: Vec<u8>,
     window: Vec<u8>,
@@ -113,13 +183,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Boots the record's disc image. The console's hard disk is in
-    /// `folder/data`, so a title finds what an earlier session saved there.
-    /// `cpu` is the CPU backend.
+    /// Boots `disc`. The console's hard disk is in `folder/data`, so a title
+    /// finds what an earlier session saved there. `cpu` is the CPU backend.
     ///
     /// # Errors
     /// The record, saying why the title did not boot.
     pub fn boot(
+        disc: &Path,
         mut record: Record,
         folder: &Path,
         data: &str,
@@ -137,12 +207,13 @@ impl Session {
         // profile. Loading is not what is looked at, so it is fast.
         let settings =
             Settings { host_performance: false, fast_disc: true, cpu, ..Settings::default() };
+        let audio = Arc::new(PeakSink::new());
         let config = CoreConfig {
-            disc: record.disc.clone(),
+            disc: disc.to_owned(),
             hdd: folder.join(data).join("hdd"),
             cache: folder.join(data).join("cache"),
             settings,
-            audio: Arc::new(NullSink::default()),
+            audio: audio.clone(),
             pads_connected: 1,
         };
         match Core::boot(config) {
@@ -151,11 +222,15 @@ impl Session {
                 record.outcome = Outcome::Running;
                 Ok(Self {
                     core,
+                    audio,
                     folder: folder.to_owned(),
                     state: CoreState::Running,
                     ran: Duration::ZERO,
                     record,
                     scenes: Vec::new(),
+                    scene_files: Vec::new(),
+                    last_print: None,
+                    static_since: None,
                     frame: Vec::new(),
                     window: Vec::new(),
                     recorder: Recorder::default(),
@@ -171,6 +246,7 @@ impl Session {
     }
 
     /// Whether the title is still running.
+    #[must_use]
     pub fn running(&self) -> bool {
         self.state == CoreState::Running
     }
@@ -181,6 +257,7 @@ impl Session {
     }
 
     /// Current live counters from `xb-core`.
+    #[must_use]
     pub fn counters(&self) -> xb_core::Counters {
         self.core.counters()
     }
@@ -248,20 +325,30 @@ impl Session {
         }
     }
 
-    /// The print of the title's picture now. Notes the first that is not
-    /// blank, and each new scene.
+    /// The print of the title's picture now. Notes the first and last that are
+    /// not blank, tracks trailing static duration, and saves new scenes.
     fn look(&mut self, keep: bool) -> Option<Print> {
         if !self.read() {
             return None;
         }
         let small = picture::shrink(&self.window, picture::WINDOW, (32, 24));
         let print = Print::from_rgba(32, 24, &small)?;
+        let now = self.ran.as_secs_f64();
+        let moved = self.last_print.as_ref().is_none_or(|l| l.distance(&print) > STILL);
+        if moved {
+            self.static_since = Some(now);
+        }
+        self.last_print = Some(print.clone());
+
         if !print.is_blank() {
-            self.record.first_picture.get_or_insert(self.ran.as_secs_f64());
+            self.record.first_picture.get_or_insert(now);
+            self.record.last_picture = Some(now);
             if self.scenes.iter().all(|s| s.distance(&print) > NEW_SCENE) {
-                if keep && self.scenes.len() < SCENES_KEPT {
-                    let name = format!("scene{:02}.jpg", self.scenes.len());
-                    self.take(&self.folder.join(name));
+                if keep && self.scene_files.len() < SCENES_KEPT {
+                    let path = self.folder.join(format!("scene{:02}.jpg", self.scene_files.len()));
+                    if self.take(&path) {
+                        self.scene_files.push(path);
+                    }
                 }
                 self.scenes.push(print.clone());
             }
@@ -269,21 +356,75 @@ impl Session {
         Some(print)
     }
 
-    /// Runs the title for `time` with nobody looking: once it shows a
-    /// picture, Start and A in turn, which is enough for many menus.
+    /// Runs the title for `time` with nobody looking:
+    /// - First half after `first_picture + 4s`: Start and A in turn to get past
+    ///   title screens and menus.
+    /// - Second half: directional hold (`lsright` + `right`) and A without Start
+    ///   so in-game titles are not paused.
+    ///
+    /// Persists atomic `sweep.json` checkpoints periodically so hangs/crashes
+    /// retain partial progress, and prunes scene pictures down to `SHOWN` (2).
     pub fn sweep(&mut self, time: Duration) {
         let start = Instant::now();
-        let mut presses = ["start", "a"].into_iter().cycle();
+        let half = time / 2;
+        let mut last_checkpoint = Instant::now();
+        let mut menu_presses = ["start", "a"].into_iter().cycle();
+        let mut play_phase = 0usize;
+
         while start.elapsed() < time && self.run(Duration::from_millis(1500), PadState::default()) {
             self.look(true);
             let shown = self.record.first_picture.unwrap_or(f64::MAX);
-            if self.ran.as_secs_f64() > shown + 4.0
-                && let Some(pad) = presses.next().and_then(|b| pad_of(&[b]))
-            {
-                self.run(Duration::from_millis(150), pad);
+            if self.ran.as_secs_f64() > shown + 4.0 {
+                if start.elapsed() < half {
+                    if let Some(pad) = menu_presses.next().and_then(|b| pad_of(&[b])) {
+                        self.run(Duration::from_millis(150), pad);
+                    }
+                } else {
+                    let (hold, pad) = if play_phase.is_multiple_of(2) {
+                        (Duration::from_millis(300), pad_of(&["lsright", "right"]))
+                    } else {
+                        (Duration::from_millis(150), pad_of(&["a"]))
+                    };
+                    play_phase += 1;
+                    if let Some(pad) = pad {
+                        self.run(hold, pad);
+                    }
+                }
+            }
+            if last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
+                last_checkpoint = Instant::now();
+                let folder = self.folder.clone();
+                let _ = self.record().write(&folder);
             }
         }
+        let final_print = self.look(true);
+        self.record.went_black =
+            self.record.first_picture.is_some() && final_print.is_none_or(|p| p.is_blank());
         self.take(&self.folder.join("last.jpg"));
+        self.prune_scenes();
+    }
+
+    /// Prunes temporary `sceneNN.jpg` captures down to the `SHOWN` (2) chosen
+    /// by `forge_lab::data::chosen`, renumbered `scene00.jpg..`.
+    fn prune_scenes(&mut self) {
+        if self.scene_files.len() <= data::SHOWN {
+            return;
+        }
+        let chosen = data::chosen(self.scene_files.len());
+        let mut kept = Vec::new();
+        for (idx, path) in self.scene_files.iter().enumerate() {
+            if chosen.contains(&idx) {
+                kept.push(path.clone());
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        for (new_idx, old_path) in kept.into_iter().enumerate() {
+            let target = self.folder.join(format!("scene{new_idx:02}.jpg"));
+            if old_path != target {
+                let _ = std::fs::rename(&old_path, &target);
+            }
+        }
     }
 
     /// Does one command; the answer is for whoever sent it.
@@ -389,6 +530,9 @@ impl Session {
         let control = Control::measure(&runs[0], &runs[1], &runs[2]).ok_or("too few runs")?;
         if control.proven() || !self.record.control.is_some_and(|c| c.proven()) {
             self.record.control = Some(control);
+            if control.proven() {
+                self.record.directions = true;
+            }
         }
         Ok(control)
     }
@@ -404,6 +548,7 @@ impl Session {
     }
 
     /// The route to the last screen marked.
+    #[must_use]
     pub fn route(&self) -> Option<Route> {
         self.recorder.route(&self.record.id, &self.record.release)
     }
@@ -483,7 +628,7 @@ impl Session {
         self.take(&path).then_some(path)
     }
 
-    /// The record as the session stands.
+    /// The record as the session stands, with refreshed telemetry counters.
     pub fn record(&mut self) -> &Record {
         let (outcome, why) = match &self.state {
             CoreState::Running => (Outcome::Running, String::new()),
@@ -491,10 +636,29 @@ impl Session {
             CoreState::Fatal(why) => (Outcome::Fatal, why.clone()),
             CoreState::Exited => (Outcome::Exited, String::new()),
         };
+        let seconds = self.ran.as_secs_f64();
+        let counters = self.core.counters();
+        let draws = self.core.draw_stats();
         self.record.outcome = outcome;
         self.record.why = why;
-        self.record.seconds = self.ran.as_secs_f64();
+        self.record.seconds = seconds;
         self.record.scenes = u32::try_from(self.scenes.len()).unwrap_or(u32::MAX);
+        self.record.audio_peak = Some(self.audio.peak());
+        self.record.audio_frames = Some(self.audio.frames());
+        self.record.flips = Some(counters.flips);
+        self.record.draws = Some(draws.draws);
+        self.record.draws_joined = Some(draws.joined);
+        self.record.restarts = Some(counters.restarts);
+        if seconds > 0.05 {
+            let cpu_pct = (counters.guest_cpu_ns as f64 / 1e9 / seconds) * 100.0;
+            let fps = counters.flips as f64 / seconds;
+            self.record.guest_cpu_pct = Some((cpu_pct * 10.0).round() / 10.0);
+            self.record.avg_fps = Some((fps * 10.0).round() / 10.0);
+        }
+        if let Some(since) = self.static_since {
+            let tail = (seconds - since).max(0.0);
+            self.record.tail_static_seconds = Some((tail * 10.0).round() / 10.0);
+        }
         &self.record
     }
 
@@ -551,5 +715,13 @@ mod tests {
         assert!(pad.analog_down(analog::A) && pad.all_down(button::DPAD_UP) && pad.left_x < 0);
         assert_eq!(pad_of::<&str>(&[]), Some(PadState::default()));
         assert_eq!(pad_of(&["a", "jump"]), None);
+    }
+
+    #[test]
+    fn peak_sink_tracks_maximum_sample_amplitude_and_frame_count() {
+        let sink = PeakSink::new();
+        sink.push(&[0, 0, -100, 250, i16::MIN, 50]);
+        assert_eq!(sink.peak(), 32768);
+        assert_eq!(sink.frames(), 3);
     }
 }

@@ -78,7 +78,8 @@ pub fn write(path: &Path, rgba: &[u8]) -> Result<(), String> {
     let (w, h) = WINDOW;
     let jpeg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg"));
     if jpeg {
-        let encoder = jpeg_encoder::Encoder::new_file(path, 90).map_err(|e| e.to_string())?;
+        let mut encoder = jpeg_encoder::Encoder::new_file(path, 80).map_err(|e| e.to_string())?;
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
         return encoder
             .encode(rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
             .map_err(|e| e.to_string());

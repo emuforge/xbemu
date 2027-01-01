@@ -11,14 +11,24 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     // Commits and checkouts, and everything the emulator is built from.
-    if let Some(log) = git(&["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]) {
-        println!("cargo:rerun-if-changed={log}");
+    for git_path in ["HEAD", "index", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", git_path]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(sym) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(ref_path) = git(&["rev-parse", "--path-format=absolute", "--git-path", &sym])
+    {
+        println!("cargo:rerun-if-changed={ref_path}");
     }
     let sources = ["apps", "crates", "Cargo.toml", "Cargo.lock"];
     for source in sources {
         println!("cargo:rerun-if-changed=../../{source}");
     }
-    let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let Some(commit) = git(&["rev-parse", "--short=12", "HEAD"]) else {
+        println!("cargo:rustc-env=LAB_COMMIT=000000000000-dirty");
+        return;
+    };
     let changes: Vec<String> = sources.iter().map(|s| format!(":/{s}")).collect();
     let mut status = vec!["status", "--porcelain", "--"];
     status.extend(changes.iter().map(String::as_str));
