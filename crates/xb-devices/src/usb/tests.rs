@@ -10,7 +10,9 @@ use xb_types::mem::PhysMem;
 use xb_types::pad::{PadState, Rumble, analog, button};
 
 use super::hub::{feature, port_change, port_status};
-use super::ohci::{FRAME_NS, Ohci, ROOT_PORT_OF_PAD, cc, command, control, interrupt, port, reg};
+use super::ohci::{
+    BOOT_HOLD_NS, FRAME_NS, Ohci, ROOT_PORT_OF_PAD, cc, command, control, interrupt, port, reg,
+};
 use super::xid::{PadPorts, report};
 use crate::testutil::{TestClock, TestRam};
 
@@ -73,8 +75,9 @@ struct Driver {
 
 impl Driver {
     /// A controller with pads on the ports in `connected`, reset and
-    /// started the way a host controller driver does it.
-    fn start(connected: u8) -> Self {
+    /// started the way a host controller driver does it, with the boot
+    /// enumeration hold still active.
+    fn start_with_boot_hold(connected: u8) -> Self {
         let ram = TestRam::new(0x20000);
         let irq = Arc::new(IrqHub::new());
         let clock = TestClock::new();
@@ -104,6 +107,16 @@ impl Driver {
         d.write(reg::INTERRUPT_DISABLE, u32::MAX);
         d.write(reg::INTERRUPT_ENABLE, interrupt::MIE | interrupt::WDH);
         d.write(reg::CONTROL, control::HCFS_OPERATIONAL | control::PLE | control::CLE);
+        d
+    }
+
+    /// A controller started and past the boot enumeration hold so tests can
+    /// enumerate devices immediately.
+    fn start(connected: u8) -> Self {
+        let mut d = Self::start_with_boot_hold(connected);
+        assert!(d.ohci.boot_hold_active());
+        d.ohci.release_boot_hold();
+        assert!(!d.ohci.boot_hold_active());
         d
     }
 
@@ -522,15 +535,236 @@ fn the_done_queue_is_held_until_the_guest_takes_the_last_one() {
     d.frame();
     assert_ne!(d.read(reg::INTERRUPT_STATUS) & interrupt::WDH, 0);
     let first = d.ram.read_u32(HCCA_DONE_HEAD);
-    // Unacknowledged, a second completion waits in HcDoneHead.
+    // With WDH masked, transfers still retire into HcDoneHead while
+    // HccaDoneHead holds the unacknowledged queue.
+    d.write(reg::INTERRUPT_DISABLE, interrupt::WDH);
     d.pads.set_pad(0, &sample_pad());
     d.submit(&mut input, &[]);
     d.frame();
     d.frame();
     assert_eq!(d.ram.read_u32(HCCA_DONE_HEAD), first);
     assert_ne!(d.read(reg::DONE_HEAD), 0);
+    d.write(reg::INTERRUPT_ENABLE, interrupt::WDH);
     assert_eq!(d.take_done().len(), 1);
     assert_eq!(d.wait_done(2).len(), 1);
+}
+
+#[test]
+fn transfers_wait_on_their_eds_while_wdh_is_untaken_and_serve_when_cleared() {
+    let mut d = Driver::start(1);
+    d.enumerate_pad(0, 1, 2);
+    let mut input = d.open_interrupt(2, 2, true, 32);
+    d.submit(&mut input, &[]);
+    d.frame();
+    assert_ne!(d.read(reg::INTERRUPT_STATUS) & interrupt::WDH, 0);
+    let first = d.ram.read_u32(HCCA_DONE_HEAD);
+
+    // Queue both a second interrupt TD and a control GET_DESCRIPTOR while WDH
+    // is still unacknowledged and enabled.
+    let updated = sample_pad();
+    d.pads.set_pad(0, &updated);
+    d.submit(&mut input, &[]);
+    let second_td = input.pending.unwrap();
+
+    let setup_buf = d.alloc_buffer(8);
+    d.ram.write(setup_buf, &[0x80, 6, 0, 1, 0, 0, 18, 0]);
+    let data_buf = d.alloc_buffer(18);
+    let tail = d.td(0, 0, 0, 0);
+    let status_td = d.td(DIR_OUT << 19 | TD_TOGGLE_DATA1, 0, 0, tail);
+    let data_td = d.td(
+        DIR_IN << 19 | TD_ROUNDING | TD_NO_INTERRUPT | TD_TOGGLE_DATA1,
+        data_buf,
+        18,
+        status_td,
+    );
+    let setup_td = d.td(DIR_SETUP << 19 | TD_NO_INTERRUPT | TD_TOGGLE_DATA0, setup_buf, 8, data_td);
+    d.ram.write_u32(CONTROL_ED, 2 | 64 << 16);
+    d.ram.write_u32(CONTROL_ED + 4, tail);
+    d.ram.write_u32(CONTROL_ED + 8, setup_td);
+    d.ram.write_u32(CONTROL_ED + 12, 0);
+    d.write(reg::COMMAND_STATUS, command::CLF);
+
+    // Frames pass, yet neither transfer retires off its ED while WDH is untaken.
+    d.frame();
+    d.frame();
+    assert_eq!(d.ram.read_u32(HCCA_DONE_HEAD), first);
+    assert_eq!(d.read(reg::DONE_HEAD), 0, "waiting TDs stay on their EDs, not HcDoneHead");
+    assert_eq!(d.ram.read_u32(input.ed + 8) & !0xF, second_td);
+    assert_eq!(d.ram.read_u32(CONTROL_ED + 8) & !0xF, setup_td);
+    assert_ne!(d.read(reg::COMMAND_STATUS) & command::CLF, 0, "CLF stays set while waiting");
+
+    // Clearing WDH immediately re-serves the waiting lists without another frame.
+    let first_batch = d.take_done();
+    assert_eq!(first_batch.len(), 1);
+    assert_ne!(
+        d.read(reg::INTERRUPT_STATUS) & interrupt::WDH,
+        0,
+        "waiting transfers finished immediately on WDH clear"
+    );
+    assert_ne!(d.irq.pending() & Irq::Usb0.mask(), 0);
+    let second_batch = d.take_done();
+    assert!(second_batch.iter().any(|done| done.td == second_td && done.cc == cc::NO_ERROR));
+    assert!(second_batch.iter().any(|done| done.td == status_td && done.cc == cc::NO_ERROR));
+    assert_eq!(report::decode_input(&d.ram.bytes(input.buffer, report::INPUT_LEN)), Some(updated));
+    assert_eq!(d.ram.bytes(data_buf, 18)[8..12], [0x5e, 0x04, 0x02, 0x02]);
+}
+
+#[test]
+fn a_td_waiting_for_wdh_can_be_cancelled_on_its_ed_before_wdh_is_cleared() {
+    let mut d = Driver::start(1);
+    d.enumerate_pad(0, 1, 2);
+    let mut input = d.open_interrupt(2, 2, true, 32);
+    d.submit(&mut input, &[]);
+    d.frame();
+    assert_ne!(d.read(reg::INTERRUPT_STATUS) & interrupt::WDH, 0);
+
+    d.pads.set_pad(0, &sample_pad());
+    d.submit(&mut input, &[]);
+    let second_td = input.pending.unwrap();
+    d.frame();
+    assert_eq!(d.ram.read_u32(input.ed + 8) & !0xF, second_td);
+    assert_eq!(d.read(reg::DONE_HEAD), 0);
+
+    // Guest cancels the waiting TD on the ED before acknowledging WDH.
+    d.ram.write_u32(input.ed + 8, input.td);
+    assert_eq!(d.take_done().len(), 1);
+    assert_eq!(d.read(reg::INTERRUPT_STATUS) & interrupt::WDH, 0);
+    assert_eq!(d.read(reg::DONE_HEAD), 0);
+    assert_eq!(d.irq.pending(), 0);
+}
+
+#[test]
+fn boot_hold_naks_ep0_in_until_deadline_and_allows_nonexistent_devices_to_fail() {
+    let mut d = Driver::start_with_boot_hold(1);
+    assert!(d.ohci.boot_hold_active());
+    d.reset_root_port(ROOT_PORT_OF_PAD[0] - 1);
+
+    // An absent address still fails immediately with DEVICE_NOT_RESPONDING.
+    assert_eq!(d.control(9, [0x80, 6, 0, 1, 0, 0, 8, 0], &[]), Err(cc::DEVICE_NOT_RESPONDING));
+
+    // Queue GET_DESCRIPTOR to address 0: SETUP runs, IN NAKs during the hold.
+    let setup_buf = d.alloc_buffer(8);
+    d.ram.write(setup_buf, &[0x80, 6, 0, 1, 0, 0, 18, 0]);
+    let data_buf = d.alloc_buffer(18);
+    let tail = d.td(0, 0, 0, 0);
+    let status_td = d.td(DIR_OUT << 19 | TD_TOGGLE_DATA1, 0, 0, tail);
+    let data_td = d.td(
+        DIR_IN << 19 | TD_ROUNDING | TD_NO_INTERRUPT | TD_TOGGLE_DATA1,
+        data_buf,
+        18,
+        status_td,
+    );
+    let setup_td = d.td(DIR_SETUP << 19 | TD_NO_INTERRUPT | TD_TOGGLE_DATA0, setup_buf, 8, data_td);
+    d.ram.write_u32(CONTROL_ED, 64 << 16);
+    d.ram.write_u32(CONTROL_ED + 4, tail);
+    d.ram.write_u32(CONTROL_ED + 8, setup_td);
+    d.ram.write_u32(CONTROL_ED + 12, 0);
+    d.write(reg::COMMAND_STATUS, command::CLF);
+
+    // Still held at 599 ms: SETUP retired, IN stays on the ED.
+    let remaining_before_end = BOOT_HOLD_NS - FRAME_NS - d.clock.step(0);
+    let now = d.clock.step(remaining_before_end);
+    d.ohci.advance(now);
+    assert!(d.ohci.boot_hold_active());
+    assert_eq!(d.ram.read_u32(CONTROL_ED + 8) & !0xF, data_td);
+    assert!(d.take_done().is_empty());
+
+    // At 600 ms the hold expires and the transfer completes.
+    d.frame();
+    assert!(!d.ohci.boot_hold_active());
+    let done = d.take_done();
+    assert!(
+        done.iter().any(|item| item.td == data_td && item.cc == cc::NO_ERROR && item.moved == 18)
+    );
+    assert!(done.iter().any(|item| item.td == status_td && item.cc == cc::NO_ERROR));
+    assert_eq!(d.ram.bytes(data_buf, 18)[4], 9, "hub device descriptor");
+
+    // Suspend -> operational without HCR does not re-arm the hold.
+    d.write(reg::CONTROL, control::HCFS_SUSPEND);
+    d.write(reg::CONTROL, control::HCFS_OPERATIONAL | control::PLE | control::CLE);
+    assert!(!d.ohci.boot_hold_active());
+
+    // HCR soft reset -> operational arms a fresh boot hold.
+    d.write(reg::COMMAND_STATUS, command::HCR);
+    d.write(reg::CONTROL, control::HCFS_OPERATIONAL | control::PLE | control::CLE);
+    assert!(d.ohci.boot_hold_active());
+}
+
+#[test]
+fn release_boot_hold_lets_ep0_in_answer_immediately() {
+    let mut d = Driver::start_with_boot_hold(1);
+    assert!(d.ohci.boot_hold_active());
+    d.reset_root_port(ROOT_PORT_OF_PAD[0] - 1);
+
+    let setup_buf = d.alloc_buffer(8);
+    d.ram.write(setup_buf, &[0x80, 6, 0, 1, 0, 0, 18, 0]);
+    let data_buf = d.alloc_buffer(18);
+    let tail = d.td(0, 0, 0, 0);
+    let status_td = d.td(DIR_OUT << 19 | TD_TOGGLE_DATA1, 0, 0, tail);
+    let data_td = d.td(
+        DIR_IN << 19 | TD_ROUNDING | TD_NO_INTERRUPT | TD_TOGGLE_DATA1,
+        data_buf,
+        18,
+        status_td,
+    );
+    let setup_td = d.td(DIR_SETUP << 19 | TD_NO_INTERRUPT | TD_TOGGLE_DATA0, setup_buf, 8, data_td);
+    d.ram.write_u32(CONTROL_ED, 64 << 16);
+    d.ram.write_u32(CONTROL_ED + 4, tail);
+    d.ram.write_u32(CONTROL_ED + 8, setup_td);
+    d.ram.write_u32(CONTROL_ED + 12, 0);
+    d.write(reg::COMMAND_STATUS, command::CLF);
+
+    for _ in 0..5 {
+        d.frame();
+    }
+    assert!(d.ohci.boot_hold_active());
+    assert_eq!(d.ram.read_u32(CONTROL_ED + 8) & !0xF, data_td);
+
+    // Releasing the hold lets the pending IN complete on the next frame.
+    d.ohci.release_boot_hold();
+    assert!(!d.ohci.boot_hold_active());
+    d.frame();
+    let done = d.take_done();
+    assert!(
+        done.iter().any(|item| item.td == data_td && item.cc == cc::NO_ERROR && item.moved == 18)
+    );
+    assert!(done.iter().any(|item| item.td == status_td && item.cc == cc::NO_ERROR));
+    assert_eq!(d.ram.bytes(data_buf, 18)[4], 9, "hub device descriptor");
+}
+
+#[test]
+fn loading_a_savestate_clears_boot_hold_and_armed_state() {
+    use xb_types::state::{StateIo, Stateful};
+
+    let mut saved = Driver::start(1);
+    saved.reset_root_port(ROOT_PORT_OF_PAD[0] - 1);
+    let mut io = StateIo::save();
+    saved.ohci.state(&mut io);
+    let bytes = io.into_bytes();
+
+    // Load into a controller whose boot hold is currently active.
+    let mut active = Driver::start_with_boot_hold(1);
+    assert!(active.ohci.boot_hold_active());
+    let mut io = StateIo::load(bytes.clone());
+    active.ohci.state(&mut io);
+    assert_eq!(io.failed(), None);
+    assert!(!active.ohci.boot_hold_active());
+    assert_eq!(active.get_descriptor(0, 1, 18)[4], 9);
+
+    // Load into a controller that was reset (hold armed, not yet operational):
+    // loading clears the armed flag so a later suspend -> operational does not
+    // start a boot hold.
+    let ram = TestRam::new(0x20000);
+    let irq = Arc::new(IrqHub::new());
+    let clock = TestClock::new();
+    let pads = PadPorts::new(1);
+    let mut armed = Ohci::new(ram, irq, clock, pads);
+    let mut io = StateIo::load(bytes);
+    armed.state(&mut io);
+    assert_eq!(io.failed(), None);
+    armed.mmio_write(reg::CONTROL, 4, control::HCFS_SUSPEND);
+    armed.mmio_write(reg::CONTROL, 4, control::HCFS_OPERATIONAL);
+    assert!(!armed.boot_hold_active());
 }
 
 #[test]

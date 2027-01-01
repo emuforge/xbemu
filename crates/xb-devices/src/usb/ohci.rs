@@ -36,6 +36,18 @@ pub const OHCI_SIZE: u32 = 0x1000;
 pub const ROOT_PORTS: usize = 4;
 /// Length of a frame.
 pub const FRAME_NS: u64 = 1_000_000;
+/// How long after the controller first becomes operational following a reset
+/// that endpoint 0 IN packets NAK, as if devices were still powering up on a
+/// real console.
+///
+/// The XDK USB stack waits fixed delays for port connection and reset, after
+/// which in-process devices would answer at once and finish enumerating in
+/// ~300 ms, before a title's first `XGetDevices` check. Call of Duty: Finest
+/// Hour opens any controller that first check finds before setting up its
+/// input reader. NAK is a valid device response so the stack stays busy
+/// enumerating until either this window expires or [`Ohci::release_boot_hold`]
+/// ends it early (as for Ski Racing 2005 and 2006).
+pub const BOOT_HOLD_NS: u64 = 600_000_000;
 
 /// The root port (1-based) each controller port (0-3) is wired to.
 pub const ROOT_PORT_OF_PAD: [usize; PORTS] = [3, 4, 1, 2];
@@ -268,6 +280,13 @@ pub struct Ohci {
     frames: u64,
     tds: u64,
     tds_logged: u64,
+    /// A reset occurred since the controller last became operational, so the
+    /// next transition to operational starts the boot enumeration hold.
+    hold_armed: bool,
+    /// Guest clock deadline (ns) until which endpoint 0 IN packets NAK.
+    hold_until_ns: Option<u64>,
+    /// Transfers waited on their EDs while `WDH` was pending for the guest.
+    waited: bool,
 }
 
 impl Ohci {
@@ -319,6 +338,9 @@ impl Ohci {
             frames: 0,
             tds: 0,
             tds_logged: 0,
+            hold_armed: false,
+            hold_until_ns: None,
+            waited: false,
         };
         let mask = pads.connected();
         for (p, &root) in ROOT_PORT_OF_PAD.iter().enumerate() {
@@ -359,6 +381,36 @@ impl Ohci {
         self.soft_reset();
         self.ctl = 0;
         self.roothub_reset();
+    }
+
+    /// Whether the boot enumeration hold is currently active on the guest
+    /// clock. While active, endpoint 0 IN packets to attached devices NAK.
+    #[must_use]
+    pub fn boot_hold_active(&self) -> bool {
+        self.hold_until_ns.is_some_and(|until| self.clock.now_ns() < until)
+    }
+
+    /// Ends the boot enumeration hold early so devices answer endpoint 0 IN
+    /// packets immediately.
+    ///
+    /// Called when a title first queries its attached devices (`XGetDevices`):
+    /// that call still observes no enumerated controllers (as on a console,
+    /// needed by Call of Duty: Finest Hour), while controllers then enumerate
+    /// right away for titles that stop polling shortly after (Ski Racing 2005
+    /// and 2006).
+    pub fn release_boot_hold(&mut self) {
+        if let Some(until) = self.hold_until_ns.take() {
+            let now = self.clock.now_ns();
+            if now < until {
+                let start = until.saturating_sub(BOOT_HOLD_NS);
+                let elapsed_ms = now.saturating_sub(start) / 1_000_000;
+                log::debug!(
+                    target: "usb",
+                    "ohci: the title looks for its controllers {} ms in: they answer from now on",
+                    elapsed_ms
+                );
+            }
+        }
     }
 
     /// When the next frame is due on the guest's clock, or `None` while the
@@ -408,9 +460,8 @@ impl Ohci {
         if n & 0x7fff == 0 {
             return true;
         }
-        let hcca = u64::from(self.hcca) + 256 <= u64::from(self.mem.size());
         self.ctl & control::PLE != 0
-            && hcca
+            && self.hcca_valid()
             && self.list_ready(self.mem.read_u32(self.hcca + 4 * u32::from(n & 31)))
     }
 
@@ -511,6 +562,16 @@ impl Ohci {
                     if self.operational() {
                         self.frame_t0_ns = self.clock.now_ns();
                         self.next_frame_ns = self.frame_t0_ns;
+                        if self.hold_armed {
+                            self.hold_armed = false;
+                            self.hold_until_ns =
+                                Some(self.frame_t0_ns.saturating_add(BOOT_HOLD_NS));
+                            log::debug!(
+                                target: "usb",
+                                "ohci: devices answer in {} ms, as they power up",
+                                BOOT_HOLD_NS / 1_000_000
+                            );
+                        }
                     }
                 }
             }
@@ -522,6 +583,16 @@ impl Ohci {
             }
             reg::INTERRUPT_STATUS => {
                 self.intr_status &= !v;
+                if self.waited && self.intr_status & interrupt::WDH == 0 {
+                    // Transfers that waited for the guest to take the done
+                    // queue run now rather than at the next frame, so they
+                    // finish before any title timeout expires.
+                    self.waited = false;
+                    if self.operational() {
+                        let hcca = self.hcca_valid();
+                        self.serve(hcca);
+                    }
+                }
                 self.update_irq();
             }
             reg::INTERRUPT_ENABLE => {
@@ -573,6 +644,23 @@ impl Ohci {
         self.ctl & control::HCFS == control::HCFS_OPERATIONAL
     }
 
+    fn hcca_valid(&self) -> bool {
+        u64::from(self.hcca) + 256 <= u64::from(self.mem.size())
+    }
+
+    /// Whether the guest has not yet acknowledged the last done queue while
+    /// the writeback interrupt is enabled.
+    ///
+    /// A console takes `WDH` within microseconds, whereas a host hitch (such
+    /// as shader compilation) can hold the guest much longer. Transfers
+    /// retired meanwhile would leave their EDs without being in any done
+    /// queue the guest has seen, breaking guest cancellation. Non-isochronous
+    /// transfers stay on their EDs until `WDH` is cleared, as the reference
+    /// does.
+    fn done_untaken(&self) -> bool {
+        self.intr & interrupt::MIE != 0 && self.intr_status & self.intr & interrupt::WDH != 0
+    }
+
     fn update_irq(&mut self) {
         let level =
             self.intr & interrupt::MIE != 0 && self.intr_status & self.intr & !interrupt::MIE != 0;
@@ -611,6 +699,9 @@ impl Ohci {
     }
 
     fn soft_reset(&mut self) {
+        self.hold_armed = true;
+        self.hold_until_ns = None;
+        self.waited = false;
         self.ctl = (self.ctl & control::IR) | control::HCFS_SUSPEND;
         self.status = 0;
         self.intr_status = 0;
@@ -778,8 +869,23 @@ impl Ohci {
 
         let addr = (ed[0] & 0x7f) as u8;
         let ep = ((ed[0] >> 7) & 0xf) as u8;
+        let hold_active = if ep == 0 && pid == PID_IN {
+            if let Some(until) = self.hold_until_ns {
+                if self.clock.now_ns() < until {
+                    true
+                } else {
+                    self.hold_until_ns = None;
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let outcome = match find_device(&mut self.dev, &self.port, addr) {
             None => Outcome::NoDevice,
+            Some(_) if hold_active => Outcome::Nak,
             Some(d) => {
                 let r = if ep == 0 {
                     match pid {
@@ -872,6 +978,7 @@ impl Ohci {
     /// Walks an ED list; returns whether any ED had TDs queued.
     fn service_list(&mut self, head: u32, periodic: bool) -> bool {
         let mut active = false;
+        let untaken = self.done_untaken();
         let mut pa = head & PTR_MASK;
         for _ in 0..256 {
             if pa == 0 {
@@ -886,6 +993,10 @@ impl Ohci {
                 while ed[2] & ED_H == 0 && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK) && tds < 64 {
                     active = true;
                     tds += 1;
+                    if untaken {
+                        self.waited = true;
+                        break;
+                    }
                     if !self.service_td(pa, &mut ed) {
                         break;
                     }
@@ -899,27 +1010,8 @@ impl Ohci {
         active
     }
 
-    fn frame(&mut self) {
-        self.frames += 1;
-        if self.frames.is_multiple_of(10_000) {
-            // The stack's health every 10 s: a title whose USB stops polling
-            // (a dead controller, a stalled endpoint) reads no input.
-            log::debug!(
-                target: "usb",
-                "ohci: {} TDs in 10 s, ctl {:08x}, hcca {:08x}, intr {:08x}/{:08x}",
-                self.tds - self.tds_logged, self.ctl, self.hcca, self.intr_status, self.intr
-            );
-            self.tds_logged = self.tds;
-        }
-        self.frame_number = self.frame_number.wrapping_add(1);
-        let hcca = u64::from(self.hcca) + 256 <= u64::from(self.mem.size());
-        if hcca {
-            self.write_words(self.hcca + 0x80, &[u32::from(self.frame_number)]);
-        }
-        if self.frame_number & 0x7fff == 0 {
-            self.intr_status |= interrupt::FNO;
-        }
-
+    /// Walks the enabled ED lists and writes back the done queue when ready.
+    fn serve(&mut self, hcca: bool) {
         if self.ctl & control::PLE != 0 && hcca {
             let head = self.mem.read_u32(self.hcca + 4 * u32::from(self.frame_number & 31));
             self.service_list(head, true);
@@ -952,6 +1044,30 @@ impl Ohci {
             self.done_count = 7;
             self.intr_status |= interrupt::WDH;
         }
+    }
+
+    fn frame(&mut self) {
+        self.frames += 1;
+        if self.frames.is_multiple_of(10_000) {
+            // The stack's health every 10 s: a title whose USB stops polling
+            // (a dead controller, a stalled endpoint) reads no input.
+            log::debug!(
+                target: "usb",
+                "ohci: {} TDs in 10 s, ctl {:08x}, hcca {:08x}, intr {:08x}/{:08x}",
+                self.tds - self.tds_logged, self.ctl, self.hcca, self.intr_status, self.intr
+            );
+            self.tds_logged = self.tds;
+        }
+        self.frame_number = self.frame_number.wrapping_add(1);
+        let hcca = self.hcca_valid();
+        if hcca {
+            self.write_words(self.hcca + 0x80, &[u32::from(self.frame_number)]);
+        }
+        if self.frame_number & 0x7fff == 0 {
+            self.intr_status |= interrupt::FNO;
+        }
+
+        self.serve(hcca);
         if self.done_count != 7 && self.done_count != 0 {
             self.done_count -= 1;
         }
@@ -1082,11 +1198,15 @@ impl Ohci {
     /// whatever the host has plugged in (the controllers are the console's,
     /// the host's only steer them). One the host has and the state had not
     /// is plugged in at the next frame, as a pad plugged while the title
-    /// runs.
-    fn told_of_state(&self, io: &xb_types::state::StateIo) {
+    /// runs. Transient boot-hold and `WDH`-wait flags are cleared because a
+    /// loaded state is past startup.
+    fn told_of_state(&mut self, io: &xb_types::state::StateIo) {
         if !io.loading() || io.failed().is_some() {
             return;
         }
+        self.hold_armed = false;
+        self.hold_until_ns = None;
+        self.waited = false;
         let had = ROOT_PORT_OF_PAD
             .iter()
             .enumerate()
