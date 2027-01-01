@@ -24,6 +24,8 @@ use xb_types::irq::IrqHub;
 use xb_types::settings::Settings;
 use xb_types::{PAGE_SHIFT, PAGE_SIZE};
 
+use crate::process::Process;
+
 /// Locks `m`, going on with the data if a thread panicked holding it.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -245,13 +247,6 @@ impl PageTable {
         self.entries[(va >> PAGE_SHIFT) as usize].load(Ordering::Acquire)
     }
 
-    /// Nothing mapped, as before a boot.
-    fn clear(&self) {
-        for e in &self.entries {
-            e.store(0, Ordering::Release);
-        }
-    }
-
     /// The physical address behind `va` if RAM is mapped there.
     pub(crate) fn translate(&self, va: u32) -> Option<u32> {
         let e = self.entry(va);
@@ -346,16 +341,6 @@ impl CpuShared {
             traps: AtomicU64::new(0),
             exits: AtomicU64::new(0),
         }
-    }
-
-    /// As [`CpuShared::new`] has it, for the next boot's CPU backend: no
-    /// mapping, no registers, no counts.
-    pub(crate) fn clear(&self) {
-        self.table.clear();
-        self.regs.store(Regs::default());
-        self.ran.store(false, Ordering::Relaxed);
-        self.traps.store(0, Ordering::Relaxed);
-        self.exits.store(0, Ordering::Relaxed);
     }
 }
 
@@ -527,8 +512,9 @@ pub(crate) struct Shared {
     pub(crate) control: RunControl,
     /// The kernel's frame-latency hold (`GpuHost::frame_wait`).
     pub(crate) frame: FrameHold,
-    /// The GPU. It lives until the process ends (`process.rs`).
-    pub(crate) gpu: &'static Gpu,
+    /// The boot's process parts (owns the GPU and keeps guest RAM alive while
+    /// the GPU exists, `process.rs`).
+    process: Arc<Process>,
     /// The APU while the machine is up. The guest-CPU thread's bus holds its
     /// own reference for register accesses.
     pub(crate) apu: Mutex<Option<Arc<Apu>>>,
@@ -555,7 +541,7 @@ impl Shared {
         hub: Arc<IrqHub>,
         kernel: Handles,
         settings: Settings,
-        gpu: &'static Gpu,
+        process: Arc<Process>,
     ) -> Self {
         let Handles { clock, wake, control, frame } = kernel;
         Self {
@@ -567,7 +553,7 @@ impl Shared {
             wake,
             control,
             frame,
-            gpu,
+            process,
             apu: Mutex::new(None),
             run: Mutex::new(RunState {
                 phase: Phase::Running,
@@ -583,6 +569,12 @@ impl Shared {
             hold_wanted: AtomicBool::new(true),
             hold_on: AtomicBool::new(false),
         }
+    }
+
+    /// The GPU for this boot.
+    #[inline]
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.process.gpu
     }
 
     /// The APU, if the machine still has one.
@@ -826,7 +818,7 @@ impl ApuHost for Shared {
 
 impl xb_devices::VblankCounter for Shared {
     fn vblanks(&self) -> u64 {
-        self.gpu.vblank_count()
+        self.gpu().vblank_count()
     }
 }
 

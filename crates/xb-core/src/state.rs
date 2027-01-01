@@ -195,7 +195,7 @@ impl Machine {
         }
         self.kernel.state(io);
         io.section(*b"DEVS", 2, |io, v| self.bus.devices_state(io, v));
-        self.hw.shared.gpu.state(io);
+        self.hw.shared.gpu().state(io);
         if let Some(apu) = self.hw.shared.apu() {
             apu.state(io);
         }
@@ -206,7 +206,8 @@ impl Machine {
         if self.kernel.tables_edited() {
             return Err(EDITED_TABLES.into());
         }
-        let gpu = self.hw.shared.gpu;
+        let shared = self.hw.shared.clone();
+        let gpu = shared.gpu();
         if !gpu.park() {
             return Err("the renderer did not stop for the state".into());
         }
@@ -294,7 +295,8 @@ impl Machine {
         if !self.kernel.state_layout_loads(info.layout) {
             return Err(OTHER_LAYOUT.into());
         }
-        let gpu = self.hw.shared.gpu;
+        let shared = self.hw.shared.clone();
+        let gpu = shared.gpu();
         if !gpu.park() {
             return Err("the renderer did not stop for the state".into());
         }

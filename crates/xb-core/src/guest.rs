@@ -222,10 +222,10 @@ fn hardware(b: Build) -> Result<Hardware, String> {
         process.hub.clone(),
         handles.clone(),
         b.settings.clone(),
-        &process.gpu,
+        Arc::clone(&process),
     ));
     process.link.attach(Some(shared.clone()));
-    let gpu = shared.gpu;
+    let gpu = shared.gpu();
     let renderer_events = Arc::new(OnceLock::new());
     let _ = renderer_events.set(gpu.mem_events());
 
@@ -272,7 +272,7 @@ impl Hardware {
     ) -> Result<(Machine, BootInfo), String> {
         let shared = self.shared.clone();
         let (ram, hub) = (shared.ram.clone(), shared.hub.clone());
-        let gpu = shared.gpu;
+        let gpu = shared.gpu();
 
         let mut cfg = KernelConfig::new(ram.clone(), hub.clone());
         // XBEMU_WAIT_LOOPS=off (to compare): the title's wait loops run as guest code.
@@ -334,7 +334,7 @@ impl Hardware {
 
     /// The pictures shown so far, by every XBE.
     fn flips(&self) -> u64 {
-        self.shared.gpu.stats().flips
+        self.shared.gpu().stats().flips
     }
 
     /// The APU and the register-level devices, as at power-on.
@@ -412,7 +412,7 @@ impl Machine {
         let t0 = Instant::now();
         let Self { mut hw, kernel, bus, platform, restarts, .. } = self;
         let shared = hw.shared.clone();
-        let gpu = shared.gpu;
+        let gpu = shared.gpu();
         hw.drop_devices(bus, platform)?;
         let (xbe, page, persisted) = match next {
             Next::Launch(page) => {

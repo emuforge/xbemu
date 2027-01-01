@@ -9,7 +9,7 @@ title from a disc image and runs it. `Core` is the one API a front end uses.
 |---|---|
 | `lib.rs` | `Core` and the front-end API: the pads, pictures, pause and resume, settings, savestates, the statistics, shutdown |
 | `guest.rs` | the guest-CPU thread: choosing the CPU backend, building the machine, booting the title, the run loop |
-| `process.rs` | what a process keeps from one boot to the next: the renderer, the guest RAM, the interrupt hub, write tracking and the page table's shared copy, and the forwarders to the machine of the moment |
+| `process.rs` | per-boot ownership of the active renderer slot, guest RAM, interrupt hub, write tracking, shared page table copy, and machine forwarders |
 | `machine.rs` | the state every thread may reach (`Shared`) and the traits the leaf crates ask the machine to implement: `GpuHost` (`Link`), `ApuHost`, `TrackerEvents`, `RelocateHooks`, the devices' clock and vblank counter; the shared copy of the guest's page table |
 | `bus.rs` | `xb_cpu::Bus` (registers by physical address, ports, the page-fault policy, the TSC) and `xb_kernel::Platform` |
 | `disc_info.rs` | what a disc image holds, without booting it |
@@ -63,8 +63,8 @@ another"). A front end calls `before_exit` after the last shutdown.
 booted the title; a failure there is the boot's error. The two threads share
 `machine::Shared` (an `Arc`): atomics, the write tracker, the kernel's
 handles, the GPU, and the pause protocol (`RunState` under a mutex with a
-condition variable). The renderer's timers and threads belong to the
-process and outlive a boot.
+condition variable). All renderer threads, GPU resources, and guest RAM are
+released when `Core` shuts down.
 
 ## What boot does, in order
 
@@ -88,34 +88,23 @@ process and outlive a boot.
 
 ## Titles one after another
 
-The renderer binds one Vulkan device and RAM size per process (`xb-gpu`,
-"One active `Gpu` per process"); it keeps the RAM pointer, the interrupt
-hub and the `GpuHost` it was made with. So the first boot makes them and
-`process.rs` keeps them for the life of the process: the `Gpu`, the guest
-RAM, the `IrqHub`, the write tracker, the page table's shared copy
-(`CpuShared`) and `Link`, the `GpuHost`. `Link` serves the renderer's hot
-paths (guest memory by virtual address, write tracking) from the process's
-own parts without a lock; its other calls (the guest's clock, kicks, the
-frame-latency hold, `guest_hold`) go to the `Shared` of the boot that runs,
-behind a read lock, and do nothing between boots. The hub's kick goes the
-same way. Write tracking reaches the backend's page protection through a
-forwarder.
+`xb-gpu` allows one active `Gpu` per process at a time. `process.rs` gates
+this with a process-wide `Claim`: `process::claim` allocates a fresh guest
+RAM mapping of the title's size (`64 MiB` retail or `128 MiB` debug kit) and
+`process::for_boot` creates a fresh `Process` (`Gpu`, `Ram`, `IrqHub`,
+`WriteTracker`, `CpuShared`, and `Link`). `Link` serves the renderer's hot
+paths (guest memory by virtual address, write tracking) without a lock; its
+other calls go to the active `Shared` behind a read lock.
 
-Each boot makes everything else again: the CPU backend (a KVM VM, or a
-translator), the kernel and its handles, `Shared`, the APU, the devices and
-the pads. Taking the process (`process::for_boot`) zeroes RAM, clears the
-page table's copy, lowers every line, applies the boot's settings to the
-renderer and lets the vertical blank go again.
+When `Core` shuts down, `Claim::drop` stops the title in the renderer, saves
+its shader caches, detaches `Link` and breaks internal `Arc` cycles, then
+calls `Gpu::shutdown` to join all renderer threads and destroy the Vulkan
+device before releasing the slot. Dropping `Core` then frees `Process`, its
+guest RAM mapping, and its page table copy, leaving no threads or GPU memory
+behind between titles.
 
-A boot is refused, with a reason, while another `Core` runs; after
-`before_exit` or a renderer that failed (it lost the device, or a title
-did not stop); when the title needs another amount of RAM than the
-process's first (a debug kit's 128 MiB after a retail title's 64: the
-renderer takes the size once). Those need a new process, and so does another
-GPU device.
-
-The renderer's caches stay in the first boot's folder, and are the first
-title's ("Titles can follow each other" in `xb-gpu`'s README).
+A boot is refused, with a reason, while another `Core` runs or after
+`before_exit`.
 
 ## A title restarts
 
@@ -173,8 +162,10 @@ in a state's header, and the slots' folder, are the disc's first title's.
   process ends (`process::Claim`): the vertical blank is held,
   `Gpu::title_stop`, `Gpu::save_caches`, `Link` points at no machine, write
   tracking has no backend and every page is open and untracked
-  (`set_dirty`, `reset`), every line is lowered. `Gpu::shutdown` runs once, in `before_exit`. Write tracking's link to the
-  renderer (`set_events`) is made with the renderer and stays.
+  (`set_dirty`, `reset`, `set_events(None)`), every line is lowered, the
+  hub's kick is cleared, and `Gpu::shutdown` joins all renderer threads and
+  destroys the Vulkan device. Dropping `Core` then frees `Process` and its
+  guest RAM mapping.
 - **One title at a time.** The claim on the process is taken in
   `Core::boot` before anything is made and given back after the guest CPU
   and the APU have stopped, on every way out.

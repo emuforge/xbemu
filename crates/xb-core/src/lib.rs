@@ -325,7 +325,7 @@ impl Core {
         let now = Instant::now();
         let power = power::Power::default();
         power.set(settings.host_performance);
-        let gpu = booted.shared.gpu.stats();
+        let gpu = booted.shared.gpu().stats();
         let mut core = Self {
             power,
             flips_base: gpu.flips,
@@ -360,7 +360,7 @@ impl Core {
     }
 
     fn gpu(&self) -> &Gpu {
-        self.shared.gpu
+        self.shared.gpu()
     }
 
     /// Pauses the guest (the menu opened) or lets it go on.

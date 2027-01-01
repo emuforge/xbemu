@@ -1,26 +1,23 @@
-//! What a process keeps from one boot to the next.
+//! Per-boot ownership of the single active renderer and guest RAM slot.
 //!
-//! The renderer keeps its state in C globals and is made once in a process
-//! (`xb-gpu`'s "One `Gpu` per process"); it keeps the guest RAM, the
-//! interrupt hub and the `GpuHost` it was made with. So the first boot makes
-//! them and leaves them here, and every later boot takes them:
+//! One title runs at a time in a process (`xb-gpu`'s "One active `Gpu` per
+//! process"). A boot claims the slot ([`claim`]), allocates guest RAM of the
+//! title's size, and builds [`Process`] ([`for_boot`]):
 //!
-//! - the [`Gpu`] and the guest RAM, of the first boot's size;
-//! - the interrupt hub the GPU drives; its kick wakes the machine of the
-//!   moment through [`Link`];
+//! - the [`Gpu`] and the guest RAM of the title's size;
+//! - the interrupt hub the GPU drives; its kick wakes the machine through
+//!   [`Link`];
 //! - write tracking and the shared copy of the guest's page table, which the
 //!   renderer reads on its hot paths, and [`Link`], the `GpuHost` that
-//!   reaches the rest of the machine of the moment;
-//! - a forwarder for the CPU backend's page protection, which a boot brings
-//!   anew.
+//!   reaches the rest of the machine;
+//! - a forwarder for the CPU backend's page protection.
 //!
-//! Everything else is made again for each boot: the CPU backend (a KVM VM or
-//! a translator), the kernel and its handles, the APU, the devices and
-//! `Shared`. A boot claims the process ([`claim`]), so one title runs at a
-//! time; the claim's end ([`Claim`]'s drop, after the guest CPU and the APU
-//! have stopped) ends the title in the renderer, saves its caches and puts
-//! the kept parts back as a new process has them. [`before_exit`] stops the
-//! renderer for good.
+//! When the boot ends ([`Claim`]'s drop, after the guest CPU and the APU
+//! have stopped), [`Process::release`] stops the title, saves its shader
+//! caches, and breaks internal reference cycles; [`Gpu::shutdown`] then joins
+//! all renderer threads and destroys the Vulkan device so no threads, GPU
+//! memory, or guest RAM stay behind between titles. [`before_exit`] marks the
+//! process as exiting so no further title boots.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -33,11 +30,12 @@ use xb_types::settings::Settings;
 
 use crate::machine::{CpuShared, Link, ToRenderer};
 
-/// The process's parts that outlive a boot.
+/// The renderer and guest-memory parts owned by an active boot.
 pub(crate) struct Process {
     pub(crate) gpu: Gpu,
-    /// The mapping the renderer was given. Never dropped: the renderer's
-    /// threads use it until the process ends.
+    /// The mapping the renderer was given. Declared after `gpu` so it
+    /// outlives `gpu` on drop (and [`Claim::drop`] also calls
+    /// [`Gpu::shutdown`] before releasing `Process`).
     pub(crate) ram: Ram,
     pub(crate) hub: Arc<IrqHub>,
     pub(crate) tracker: Arc<WriteTracker>,
@@ -46,10 +44,10 @@ pub(crate) struct Process {
     protector: Arc<ProtectorSlot>,
 }
 
-/// The process-wide slot.
+/// The process-wide active-boot slot.
 struct Slot {
-    process: Option<&'static Process>,
-    /// A boot holds the process ([`Claim`]).
+    process: Option<Arc<Process>>,
+    /// A boot holds the slot ([`Claim`]).
     claimed: bool,
     /// Why no title can boot in this process any more.
     spent: Option<String>,
@@ -61,34 +59,30 @@ fn slot() -> std::sync::MutexGuard<'static, Slot> {
     SLOT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The right to boot a title: one at a time in a process. Its drop ends the
-/// title in the renderer ([`Process::release`]); the guest CPU and the APU
-/// must have stopped by then.
+/// The right to boot a title: one at a time in a process. Its drop stops the
+/// title, saves caches, shuts down the renderer ([`Gpu::shutdown`]), and
+/// releases the slot; the guest CPU and the APU must have stopped by then.
 pub(crate) struct Claim(());
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut slot = slot();
-        if let Some(process) = slot.process
-            && let Err(why) = process.release()
-        {
-            log::error!(target: "core", "{why}: no other title can boot in this process");
-            slot.spent = Some(why);
+        let process = slot().process.take();
+        if let Some(process) = process {
+            if let Err(why) = process.release() {
+                log::error!(target: "core", "{why}");
+            }
+            process.gpu.shutdown();
         }
-        slot.claimed = false;
+        slot().claimed = false;
     }
 }
 
 /// Claims the process for a boot whose title needs `ram_size` bytes of RAM,
-/// and gives the RAM it is to run in: the process's own, or a new mapping
-/// for the first boot.
+/// and allocates a fresh guest RAM mapping of that size.
 ///
 /// # Errors
-/// A title runs already, the renderer cannot take another (it stopped or
-/// lost its device), the RAM cannot be made, or the title needs another
-/// amount of RAM than the renderer was made for (a debug kit's 128 MiB
-/// after a retail title's 64, or the other way round). The renderer takes
-/// the size once, so such a title needs a new process.
+/// A title runs already, [`before_exit`] was called, or the RAM mapping
+/// cannot be created.
 pub(crate) fn claim(ram_size: u32) -> Result<(Claim, Ram), String> {
     let mut slot = slot();
     if slot.claimed {
@@ -97,66 +91,43 @@ pub(crate) fn claim(ram_size: u32) -> Result<(Claim, Ram), String> {
     if let Some(why) = &slot.spent {
         return Err(format!("{why}: a new process is needed"));
     }
-    let ram = match slot.process {
-        None => Ram::new(ram_size).map_err(|e| format!("cannot create guest RAM: {e}"))?,
-        Some(p) => {
-            if let Some(fatal) = p.gpu.fatal() {
-                return Err(format!(
-                    "the renderer stopped earlier in this process ({fatal}): a new process is needed"
-                ));
-            }
-            if p.ram.size() != ram_size {
-                return Err(format!(
-                    "the title needs {} MiB of RAM and this process's renderer was made for {} MiB: a new process is needed",
-                    ram_size >> 20,
-                    p.ram.size() >> 20
-                ));
-            }
-            p.ram.clone()
-        }
-    };
+    let ram = Ram::new(ram_size).map_err(|e| format!("cannot create guest RAM: {e}"))?;
     slot.claimed = true;
     Ok((Claim(()), ram))
 }
 
-/// The process's parts for a boot, on the guest-CPU thread: made with `ram`
-/// the first time, and made ready for another title after that. `ram` is
-/// what [`claim`] gave.
+/// Builds the renderer and its shared machine state for a boot, on the
+/// guest-CPU thread. `ram` is what [`claim`] gave.
 pub(crate) fn for_boot(
     ram: &Ram,
     settings: &Settings,
     cache_dir: &Path,
-) -> Result<&'static Process, String> {
-    let mut slot = slot();
-    if let Some(process) = slot.process {
-        process.prepare(settings);
-        return Ok(process);
-    }
-    let process = Process::new(ram, settings, cache_dir)?;
-    let process: &'static Process = Box::leak(Box::new(process));
-    slot.process = Some(process);
+) -> Result<Arc<Process>, String> {
+    let process = Arc::new(Process::new(ram, settings, cache_dir)?);
+    slot().process = Some(Arc::clone(&process));
     Ok(process)
 }
 
-/// Stops the renderer before the process exits: its timers and presenting,
-/// and its shader caches are saved again. Call after the last
-/// [`crate::Core`] has shut down and before the window it presented to
-/// goes. No title can boot in the process afterwards. Does nothing while a
-/// title runs, or when no title was booted.
+/// Marks the process as exiting so no further title can boot in it, and
+/// shuts down any lingering renderer if one is held. Call after the last
+/// [`crate::Core`] has shut down. Does nothing while a title runs.
 pub fn before_exit() {
-    let mut slot = slot();
-    if slot.claimed {
-        log::warn!(target: "core", "a title still runs: the renderer is left as it is");
-        return;
-    }
-    if let Some(process) = slot.process {
-        process.gpu.shutdown();
+    let process = {
+        let mut slot = slot();
+        if slot.claimed {
+            log::warn!(target: "core", "a title still runs: the renderer is left as it is");
+            return;
+        }
         slot.spent = Some("the renderer was stopped for the process's exit".into());
+        slot.process.take()
+    };
+    if let Some(process) = process {
+        process.gpu.shutdown();
     }
 }
 
 impl Process {
-    /// The first boot's: the renderer and what it keeps.
+    /// Creates the renderer and the shared memory/tracking state for a boot.
     fn new(ram: &Ram, settings: &Settings, cache_dir: &Path) -> Result<Self, String> {
         let protector = Arc::new(ProtectorSlot::default());
         let tracker = Arc::new(WriteTracker::new(ram.size(), protector.clone()));
@@ -170,11 +141,12 @@ impl Process {
         let mut gpu_cfg = GpuConfig::from_settings(settings, cache_dir);
         // The front end shows the frame rate.
         gpu_cfg.show_fps = false;
-        // SAFETY: `ram` is the mapping this process keeps (`Process::ram`,
-        // which is never dropped: the process is leaked into the slot), so
-        // the pointer stays valid for reads and writes of `size` bytes from
-        // any thread until the process ends; the mapping is shared memory,
-        // which tolerates the renderer's accesses racing with the guest's.
+        // SAFETY: `ram` is kept in `Process::ram` (declared after `gpu` so
+        // `gpu` drops first, and `Claim::drop` also runs `Gpu::shutdown`
+        // before releasing `Process`), so the pointer stays valid for reads
+        // and writes of `size` bytes from any thread until `Gpu::shutdown`
+        // completes; the mapping is shared memory, which tolerates the
+        // renderer's accesses racing with the guest's.
         let gpu = unsafe {
             Gpu::new(
                 link.clone(),
@@ -192,26 +164,14 @@ impl Process {
         Ok(Self { gpu, ram: ram.clone(), hub, tracker, cpu, link, protector })
     }
 
-    /// Ready for another title, as a new process would be: RAM zero, no
-    /// mapping, no line asserted, the settings of this boot.
-    fn prepare(&self, settings: &Settings) {
-        self.ram.fill(0, 0, self.ram.size() as usize);
-        self.cpu.clear();
-        self.hub.lower_all();
-        self.gpu.apply_settings(settings);
-        self.gpu.set_show_fps(false);
-        self.gpu.set_title_wide(None);
-        self.gpu.set_paused(false);
-    }
-
     /// The CPU backend whose page protection write tracking uses from now on.
     pub(crate) fn set_protector(&self, protector: Option<Arc<dyn PageProtector>>) {
         *self.protector.0.write().unwrap_or_else(PoisonError::into_inner) = protector;
     }
 
-    /// The title ends in the renderer, and what stays is put back as a new
-    /// process has it. The guest CPU and the APU have stopped. An error says
-    /// why no other title can boot.
+    /// Ends the title in the renderer, saves its caches, detaches the machine
+    /// links, and breaks internal `Arc` cycles so `Process` drops cleanly once
+    /// `Gpu::shutdown` completes. The guest CPU and the APU have stopped.
     fn release(&self) -> Result<(), String> {
         // No vertical blank or alarm for a guest that is gone.
         self.gpu.set_paused(true);
@@ -226,14 +186,17 @@ impl Process {
         let size = self.ram.size();
         self.tracker.set_dirty(0, size);
         self.tracker.reset();
+        // Break `EngineShared -> Link -> WriteTracker -> MemEvents -> EngineShared`
+        // and `IrqHub -> kick -> Link` cycles so all process memory is freed.
+        self.tracker.set_events(None);
         self.hub.lower_all();
+        self.hub.set_kick(Box::new(|| {}));
         if stopped { Ok(()) } else { Err("the renderer did not stop its title in time".into()) }
     }
 }
 
 /// The page protection of the CPU backend that runs now, for write
-/// tracking, which outlives it. Between boots there is none, and every page
-/// is open.
+/// tracking. Between boots there is none, and every page is open.
 #[derive(Default)]
 struct ProtectorSlot(RwLock<Option<Arc<dyn PageProtector>>>);
 
@@ -272,5 +235,39 @@ mod tests {
         slot.protect(0x3000, 0x2000, Access::ReadWrite);
         assert_eq!(*lock(&first.0), [(0x2000, 0x1000, Access::None)]);
         assert_eq!(*lock(&second.0), [(0x3000, 0x2000, Access::ReadWrite)]);
+    }
+
+    #[test]
+    fn process_is_released_and_dropped_when_claim_ends() {
+        let cache =
+            std::env::temp_dir().join(format!("xb-core-process-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let settings = Settings::default();
+
+        // First boot (64 MiB): create Process, drop Claim, verify Arc<Process>
+        // drops completely (no Arc cycle) and the slot is free.
+        let weak = {
+            let (claim, ram) = claim(64 << 20).expect("first claim");
+            let process = for_boot(&ram, &settings, &cache).expect("first for_boot");
+            let weak = Arc::downgrade(&process);
+            drop(process);
+            drop(claim);
+            weak
+        };
+        assert!(weak.upgrade().is_none(), "Process leaked after Claim::drop");
+
+        // Second boot with a different RAM size (128 MiB) succeeds in the same process.
+        let weak2 = {
+            let (claim, ram) = claim(128 << 20).expect("second claim with 128 MiB");
+            assert_eq!(ram.size(), 128 << 20);
+            let process = for_boot(&ram, &settings, &cache).expect("second for_boot");
+            let weak = Arc::downgrade(&process);
+            drop(process);
+            drop(claim);
+            weak
+        };
+        assert!(weak2.upgrade().is_none(), "second Process leaked after Claim::drop");
+
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

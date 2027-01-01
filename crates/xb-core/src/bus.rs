@@ -169,7 +169,7 @@ impl MachineBus {
             Window::PageTables => selfmap_read(self.shared.ram.size(), off, size, |p| {
                 self.shared.cpu.table.ram_page(p)
             }),
-            Window::Nv2a => self.shared.gpu.mmio_read(off, size),
+            Window::Nv2a => self.shared.gpu().mmio_read(off, size),
             Window::Apu => self.apu.mmio_read(off, size),
             Window::Aci => dev.aci.mmio_read(off, size),
             Window::Ohci => dev.ohci.mmio_read(off, size),
@@ -196,7 +196,7 @@ impl MachineBus {
                     );
                 }
             }
-            Window::Nv2a => self.shared.gpu.mmio_write(off, size, value),
+            Window::Nv2a => self.shared.gpu().mmio_write(off, size, value),
             // `Bus::mmio_write` cannot ask for the store to be executed
             // again, so a busy voice is waited for (`Apu::try_mmio_write`
             // would need that).
@@ -386,15 +386,20 @@ impl Platform for MachinePlatform {
     }
 
     fn set_display_mode(&mut self, mode: DisplayMode) {
-        self.shared.gpu.av_set_display_mode(mode.mode, mode.format, mode.pitch, mode.frame_buffer);
+        self.shared.gpu().av_set_display_mode(
+            mode.mode,
+            mode.format,
+            mode.pitch,
+            mode.frame_buffer,
+        );
     }
 
     fn set_title_widescreen(&mut self, wide: bool) {
-        self.shared.gpu.set_title_wide(Some(wide));
+        self.shared.gpu().set_title_wide(Some(wide));
     }
 
     fn title_shape_known(&mut self) -> bool {
-        self.shared.gpu.title_wide().is_some()
+        self.shared.gpu().title_wide().is_some()
     }
 
     fn phy_link_state(&mut self) -> u32 {
@@ -411,7 +416,7 @@ impl Platform for MachinePlatform {
     }
 
     fn ram_freed(&mut self, pa: u32, len: u32) {
-        self.shared.gpu.mem_events().freed(pa, len);
+        self.shared.gpu().mem_events().freed(pa, len);
     }
 
     fn usb_release_boot_hold(&mut self) {
