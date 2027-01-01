@@ -4309,16 +4309,22 @@ impl DrawEngine {
     /// Clears every surface-derived descriptor slot, self-sampling snapshot,
     /// guest-resolution copy, and cached framebuffer descriptor set after the
     /// render-target pool has been destroyed (e.g. on a live render-scale
-    /// change), leaving regular uploaded texture descriptors intact.
+    /// change). When `clear_textures` is `true`, regular uploaded texture
+    /// descriptor slots (`tex_slots`) are also cleared and reclaimed.
     ///
     /// # Safety
     ///
     /// The Vulkan device must be idle with no in-flight commands referencing
-    /// any surface, snapshot, or guest-copy image.
-    pub unsafe fn reset_surface_descriptors(&mut self) {
+    /// any surface, texture, snapshot, or guest-copy image.
+    pub unsafe fn reset_surface_descriptors(&mut self, clear_textures: bool) {
         let mut reclaim: Vec<u32> = Vec::new();
         for (_, entry) in self.surf_slots.drain() {
             reclaim.push(entry.slot);
+        }
+        if clear_textures {
+            for (_, slot) in self.tex_slots.drain() {
+                reclaim.push(slot);
+            }
         }
         let d = self.dev.device();
         // SAFETY: Device is idle per caller contract.

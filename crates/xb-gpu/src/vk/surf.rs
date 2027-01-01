@@ -946,6 +946,17 @@ impl SurfPool {
         }
     }
 
+    /// Returns `true` when the pool holds any live or parked surfaces or
+    /// textures.
+    #[inline]
+    #[must_use]
+    pub fn has_objects(&self) -> bool {
+        !self.surfs.is_empty()
+            || !self.texs.is_empty()
+            || !self.parked_surfs.is_empty()
+            || !self.parked_texs.is_empty()
+    }
+
     /// Returns the active resolution scale factor.
     #[inline]
     #[must_use]

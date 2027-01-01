@@ -1373,24 +1373,6 @@ impl RenderWorker {
     fn flush_idle(&mut self) {
         self.close_pass();
         let d = self.shared.dev.device();
-        if !self.shared.timeline.is_fence_fallback() && !self.shared.dev.is_lost() {
-            // Submit any open recording and signal a fresh timeline value under
-            // the queue lock, then wait on the timeline semaphore outside the
-            // queue lock so the presenter thread is never blocked.
-            let val = self.submit_current(0);
-            while !self.shared.dev.is_lost() && !self.shared.timeline.is_lost() {
-                match self.shared.timeline.wait(Some(&self.shared.dev), val, 100_000_000) {
-                    Ok(true) | Err(_) => break,
-                    Ok(false) => {}
-                }
-            }
-            let completed = self.shared.timeline.completed().max(val);
-            self.surf_pool.stamp_parked(completed);
-            self.vis_stamp(completed);
-            self.draw_engine.stamp_retired_slots(completed);
-            self.retire.stamp_parked(completed);
-            return;
-        }
         let slot = self.cur_slot;
         if self.frames[slot].recording {
             let cb = self.frames[slot].cb;
@@ -1425,17 +1407,23 @@ impl RenderWorker {
         }
         {
             let _q_guard = self.shared.dev.lock_queue();
-            // SAFETY: Queue lock held.
+            // SAFETY: Queue lock held; drains both render and present submissions.
             let res = unsafe { d.queue_wait_idle(self.shared.dev.queue()) };
             if let Err(e) = res {
                 let _ = self.shared.dev.vk_check(e, "queue_wait_idle");
             }
         }
-        let completed = self.shared.timeline.completed();
+        let completed = self.shared.timeline.completed().max(self.shared.timeline.submitted());
         self.surf_pool.stamp_parked(completed);
         self.vis_stamp(completed);
         self.draw_engine.stamp_retired_slots(completed);
         self.retire.stamp_parked(completed);
+        // SAFETY: `queue_wait_idle` finished every submission on the queue.
+        unsafe {
+            self.surf_pool.reap(&self.shared.dev, completed);
+            let _ = self.retire.reap(completed, self.shared.dev.device());
+        }
+        self.draw_engine.reap_slots(completed);
     }
 
     fn poll_completions(&mut self) {
@@ -1744,14 +1732,31 @@ impl RenderWorker {
 
     fn on_device_reset(&mut self, c: &HleCmdDevice, is_reset: bool) {
         let scale = u32::from(self.shared.render_scale.load(Ordering::Relaxed).clamp(1, 8));
-        if is_reset || scale != self.surf_pool.rscale() {
+        let scale_changed = scale != self.surf_pool.rscale();
+        // A fresh `DeviceCreate` (`!is_reset`) follows `PbDraw::reset_runtime`,
+        // which wipes both surfaces and textures and resets object IDs to 1
+        // (live rescale or savestate load). Clear all stale pool objects and
+        // descriptor mappings whenever the pool already holds prior state.
+        let full_rebuild = !is_reset && (scale_changed || self.surf_pool.has_objects());
+        if is_reset || scale_changed || full_rebuild {
             self.flush_idle();
         }
-        if scale != self.surf_pool.rscale() {
-            // SAFETY: `flush_idle` waited for the GPU queue to finish.
+        if full_rebuild {
+            // SAFETY: `flush_idle` drained the graphics queue and reaped retired work.
+            unsafe {
+                self.surf_pool.destroy_all(&self.shared.dev);
+                self.draw_engine.reset_surface_descriptors(true);
+            }
+            self.rt_id = 0;
+            self.ds_id = 0;
+            self.pending_clear = PendingClear::default();
+            self.pending_zwrite = None;
+            self.surf_pool.set_rscale(scale);
+        } else if scale_changed {
+            // SAFETY: `flush_idle` drained the graphics queue and reaped retired work.
             unsafe {
                 self.surf_pool.destroy_surfs_only(&self.shared.dev);
-                self.draw_engine.reset_surface_descriptors();
+                self.draw_engine.reset_surface_descriptors(false);
             }
             self.rt_id = 0;
             self.ds_id = 0;
