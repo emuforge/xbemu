@@ -72,7 +72,10 @@ Translation details:
 
 ## x87, MMX, SSE, and deferred `FXSAVE`
 
-x87, MMX, and SSE execute natively on the host processor. To avoid paying `FXSAVE`/`FNINIT`/`FXRSTOR`
+x87, MMX, and SSE execute natively on the host processor, except when the host's hardware
+`RCPSS`/`RCPPS` or `RSQRTSS`/`RSQRTPS` approximations differ from the Xbox's Pentium III (probed
+once at startup), in which case exact Pentium III lookup tables (`p3_approx.rs`) are emitted
+inline. To avoid paying `FXSAVE`/`FNINIT`/`FXRSTOR`
 on every kernel trap or MMIO exit for the same guest thread, host FPU/SSE state stays live across
 re-entries on the same context and `FXSAVE`/`FXRSTOR` runs lazily only when switching to a
 different guest thread, syncing for a savestate, or exposing registers to Rust. Redundant
@@ -85,7 +88,8 @@ pointers and `XMM8-15`; cross-backend comparisons mask out bytes `6..24` and `28
 
 A translated block runs until a control transfer, 256 instructions, a page boundary after 32
 instructions, or an instruction handled in Rust. Code lives in a 128 MiB code cache (flushed whole
-if full).
+if full). Blocks translated from unwatched pages embed a lightweight self-check against guest
+bytes so self-modifying code on untracked pages retranslates automatically.
 
 - **Direct chaining:** Direct branches start as `jmp` to a lookup stub and are patched directly to
   the target block once translated.

@@ -3,6 +3,46 @@
 Versioned release notes for xbemu. Live per-game compatibility results are tracked in the
 [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/), never here.
 
+## 0.1.8
+
+Broad emulation accuracy, stability, and performance update across NV2A GPU, x86 CPU, MCPX audio,
+Xbox kernel, USB/OHCI, and disc image handling.
+
+### Notable changes
+
+- **NV2A GPU accuracy and stability (`xb-gpu`):** Added per-driver shader/pipeline crash tracking
+  and uber-shader fallback, generation-safe GPL teardown, hot-edge-preserving coherence landings,
+  PA-based flip queueing, improved depth and W-buffer precision, 2D sampling and convolution
+  filters, Vulkan logic-op support, and surface/blit coherence fixes. Fixed live render-scale
+  switching and savestate reloads so `RenderWorker::flush_idle` drains the full queue and
+  `DeviceCreate` clears stale textures and bindless descriptors cleanly.
+- **NV2A GPU and memory performance (`xb-gpu`, `xb-mem`):** Added mixed-primitive indexed strip
+  joining with gated 16-word chunked pushbuffer lookahead, sparse vertex gathering, lazy fog
+  carry, gradual token-bucket texture reaping, asynchronous on-disk pipeline cache writes, a
+  lock-free `WriteTracker::any_dirty` range bitmap fast path in `obj_cpu_rows`, and warm-cache
+  gating for `PipeMode::Hybrid` / `PipeMode::Async` probes so cold boots and pending async
+  compilations skip redundant synchronous GLSL generation.
+- **CPU accuracy and translation (`xb-cpu-x64`, `xb-cpu-interp`):** Added register-operand MMIO
+  direct site patching, unwatched self-modifying code self-checks, Pentium III `RCP`/`RSQRT`
+  approximation tables on hosts whose native instructions differ, and 8087 NOP encodings.
+- **Kernel, memory, filesystem, and disc formats (`xb-kernel`, `xb-mem`, `xb-fs`, `xb-core`,
+  `xb-formats`):** Fixed IRQL, APC, and wait-object ordering, LIFO kernel handle reuse, RAM
+  reclamation, live self-mapped page-table reads at `0xC000_0000`, filesystem/video compatibility
+  edge cases, and added a bounded LRU cache for XDVDFS directory tables.
+- **Audio and USB (`xb-apu`, `xb-devices`):** Fixed 3D voice classification, 24-bit sample offset
+  wrapping, EBO bounds, stereo downmix fold, and output latency; added OHCI WDH backpressure,
+  re-serve on interrupt clear, and a 600 ms boot enumeration hold.
+- **Compatibility lab (`xbemu-lab`, `tools/bucket_sweep.py`):** Added expanded sweep telemetry,
+  crash recovery, `list`/`play`/`played`/`vouch` commands, and automated sweep failure clustering.
+
+### Documentation and attribution
+
+- [Using xbemu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Performance](performance.md) | [Architecture](architecture.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md)
+- Credits and GPL-3.0-or-later lineage: [Attribution](../ATTRIBUTION.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/xbemu/compatibility/)
+
 ## 0.1.7
 
 Same emulation and `forge` `33bd5a5` upgrades as 0.1.6 (whose tag did not publish because `tools/test_profile.py` required a sibling `../forge` checkout in CI).

@@ -67,10 +67,10 @@ probes `GpuCaps` and `GpuQuirks` (overridable via `XBASED_HLE_CAPS` and `XBASED_
 
 | Module | Responsibility |
 |---|---|
-| `back.rs` | Owns the `hle.render` thread, drains `HleCmd`, manages lazy dynamic-rendering pass open/close, deferred `ZWrite` settling, occlusion visibility queries, and clean shutdown |
-| `surf.rs` | `SurfPool`: maps Xbox `X_D3DFORMAT` to Vulkan formats/swizzles, manages render targets (`VkSurf`) and sampled textures (`VkTex`) at `1x`..`4x` render scale, records layout transitions, resolves blits and byte copies |
+| `back.rs` | Owns the `hle.render` thread, drains `HleCmd`, manages lazy dynamic-rendering pass open/close, deferred `ZWrite` settling, occlusion visibility queries, live render-scale rebuilds, and clean shutdown |
+| `surf.rs` | `SurfPool`: maps Xbox `X_D3DFORMAT` to Vulkan formats/swizzles, manages render targets (`VkSurf`) and sampled textures (`VkTex`) at `1x`..`4x` render scale, paces parked texture destruction via token-bucket reaping, records layout transitions, resolves blits and byte copies |
 | `draw.rs` | `DrawEngine` & `DrawPipeBuilder`: bindless (`uTex2D[]`/`uSmp[]`/`uTexCube[]`/`uTex3D[]`) or fixed-slot descriptors, dynamic constant UBOs (`set = 1`), framebuffer-fetch / depth-equal input attachments (`set = 2`), sampler deduplication with forced anisotropy override |
-| `batch.rs` | Coalesces consecutive non-indexed triangle/line strip draws sharing identical state into a single 32-bit indexed draw with `0xFFFF_FFFF` primitive-restart indices |
+| `batch.rs` | Coalesces consecutive non-indexed triangle/line strip draws sharing identical state into a single 32-bit indexed draw with `0xFFFF_FFFF` primitive-restart indices (or even-aligned degenerate bridge triangles when `extendedDynamicState2` is unavailable) |
 | `zread.rs` | Embedded GLSL passes compiled via `spv.rs`: `ZRead` (pack D24S8/D16 depth-stencil into a 4-channel or 16-bit color surface), `ZWrite` (write color words back into depth + 8 per-bit stencil passes without shader stencil export), and `scale x scale` box downsample to guest resolution |
 | `gamma.rs` | Embedded GLSL passes mapping presented surfaces through the 256-entry Xbox RGB DAC gamma LUT and compositing color-keyed `PVIDEO` overlays |
 
@@ -78,9 +78,9 @@ probes `GpuCaps` and `GpuQuirks` (overridable via `XBASED_HLE_CAPS` and `XBASED_
 
 | Layer | Mechanism |
 |---|---|
-| On-disk persistence (`pcache.rs`) | Stores per-title `VkPipelineCache` blobs (`cache/hle_pipeline_cache/`), append-only `HSPK` SPIR-V packs (`cache/hle_spirv/`), and recorded `PipelineRecipe` lists (`cache/hle_pipelines/`) keyed by deterministic 64-bit XXH64 hashes |
-| Graphics Pipeline Library (`gpl.rs`) | When `VK_EXT_graphics_pipeline_library` with fast linking is available (and not disabled via `XBASED_HLE_GPL=0`), splits pipelines into four reusable library parts (vertex input, pre-rasterization shaders, fragment shader, fragment output) cached across threads and fast-linked without cross-stage re-optimization |
-| Async workers & prewarming (`pipeasync.rs`, `hle.uberwarm`) | Prewarms uber-shader SPIR-V and GPL libraries at boot, prebuilds recorded title recipes in parallel when `Prebuild shaders` is on, and compiles newly encountered pipelines on background workers while `PipeMode::Hybrid` draws immediately with uber-shader stand-ins |
+| On-disk persistence (`pcache.rs`) | Stores per-title `VkPipelineCache` blobs (`cache/hle_pipeline_cache/`, written asynchronously off the render thread and keyed on driver shader mark), append-only `HSPK` SPIR-V packs (`cache/hle_spirv/`), and recorded `PipelineRecipe` lists (`cache/hle_pipelines/`) keyed by deterministic 64-bit XXH64 hashes |
+| Graphics Pipeline Library (`gpl.rs`) | When `VK_EXT_graphics_pipeline_library` with fast linking is available (and not disabled via `XBASED_HLE_GPL=0` or driver quirks), splits pipelines into four reusable library parts (vertex input, pre-rasterization shaders, fragment shader, fragment output) with generation-safe teardown across threads and fast-linking without cross-stage re-optimization |
+| Async workers & prewarming (`pipeasync.rs`, `hle.uberwarm`) | Prewarms uber-shader SPIR-V and GPL libraries at boot, prebuilds recorded title recipes in parallel when `Prebuild shaders` is on, and compiles newly encountered pipelines in priority-ranked order on background workers while `PipeMode::Hybrid` draws immediately with uber-shader stand-ins (and falls back to uber when a driver crashes on a specialized shader) |
 
 ## Display ring and front-end presentation (`src/vk/display.rs`, `src/share.rs`)
 
