@@ -19,6 +19,47 @@ pub fn wildcard_match(mask: &str, name: &str) -> bool {
     plain_match(mask, name) || no_extension.is_some_and(|mask| plain_match(mask, name))
 }
 
+/// Uppercase of a Latin-1 byte as the Xbox kernel's runtime library maps it
+/// (`?` when the uppercase lies outside Latin-1, such as `0xFF`).
+#[must_use]
+pub const fn rtl_upper(c: u8) -> u8 {
+    match c {
+        b'a'..=b'z' => c - 32,
+        0xE0..=0xFE if c != 0xF7 => c - 32,
+        0xFF => b'?',
+        _ => c,
+    }
+}
+
+/// True if two console names match ignoring Latin-1 case.
+#[must_use]
+pub fn name_same(a: &str, b: &str) -> bool {
+    let mut ai = a.chars();
+    let mut bi = b.chars();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(ac), Some(bc)) => {
+                let same = match (u8::try_from(u32::from(ac)), u8::try_from(u32::from(bc))) {
+                    (Ok(ab), Ok(bb)) => rtl_upper(ab) == rtl_upper(bb),
+                    _ => ac == bc,
+                };
+                if !same {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn char_same_ci(a: char, b: char) -> bool {
+    match (u8::try_from(u32::from(a)), u8::try_from(u32::from(b))) {
+        (Ok(ab), Ok(bb)) => rtl_upper(ab) == rtl_upper(bb),
+        _ => a == b,
+    }
+}
+
 fn plain_match(mask: &str, name: &str) -> bool {
     let (m, n): (Vec<char>, Vec<char>) = (mask.chars().collect(), name.chars().collect());
     // `star`: the last `*` seen and the name position it was tried at.
@@ -27,7 +68,7 @@ fn plain_match(mask: &str, name: &str) -> bool {
         if mi < m.len() && m[mi] == '*' {
             star = Some((mi, ni));
             mi += 1;
-        } else if mi < m.len() && (m[mi] == '?' || m[mi].eq_ignore_ascii_case(&n[ni])) {
+        } else if mi < m.len() && (m[mi] == '?' || char_same_ci(m[mi], n[ni])) {
             mi += 1;
             ni += 1;
         } else if let Some((sm, sn)) = star {
@@ -82,11 +123,14 @@ fn dos_device(name: &str) -> bool {
 
 /// The host file name for a console name.
 ///
-/// FATX takes names a Windows host cannot hold: one ending in spaces or dots
-/// (Windows drops them, and the name becomes another) and the device names.
-/// Those characters are kept as `=XX` (hex), and `=` itself, which FATX does
-/// not take, as `=3D`, on every host alike so a hard disk folder moves
-/// between them. RalliSport Challenge's `" "` folder is `=20` on the host.
+/// FATX takes names a host cannot hold as they are: one ending in spaces or
+/// dots (Windows drops them, and the name becomes another), the device names,
+/// and Latin-1 characters past ASCII (bytes `>= 0x80`, which are not valid
+/// standalone UTF-8). Those characters are kept as `=XX` (hex), and `=`
+/// itself, which FATX does not take, as `=3D`, on every host alike so a hard
+/// disk folder moves between them. RalliSport Challenge's `" "` folder is
+/// `=20` on the host, and FIFA Street 2's French `"données du jeu"` is
+/// `"donn=E9es du jeu"`.
 #[must_use]
 pub fn name_to_host(guest: &str) -> String {
     if guest == "." || guest == ".." {
@@ -100,8 +144,9 @@ pub fn name_to_host(guest: &str) -> String {
     let device = dos_device(guest);
     let mut host = String::with_capacity(guest.len());
     for (i, &c) in chars.iter().enumerate() {
-        if (c == '=' || i >= keep || (i == 0 && device)) && u32::from(c) <= 0xFF {
-            host.push_str(&format!("={:02X}", u32::from(c)));
+        let code = u32::from(c);
+        if (c == '=' || code >= 0x80 || i >= keep || (i == 0 && device)) && code <= 0xFF {
+            host.push_str(&format!("={code:02X}"));
         } else {
             host.push(c);
         }
@@ -235,6 +280,10 @@ mod tests {
         assert_eq!(name_to_host("console"), "console");
         assert_eq!(name_to_host("plain.txt"), "plain.txt");
         assert_eq!(name_to_host(".."), "..");
+        assert_eq!(name_to_host("donn\u{e9}es du jeu"), "donn=E9es du jeu");
+        assert_eq!(name_to_host("caf\u{e9}"), "caf=E9");
+        assert!(name_same("donn\u{e9}es", "DONN\u{c9}ES"));
+        assert!(!name_same("a\u{f7}b", "a\u{d7}b"));
     }
 
     #[test]

@@ -924,6 +924,33 @@ impl AddressSpace {
         true
     }
 
+    /// Moves a movable page at `pa` to the lowest free page below it before it
+    /// is locked for DMA (`MmLockUnlockBufferPages`), keeping high free RAM
+    /// unfragmented for contiguous allocations (ESPN NFL 2K5). Returns the
+    /// page's new physical address, or `pa` unchanged if it cannot move.
+    pub fn settle_low(
+        &mut self,
+        phys: &mut PhysAllocator,
+        mapper: &mut dyn Mapper,
+        hooks: &mut dyn RelocateHooks,
+        pa: u32,
+    ) -> u32 {
+        let q = pa >> PAGE_SHIFT;
+        if pa >= phys.ram_size() || !self.movable(phys, hooks, q, false) {
+            return pa;
+        }
+        for to in 0..q {
+            if !phys.page_used(to) && hooks.movable(to << PAGE_SHIFT) {
+                return if self.relocate(phys, mapper, hooks, q, to) {
+                    to << PAGE_SHIFT
+                } else {
+                    pa
+                };
+            }
+        }
+        pa
+    }
+
     /// Allocates contiguous physical pages as the Xbox kernel's
     /// `MmAllocateContiguousMemory` places them: the highest window in
     /// `[lo, hi)` at `align` whose pages are free or can move, the ones that

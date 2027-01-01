@@ -112,6 +112,7 @@ pub(crate) struct TestPlatform {
     pub apu_waits: Vec<u32>,
     pub freed: Vec<(u32, u32)>,
     pub ticks: u32,
+    pub usb_boot_hold_releases: u32,
 }
 
 impl Platform for TestPlatform {
@@ -139,6 +140,9 @@ impl Platform for TestPlatform {
     }
     fn ram_freed(&mut self, pa: u32, len: u32) {
         self.freed.push((pa, len));
+    }
+    fn usb_release_boot_hold(&mut self) {
+        self.usb_boot_hold_releases += 1;
     }
 }
 

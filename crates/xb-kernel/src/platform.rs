@@ -119,6 +119,11 @@ pub trait Platform {
     fn smbus(&mut self, _address: u8, _command: u8, _word: bool, _value: Option<u32>) -> u32 {
         0
     }
+
+    /// The title called `XGetDevices` for the first time: release the USB boot
+    /// hold early so controllers enumerate promptly instead of waiting out the
+    /// full power-up window.
+    fn usb_release_boot_hold(&mut self) {}
 }
 
 /// A machine with nothing attached: every call does nothing. For tests and

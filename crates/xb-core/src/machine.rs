@@ -259,6 +259,14 @@ impl PageTable {
             .then_some((e & !(PAGE_SIZE - 1)) | (va & (PAGE_SIZE - 1)))
     }
 
+    /// Physical address and writability of guest page `page` (`va >> 12`) if
+    /// RAM is mapped there (for the synthetic self-mapped page table view).
+    pub(crate) fn ram_page(&self, page: u32) -> Option<(u32, bool)> {
+        let e = self.entries[page as usize].load(Ordering::Acquire);
+        (e & (PT_PRESENT | PT_MMIO) == PT_PRESENT)
+            .then_some((e & !(PAGE_SIZE - 1), e & PT_WRITE != 0))
+    }
+
     /// Whether the page table alone forbids the access: a fault on it is the
     /// title's own, not write tracking's. An address that is not RAM answers
     /// `false` (the caller has nothing to forbid by).

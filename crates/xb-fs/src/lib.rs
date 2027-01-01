@@ -47,7 +47,7 @@ pub use mem::MemVolume;
 pub use namespace::{Device, DeviceKind, LinkTable, MAX_LINKS, device_of, unknown_device_status};
 pub use status::NtStatus;
 pub use timing::{
-    DeviceRate, DeviceTiming, FS_PAGE, SYNC_LATER_MIN, TimingMode, title_timing_mode,
+    DeviceRate, DeviceTiming, FS_PAGE, SYNC_LATER_MIN, TimingMode, title_seek_us, title_timing_mode,
 };
 pub use types::{CreateAction, CreateDisposition};
 pub use volume::{

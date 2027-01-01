@@ -295,7 +295,7 @@ impl VolumeFile for DiscFile {
             .take(LISTING_MAX)
             .map(|n| {
                 let is_dir = n.is_dir || lost_folder(&n);
-                DirEntry { name: n.name, size: n.size, is_dir }
+                DirEntry { name: n.name, size: n.size, times: [DISC_TIME; 4], is_dir }
             })
             .collect()
     }

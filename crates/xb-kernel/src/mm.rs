@@ -104,6 +104,8 @@ pub(crate) struct State {
     pub commits: u64,
     pub decommits: u64,
     regions: Vec<Region>,
+    /// Base of the region `find_free` advances from (next-fit), 0 for none.
+    pub(crate) va_last: u32,
     contig: Vec<Block>,
     /// Pages of contiguous blocks with another protection than their
     /// block's (MmSetAddressProtect), by address.
@@ -115,6 +117,8 @@ pub(crate) struct State {
     failed: u32,
     /// Contiguous allocations that relocated pages.
     moves: u32,
+    slack_given_logged: u32,
+    locked_moved_logged: u32,
     protect_logged: u32,
     refused_logged: u32,
     free_logged: u32,
@@ -126,6 +130,39 @@ impl State {
         self.regions.iter().position(|r| va >= r.base && va - r.base < r.size)
     }
 
+    /// The region immediately after (`after = true`) or before (`after = false`)
+    /// `va`, or `None`.
+    fn region_beside(&self, va: u32, after: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, r) in self.regions.iter().enumerate() {
+            let ok = if after {
+                r.base > va && best.is_none_or(|b| r.base < self.regions[b].base)
+            } else {
+                r.base < va && best.is_none_or(|b| r.base > self.regions[b].base)
+            };
+            if ok {
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    /// What `va_last` most likely was in a savestate that did not store it:
+    /// the region with the largest free gap immediately past it.
+    pub(crate) fn most_room(&self) -> u32 {
+        let mut base = 0u32;
+        let mut most = 0u32;
+        for r in &self.regions {
+            let next = self.region_beside(r.base, true).map_or(USER_HI, |i| self.regions[i].base);
+            let room = next.saturating_sub(r.base + r.size);
+            if room > most {
+                most = room;
+                base = r.base;
+            }
+        }
+        base
+    }
+
     fn range_free(&self, base: u32, size: u32) -> bool {
         let end = u64::from(base) + u64::from(size);
         !self.regions.iter().any(|r| {
@@ -133,12 +170,29 @@ impl State {
         })
     }
 
+    /// Adds a reservation. A region placed below `va_last`, or within one
+    /// 64 KiB grain past its end, becomes the new `va_last` so next-fit
+    /// advances past it.
     fn add_region(&mut self, base: u32, size: u32, protect: u32, image: bool) -> bool {
         if self.regions.len() == MAX_REGIONS {
             return false;
         }
+        if let Some(i) = self.region_at(self.va_last) {
+            let last = self.regions[i];
+            if base / PAGE_SIZE <= (last.base + last.size - 1) / PAGE_SIZE + VA_GRAIN / PAGE_SIZE {
+                self.va_last = base;
+            }
+        }
         self.regions.push(Region { base, size, protect, image });
         true
+    }
+
+    fn remove_region(&mut self, idx: usize) {
+        let base = self.regions[idx].base;
+        if base == self.va_last {
+            self.va_last = self.region_beside(base, false).map_or(0, |b| self.regions[b].base);
+        }
+        self.regions.swap_remove(idx);
     }
 
     fn contig_at(&self, va: u32) -> Option<usize> {
@@ -237,32 +291,121 @@ impl Kernel {
         self.gm.r32(self.esp()).unwrap_or(0)
     }
 
+    /// Finds a 64 KiB aligned slot of `size` bytes inside `[lo, end)` that has
+    /// no pages mapped outside any region (`spare`: strictly more than `size`
+    /// bytes remain inside the gap).
+    fn gap_slot(&self, lo: u32, end: u32, size: u32, spare: bool) -> Option<u32> {
+        let mut va = lo;
+        let need = u64::from(size) + u64::from(spare);
+        while va < end && need <= u64::from(end - va) {
+            if self.gm.space.mapped_pages(va, size) == 0 {
+                return Some(va);
+            }
+            va = va.checked_add(VA_GRAIN)?;
+        }
+        None
+    }
+
+    /// The 64 KiB boundary past region `r`, or `None` unless `size` bytes are
+    /// free there (`spare`: and more than those).
+    fn room_after(&self, r: Region, size: u32, spare: bool) -> Option<u32> {
+        let at = align_up(r.base + r.size, VA_GRAIN);
+        let end = self.mm.region_beside(r.base, true).map_or(USER_HI, |i| self.mm.regions[i].base);
+        self.gap_slot(at, end, size, spare)
+    }
+
     /// A free range of the title's address space for a reservation of `size`
-    /// bytes, or 0. Beyond the reference's search of the regions, a range with pages
-    /// mapped outside any region (memory the loader or a test placed) is
-    /// passed over too.
-    fn find_free(&self, size: u32, top_down: bool) -> u32 {
-        let size = align_up(size, VA_GRAIN);
-        let free =
-            |va: u32| self.mm.range_free(va, size) && self.gm.space.mapped_pages(va, size) == 0;
+    /// bytes, or 0. Bottom-up reservations use next-fit from `va_last` and wrap
+    /// to `USER_LO` only when nothing fits past `va_last` (Jet Set Radio Future
+    /// graffiti vertex buffers), while still passing over any pages mapped
+    /// outside a region.
+    fn find_free(&mut self, size: u32, top_down: bool) -> u32 {
         if top_down {
-            let mut va = (USER_HI - size) & !(VA_GRAIN - 1);
+            let aligned = align_up(size, VA_GRAIN);
+            let mut va = (USER_HI - aligned) & !(VA_GRAIN - 1);
             while va >= USER_LO {
-                if free(va) {
+                if self.mm.range_free(va, aligned) && self.gm.space.mapped_pages(va, aligned) == 0 {
                     return va;
                 }
                 va -= VA_GRAIN;
             }
-        } else {
-            let mut va = USER_LO;
-            while u64::from(va) + u64::from(size) <= u64::from(USER_HI) {
-                if free(va) {
-                    return va;
-                }
-                va += VA_GRAIN;
+            return 0;
+        }
+        if let Some(i) = self.mm.region_at(self.mm.va_last)
+            && let Some(va) = self.room_after(self.mm.regions[i], size, true)
+        {
+            return va;
+        }
+        let first = self.mm.region_beside(0, true);
+        let first_end = first.map_or(USER_HI, |i| self.mm.regions[i].base);
+        if (first.is_none() || u64::from(size) < u64::from(first_end.saturating_sub(USER_LO)))
+            && let Some(va) = self.gap_slot(USER_LO, first_end, size, first.is_some())
+        {
+            self.mm.va_last = 0;
+            return va;
+        }
+        let mut cur = first;
+        while let Some(i) = cur {
+            let r = self.mm.regions[i];
+            if let Some(va) = self.room_after(r, size, false) {
+                self.mm.va_last = r.base;
+                return va;
             }
+            cur = self.mm.region_beside(r.base, true);
         }
         0
+    }
+
+    /// Bytes held as alignment slack above contiguous blocks (free on a console).
+    fn contig_slack_bytes(&self) -> u32 {
+        self.mm.contig.iter().map(|c| c.slack).sum()
+    }
+
+    /// Returns alignment slack pages above contiguous blocks back to RAM
+    /// (last-made blocks first) until at least `want` bytes are freed (The
+    /// Warriors 720p).
+    fn contig_slack_give_back(&mut self, want: u32) -> u32 {
+        let mut given = 0u32;
+        for i in (0..self.mm.contig.len()).rev() {
+            if given >= want {
+                break;
+            }
+            let slack = self.mm.contig[i].slack;
+            if slack != 0 {
+                let pa = (self.mm.contig[i].va & !CONTIG_WINDOW) + self.mm.contig[i].size;
+                self.gm.free_phys(pa, slack);
+                self.mm.contig[i].slack = 0;
+                given = given.saturating_add(slack);
+            }
+        }
+        if given != 0 && self.mm.slack_given_logged < 4 {
+            self.mm.slack_given_logged += 1;
+            log::debug!(target: "kernel", "mm: RAM ran out: {} KiB over aligned blocks given back", given >> 10);
+        }
+        given
+    }
+
+    /// Ensures at least `want` bytes of physical RAM are free, reclaiming
+    /// spare kernel pool pages and contiguous alignment slack only when they
+    /// are enough to satisfy `want` (Crimson Skies, NFL 2K3).
+    pub(crate) fn mm_make_room(&mut self, want: u32) -> bool {
+        let free0 = self.gm.phys.free_bytes();
+        if want <= free0 {
+            return true;
+        }
+        if u64::from(free0)
+            + u64::from(self.pool_spare_bytes())
+            + u64::from(self.contig_slack_bytes())
+            < u64::from(want)
+        {
+            return false;
+        }
+        self.pool_give_back();
+        if want > self.gm.phys.free_bytes() {
+            let need = want - self.gm.phys.free_bytes();
+            self.contig_slack_give_back(need);
+        }
+        want <= self.gm.phys.free_bytes()
     }
 
     /// The guest's access to the pages of `[va, va + len)` below the
@@ -283,7 +426,7 @@ impl Kernel {
     /// its heap.
     fn commit(&mut self, va: u32, size: u32, zero: bool) -> bool {
         let want = size - self.gm.space.mapped_pages(va, size) * PAGE_SIZE;
-        if want > self.gm.phys.free_bytes() {
+        if !self.mm_make_room(want) {
             return false;
         }
         let end = va + size;
@@ -421,6 +564,14 @@ impl Kernel {
         if got.is_none() && fits && self.pool_give_back() != 0 {
             got = self.contig_place(req);
         }
+        if got.is_none()
+            && fits
+            && u64::from(self.gm.phys.free_bytes()) + u64::from(self.contig_slack_bytes())
+                >= u64::from(size)
+            && self.contig_slack_give_back(u32::MAX) != 0
+        {
+            got = self.contig_place(req);
+        }
         if let Some((pa, moved)) = got
             && moved != 0
         {
@@ -487,6 +638,7 @@ impl Kernel {
             return;
         };
         let c = self.mm.contig[i];
+        self.mm_keep_drop(va); // freed, its pages are kept no more (Splinter Cell PT)
         let len = c.size + c.slack;
         self.gm.invalidate_code(va, len);
         self.mm.page_protect_forget(va, len);
@@ -505,7 +657,7 @@ impl Kernel {
     /// Out-of-memory report, at debug level: what holds the small used runs
     /// between free runs (which keep the free memory from being one run),
     /// all of RAM in runs of one kind, and, once, who holds the RAM.
-    fn log_out_of_memory(&mut self, why: &str) {
+    pub(crate) fn log_out_of_memory(&mut self, why: &str) {
         if !log::log_enabled!(target: "kernel", log::Level::Debug) {
             return;
         }
@@ -720,32 +872,98 @@ impl Kernel {
         out
     }
 
-    /// Puts the last title's kept ranges back where they were, allocated,
-    /// before the title loads.
-    pub(crate) fn mm_keep_restore(&mut self, kept: &[(u32, Vec<u8>)]) {
+    /// Lowest free physical run of `size` bytes from the bottom of RAM, for
+    /// relocating a persisted display surface so it does not fragment high RAM
+    /// (Call of Duty 2: Big Red One).
+    fn kept_low(&self, size: u32) -> Option<u32> {
+        let pages = size / PAGE_SIZE;
+        let all = self.gm.phys.pages();
+        let mut run = 0u32;
+        for p in 0..all {
+            if self.gm.phys.is_used(p * PAGE_SIZE) {
+                run = 0;
+            } else {
+                run += 1;
+                if run == pages {
+                    return Some((p + 1 - pages) * PAGE_SIZE);
+                }
+            }
+        }
+        None
+    }
+
+    /// Updates a persisted D3D surface header's `Data` pointer when its block
+    /// was relocated to `new_pa` (Unreal Championship).
+    fn kept_surface_moved(&self, at: u32, len: u32, old_pa: u32, new_pa: u32) {
+        const TYPE_MASK: u32 = 0x0007_0000;
+        const TYPE_SURFACE: u32 = 0x0005_0000;
+        if at > len || len - at < 8 {
+            return;
+        }
+        let va = CONTIG_WINDOW | (new_pa + at);
+        let common = self.gm.kr32(va);
+        let data = self.gm.kr32(va + 4);
+        let dpa = data & !CONTIG_WINDOW;
+        if (common & TYPE_MASK) == TYPE_SURFACE && dpa >= old_pa && dpa - old_pa < len {
+            let moved = (data & CONTIG_WINDOW) | (dpa - old_pa + new_pa);
+            self.gm.kw32(va + 4, moved);
+            log::debug!(target: "kernel", "the saved display's surface: its pixels {data:08x} now {moved:08x}");
+        }
+    }
+
+    /// Puts the last title's kept ranges back, allocated, before the title
+    /// loads. A persisted display block (`saved`) is relocated to the lowest
+    /// free RAM so it does not split high memory; returns the updated `saved`
+    /// address.
+    pub(crate) fn mm_keep_restore(&mut self, kept: &[(u32, Vec<u8>)], mut saved: u32) -> u32 {
         let ram = self.gm.ram_size();
-        for (pa, data) in kept.iter().take(MAX_KEPT) {
-            let pa = *pa;
-            let va = CONTIG_WINDOW | pa;
+        for (orig_pa, data) in kept.iter().take(MAX_KEPT) {
+            let orig_pa = *orig_pa;
+            let was = CONTIG_WINDOW | orig_pa;
             let Ok(len) = u32::try_from(data.len()) else {
                 continue;
             };
-            let fits = pa < ram && len <= ram && self.mm.contig.len() < MAX_CONTIG && {
-                let size = align_up(len.max(1), PAGE_SIZE);
-                size <= ram - pa && self.gm.phys.claim(pa, size)
-            };
+            let size = align_up(len.max(1), PAGE_SIZE);
+            let mut pa = orig_pa;
+            let mut va = was;
+            let mut moved = false;
+            if saved != 0
+                && (saved & !(PAGE_SIZE - 1)) == was
+                && len <= ram
+                && let Some(low) = self.kept_low(size)
+                && low < pa
+            {
+                log::debug!(target: "kernel",
+                    "kept memory {va:08x}+{len}: the saved display, to {:08x} (the bottom of RAM)",
+                    CONTIG_WINDOW | low);
+                saved = (saved - was) + (CONTIG_WINDOW | low);
+                pa = low;
+                va = CONTIG_WINDOW | low;
+                moved = true;
+            }
+            let fits = pa < ram
+                && len <= ram
+                && self.mm.contig.len() < MAX_CONTIG
+                && size <= ram - pa
+                && self.gm.phys.claim(pa, size);
             if !fits {
                 log::warn!(target: "kernel", "kept memory {va:08x}+{len}: not restored");
+                if moved {
+                    saved = 0;
+                }
                 continue;
             }
-            let size = align_up(len.max(1), PAGE_SIZE);
             self.gm.space.pin_still_mapped(&mut self.gm.phys, pa, size);
             self.gm.kfill(va, 0, size);
             self.gm.kwrite(va, data);
+            if moved {
+                self.kept_surface_moved(saved - va, len, orig_pa, pa);
+            }
             self.mm.contig.push(Block { va, size, ra: 0, slack: 0, protect: PAGE_READWRITE });
             self.mm.kept.push((va, len));
             log::debug!(target: "kernel", "kept memory {va:08x}+{len} restored");
         }
+        saved
     }
 }
 
@@ -834,7 +1052,8 @@ fn nt_allocate_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -
             log::debug!(target: "kernel", "commit {base:08x}+{size:x}: out of physical memory ({} KiB free)",
                 k.gm.phys.free_bytes() >> 10);
             if reserved {
-                k.mm.regions.pop(); // the reservation this call made goes with it
+                let last = k.mm.regions.len() - 1;
+                k.mm.remove_region(last); // the reservation this call made goes with it
             }
             return ok(STATUS_NO_MEMORY);
         }
@@ -877,18 +1096,24 @@ fn nt_free_virtual_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
         if end > r_end || end < base {
             return ok(STATUS_UNABLE_TO_FREE_VM);
         }
-        if base > r.base && end < r_end && !k.mm.add_region(end, r_end - end, r.protect, false) {
+        if base > r.base && end < r_end && k.mm.regions.len() == MAX_REGIONS {
             return ok(STATUS_NO_MEMORY);
         }
         size = end - base;
         k.decommit(base, size);
         if base > r.base {
             k.mm.regions[i].size = base - r.base;
+            if end < r_end {
+                k.mm.add_region(end, r_end - end, r.protect, false);
+            }
         } else if end < r_end {
+            if k.mm.va_last == r.base {
+                k.mm.va_last = end;
+            }
             k.mm.regions[i].base = end;
             k.mm.regions[i].size = r_end - end;
         } else {
-            k.mm.regions.swap_remove(i);
+            k.mm.remove_region(i);
         }
     } else if a[2] & MEM_DECOMMIT != 0 {
         // (the reference decommits past the reservation's end if asked to:
@@ -1023,6 +1248,11 @@ fn mm_allocate_contiguous_memory_ex(
     _p: &mut dyn Platform,
     a: &Args,
 ) -> KResult<u64> {
+    // Tile-aligned display surface allocation (>= 640x480x16bpp): capture
+    // D3DPRESENT_PARAMETERS from the caller's stack for CreateDevice/Reset.
+    if a[3] == 0x4000 && a[0] >= 640 * 480 * 2 {
+        k.av_device(false);
+    }
     let hi = if a[2] >= k.gm.ram_size() - 1 { 0 } else { (a[2] | (PAGE_SIZE - 1)) + 1 };
     let ra = k.caller();
     ok(k.contig_alloc(a[0], a[1], hi, if a[3] != 0 { a[3] } else { PAGE_SIZE }, a[4], ra))
@@ -1072,16 +1302,26 @@ fn mm_is_address_valid(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResu
 }
 
 /// MmLockUnlockBufferPages(BaseAddress, NumberOfBytes, UnlockPages): locked
-/// pages (DMA) are never relocated.
+/// pages (DMA) are never relocated; movable pages settle to the lowest free
+/// physical RAM first so high RAM stays contiguous (ESPN NFL 2K5).
 fn mm_lock_unlock_buffer_pages(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     if a[1] == 0 {
         return Ok(0);
     }
+    let unlock = a[2] & 0xFF != 0;
     let end = (u64::from(a[0]) + u64::from(a[1])).min(1 << 32);
     let mut va = u64::from(a[0] & !(PAGE_SIZE - 1));
     while va < end {
-        if let Some(pa) = k.gm.phys_of(va as u32) {
-            k.gm.phys.pin(pa, false, if a[2] & 0xFF != 0 { -1 } else { 1 });
+        if let Some(mut pa) = k.gm.phys_of(va as u32) {
+            if !unlock {
+                let to = k.gm.settle_low(pa);
+                if to != pa && k.mm.locked_moved_logged < 4 {
+                    k.mm.locked_moved_logged += 1;
+                    log::debug!(target: "kernel", "mm: page of {:08x} locked at {to:08x}, moved down from {pa:08x} first", va as u32);
+                }
+                pa = to;
+            }
+            k.gm.phys.pin(pa, false, if unlock { -1 } else { 1 });
         }
         va += u64::from(PAGE_SIZE);
     }
@@ -1170,23 +1410,45 @@ fn mm_set_address_protect(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
     Ok(0)
 }
 
+impl Kernel {
+    /// Returns unused boot-reserved GPU instance pages in `[pa, pa + len)` to
+    /// physical RAM if nothing else took them.
+    fn gpu_instance_give_back(&mut self, pa: u32, len: u32) {
+        let mut back = 0u32;
+        for p in (pa..pa + len).step_by(PAGE_SIZE as usize) {
+            if self.gm.phys.is_used(p)
+                && self.mm.contig_holding(CONTIG_WINDOW | p).is_none()
+                && self.gm.space.va_of(p).is_none()
+            {
+                self.gm.free_phys(p, PAGE_SIZE);
+                back += PAGE_SIZE;
+            }
+        }
+        log::debug!(target: "kernel", "mm: the GPU's instance memory: {} KiB at {pa:08x} back to RAM", back >> 10);
+    }
+}
+
 /// MmClaimGpuInstanceMemory(NumberOfBytes, NumberOfPaddingBytes): the GPU's
 /// instance memory sits at the top of RAM below a 64 KiB pad; the result is
-/// the end of that block.
+/// the end of that block. Unused pages below the claimed size go back to RAM;
+/// `u32::MAX` queries the end without changing what is claimed.
 fn mm_claim_gpu_instance_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
+    k.av_device(true);
     if a[1] != 0 {
         k.gm.w32(a[1], GPU_PAD)?;
     }
-    if k.mm.gpu_instance_end == 0 {
-        k.mm.gpu_instance_end = k.gm.ram_size() - GPU_PAD;
-        // kept from boot (GPU_TOP): only a larger block's rest
+    let end = k.gm.ram_size() - GPU_PAD;
+    if k.mm.gpu_instance_end == 0 && a[0] != u32::MAX {
+        k.mm.gpu_instance_end = end;
         let kept = GPU_TOP - GPU_PAD;
-        if a[0] > kept && a[0] <= k.mm.gpu_instance_end {
-            let size = align_up(a[0], PAGE_SIZE);
-            k.gm.phys.claim(k.mm.gpu_instance_end - size, size - kept);
+        let size = align_up(a[0], PAGE_SIZE);
+        if size > kept && size <= end {
+            k.gm.phys.claim(end - size, size - kept);
+        } else if size < kept {
+            k.gpu_instance_give_back(end - kept, kept - size);
         }
     }
-    ok(CONTIG_WINDOW | k.mm.gpu_instance_end)
+    ok(CONTIG_WINDOW | end)
 }
 
 /// MmMapIoSpace(PhysicalAddress, NumberOfBytes, ProtectType): device windows
@@ -1230,17 +1492,10 @@ fn mm_query_statistics(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResu
             committed += k.committed(r);
         }
     }
-    let s = [
-        0x24,
-        k.gm.phys.pages(),
-        k.gm.phys.free_pages(),
-        committed,
-        reserved,
-        0,
-        k.pool.len / PAGE_SIZE,
-        0,
-        image,
-    ];
+    // Alignment slack above contiguous blocks counts as available on the console.
+    let avail = k.gm.phys.free_pages() + k.contig_slack_bytes() / PAGE_SIZE;
+    let s =
+        [0x24, k.gm.phys.pages(), avail, committed, reserved, 0, k.pool.len / PAGE_SIZE, 0, image];
     let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
     k.gm.write(a[0], &bytes)?;
     ok(STATUS_SUCCESS)
@@ -1750,8 +2005,11 @@ mod tests {
     fn buffer_locks_pin_and_unpin_the_pages_behind_a_range() {
         let mut t = setup();
         let (_, base, _) = valloc(&mut t, 0, 0x3000, MEM_COMMIT, PAGE_READWRITE);
-        let pa: Vec<u32> = (0..3).map(|i| t.k.gm.phys_of(base + i * 0x1000).unwrap()).collect();
+        let before: Vec<u32> = (0..3).map(|i| t.k.gm.phys_of(base + i * 0x1000).unwrap()).collect();
         t.call32("MmLockUnlockBufferPages", &[base + 0xFFF, 2, 0]);
+        let pa: Vec<u32> = (0..3).map(|i| t.k.gm.phys_of(base + i * 0x1000).unwrap()).collect();
+        assert!(pa[0] < before[0] && pa[1] < before[1], "locked pages settle low");
+        assert_eq!(pa[2], before[2], "unlocked page stays put");
         assert_eq!([1, 1, 0], [0, 1, 2].map(|i| t.k.gm.phys.pin_state(pa[i]).locks));
         t.call32("MmLockUnlockPhysicalPage", &[pa[2], 0]);
         t.call32("MmLockUnlockBufferPages", &[base, 0x3000, 1]);
@@ -1808,17 +2066,21 @@ mod tests {
         let mut t = setup();
         let pad = t.alloc(4);
         let free = t.k.gm.phys.free_pages();
-        let end = t.call32("MmClaimGpuInstanceMemory", &[0x5000, pad]);
+        // u32::MAX queries the end without changing what is claimed
+        let end = t.call32("MmClaimGpuInstanceMemory", &[u32::MAX, pad]);
         assert_eq!(end, CONTIG_WINDOW + t.k.gm.ram_size() - GPU_PAD);
         assert_eq!(t.k.gm.r32(pad), Ok(GPU_PAD));
-        // what the kernel keeps from boot is enough for that; a larger block takes the rest
         assert_eq!(t.k.gm.phys.free_pages(), free);
+        // claiming 20 KiB gives back the remaining 44 KiB of the 64 KiB boot reserve
+        assert_eq!(t.call32("MmClaimGpuInstanceMemory", &[0x5000, pad]), end);
+        assert_eq!(t.k.gm.phys.free_pages(), free + 11);
+        // a larger block claims the excess past 64 KiB, once
         let mut t = setup();
         let free = t.k.gm.phys.free_pages();
-        assert_eq!(t.call32("MmClaimGpuInstanceMemory", &[0x8000, 0]), end);
-        assert_eq!(t.k.gm.phys.free_pages(), free - 3);
+        assert_eq!(t.call32("MmClaimGpuInstanceMemory", &[0x1_8000, 0]), end);
+        assert_eq!(t.k.gm.phys.free_pages(), free - 8);
         assert_eq!(t.call32("MmClaimGpuInstanceMemory", &[0x2_0000, 0]), end);
-        assert_eq!(t.k.gm.phys.free_pages(), free - 3);
+        assert_eq!(t.k.gm.phys.free_pages(), free - 8);
     }
 
     #[test]
@@ -1872,7 +2134,7 @@ mod tests {
 
         let mut n = setup();
         let free = n.k.gm.phys.free_pages();
-        n.k.mm_keep_restore(&kept);
+        assert_eq!(n.k.mm_keep_restore(&kept, 0), 0);
         assert_eq!(n.k.gm.phys.free_pages(), free - 2);
         assert_eq!(n.k.gm.read_vec(va, 14).unwrap(), b"the last frame");
         assert_eq!(n.call32("MmQueryAllocationSize", &[va]), 0x2000);
@@ -1881,11 +2143,11 @@ mod tests {
         let next = n.call32("MmAllocateContiguousMemory", &[0x2000]);
         assert!(next + 0x2000 <= va || next >= va + 0x2000);
         // a second restore of the same pages is refused
-        n.k.mm_keep_restore(&kept);
+        assert_eq!(n.k.mm_keep_restore(&kept, 0), 0);
         assert_eq!(n.k.mm_kept().len(), 1);
-        n.k.mm_keep_drop(va);
-        assert!(n.k.mm_kept().is_empty());
+        // freeing the block automatically drops it from kept memory
         n.call32("MmFreeContiguousMemory", &[va]);
+        assert!(n.k.mm_kept().is_empty());
         assert_eq!(n.k.gm.phys.free_pages(), free - 2);
     }
 }

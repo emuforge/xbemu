@@ -134,16 +134,26 @@ fn stdcall_and_fastcall_calls_pop_their_own_arguments() {
 // ------------------------------------------------------ objects, handles
 
 #[test]
-fn handles_are_multiples_of_four_and_a_closed_one_is_not_the_next_given() {
+fn handles_are_multiples_of_four_and_closed_ones_are_reused_lifo() {
     let mut t = testing::kernel();
     let a = t.event(0, false);
     let b = t.event(0, false);
     assert!(a.is_multiple_of(4) && b == a + 4);
+    // Low 2 tag bits are ignored on lookup and close.
+    assert_eq!(t.k.ob_lookup(a | 3), t.k.ob_lookup(a));
     assert_eq!(t.call32("NtClose", &[a]), 0);
     assert_eq!(t.call32("NtClose", &[a]), 0xC000_0008, "closed twice");
+    assert_eq!(t.call32("NtClose", &[b | 2]), 0);
+    // LIFO reuse: last closed (`b`) is given first, then `a`, then fresh slot.
     let c = t.event(0, false);
-    assert_eq!(c, b + 4, "taken round the table");
+    let d = t.event(0, false);
+    let e = t.event(0, false);
+    assert_eq!((c, d, e), (b, a, b + 4));
     assert_eq!(t.call32("NtClose", &[2]), 0xC000_0008);
+    // DUPLICATE_CLOSE_SOURCE reuses the source handle's own slot.
+    let out = t.alloc(4);
+    assert_eq!(t.call32("NtDuplicateObject", &[c | 1, out, 1]), 0);
+    assert_eq!(t.r32(out), c);
 }
 
 #[test]
@@ -935,7 +945,8 @@ fn a_periodic_timer_is_inserted_again_and_a_cancelled_one_does_not_fire() {
     assert_eq!(t.r32(m + 0x44), 0, "the cancelled timer did not fire");
     assert_eq!(t.k.gm.r8(m + 3).unwrap(), 1, "the periodic timer is still inserted");
     let left = next.unwrap().saturating_sub(t.k.now());
-    assert!(left <= 3_000_000, "due again within its period: {left}");
+    assert_eq!(next.unwrap() % 1_000_000, 0, "periodic timer aligned to 1 ms tick");
+    assert!(left <= 4_000_000, "due again within its period + 1 ms tick: {left}");
 }
 
 // ------------------------------------------------------------ interrupts
@@ -1424,7 +1435,7 @@ fn the_saved_layout_of_the_kernel_is_the_recorded_one() {
     t.k.state(&mut io);
     assert_eq!(
         io.shape_hash(),
-        0x520A_9683_953D_B77A,
+        0x0DC0_6320_3440_2FA4,
         "the saved layout changed. Older states would be misread: give the section a new version, \
          read the old one where it differs, then record {:#018x} here",
         io.shape_hash()
@@ -1737,4 +1748,142 @@ fn a_state_of_the_older_layout_loads_and_one_of_another_does_not() {
     assert!(t.k.state_layout_loads(one));
     assert!(!t.k.state_layout_loads(t.k.layout_of(3)));
     assert!(!t.k.state_layout_loads(0));
+}
+
+#[test]
+fn alertable_wait_checks_satisfaction_before_delivering_user_apc() {
+    let mut t = testing::kernel();
+    let ev = t.alloc(0x40);
+    t.call("KeInitializeEvent", &[ev, 0, 1]); // already signaled
+    let cur = t.k.current.unwrap();
+    t.k.apc_queue(cur, crate::apc::Apc { kapc: 0, normal: 0x0002_0000, ctx: 1, a1: 2, a2: 3 });
+    // Satisfied immediately: must return STATUS_SUCCESS, NOT STATUS_USER_APC.
+    let st = t.call32("KeWaitForSingleObject", &[ev, 0, 0, 1, 0]);
+    assert_eq!(st, 0);
+    assert!(t.k.apc_pending(cur), "user APC stays queued until an unsatisfied wait");
+    // Now reset event: alertable wait delivers the user APC (redirects EIP).
+    t.call("KeResetEvent", &[ev]);
+    let to = t.alloc(8);
+    t.k.gm.w64(to, 0).unwrap();
+    t.call("KeWaitForSingleObject", &[ev, 0, 0, 1, to]);
+    assert_eq!(t.k.eip(), 0x0002_0000, "user APC routine entered when unsatisfied");
+    assert!(!t.k.apc_pending(cur));
+}
+
+#[test]
+fn leave_critical_section_guards_against_recursion_underflow() {
+    let mut t = testing::kernel();
+    let cs = t.alloc(0x40);
+    t.call("RtlInitializeCriticalSection", &[cs]);
+    assert_eq!(t.r32(cs + 0x10) as i32, -1);
+    // Extra leave on an unowned critical section must leave LockCount at -1.
+    t.call("RtlLeaveCriticalSection", &[cs]);
+    assert_eq!(t.r32(cs + 0x10) as i32, -1);
+    assert_eq!(t.r32(cs + 0x14), 0);
+    // Subsequent enter succeeds without blocking.
+    t.call("RtlEnterCriticalSection", &[cs]);
+    assert_eq!(t.r32(cs + 0x10) as i32, 0);
+    assert_eq!(t.r32(cs + 0x14), 1);
+}
+
+#[test]
+fn waiting_and_terminating_at_dispatch_level_manage_irql() {
+    let mut t = testing::kernel();
+    let (worker, _) = t.spawn(0x2000);
+    let ev = t.alloc(0x40);
+    t.call("KeInitializeEvent", &[ev, 0, 0]);
+    // Raise main thread to DISPATCH_LEVEL, then wait on an unsignaled event.
+    t.call("KeRaiseIrqlToDpcLevel", &[]);
+    assert_eq!(t.k.irql(), 2);
+    t.call("KeWaitForSingleObject", &[ev, 0, 0, 0, 0]);
+    t.tail();
+    // Scheduler dropped IRQL to 0 while switching to worker.
+    assert_eq!(t.k.current, Some(worker));
+    assert_eq!(t.k.irql(), 0);
+    // Signaling wakes main and restores its saved wait_irql (2).
+    t.call("KeSetEvent", &[ev, 0, 0]);
+    t.k.threads[worker].state = ThreadState::Waiting;
+    t.k.resched = true;
+    t.tail();
+    assert_eq!(t.k.irql(), 2);
+
+    // Terminating at DISPATCH_LEVEL resets IRQL to 0.
+    t.call("PsTerminateSystemThread", &[0]);
+    assert_eq!(t.k.irql(), 0);
+}
+
+#[test]
+fn next_fit_virtual_address_advances_past_freed_slot_and_wraps() {
+    let mut t = testing::kernel();
+    let (base, size) = (t.alloc(4), t.alloc(4));
+    let alloc = |t: &mut testing::TestKernel| {
+        t.k.gm.w32(base, 0).unwrap();
+        t.k.gm.w32(size, 0x1_0000).unwrap();
+        assert_eq!(t.call32("NtAllocateVirtualMemory", &[base, 0, size, 0x2000, 4]), 0);
+        t.r32(base)
+    };
+    let first = alloc(&mut t);
+    let second = alloc(&mut t);
+    assert!(second > first);
+    // Free first while second remains allocated; next-fit continues past second.
+    t.k.gm.w32(base, first).unwrap();
+    t.k.gm.w32(size, 0x1_0000).unwrap();
+    assert_eq!(t.call32("NtFreeVirtualMemory", &[base, size, 0x8000]), 0);
+    let third = alloc(&mut t);
+    assert!(third > second, "next-fit advances past {second:08x} instead of reusing {first:08x}");
+}
+
+#[test]
+fn completion_ports_grow_past_64_and_release_when_closed() {
+    let mut t = testing::kernel();
+    let h_out = t.alloc(4);
+    let mut handles = Vec::new();
+    for _ in 0..80 {
+        assert_eq!(t.call32("NtCreateIoCompletion", &[h_out, 0, 0, 1]), 0);
+        handles.push(t.r32(h_out));
+    }
+    for h in handles {
+        assert_eq!(t.call32("NtClose", &[h]), 0);
+    }
+    assert!(t.k.ke.ports.is_empty(), "released completion ports are removed");
+}
+
+#[test]
+fn delay_loop_prover_decodes_and_computes_remaining_passes() {
+    // inc dword [ebp-4]; cmp dword [ebp-4], 1000; jb $-9
+    let code: [u8; 12] = [
+        0xFF, 0x45, 0xFC, // inc dword [ebp-4]
+        0x81, 0x7D, 0xFC, 0xE8, 0x03, 0x00, 0x00, // cmp dword [ebp-4], 1000
+        0x72, 0xF4, // jb -12 -> eip
+    ];
+    let mut regs = xb_cpu::Regs { eip: 0x0001_0000, ..Default::default() };
+    regs.gpr[reg::EBP] = 0x0020_0100;
+    let read = |va: u32, buf: &mut [u8]| -> bool {
+        let Some(off) = va.checked_sub(regs.eip) else { return false };
+        let off = off as usize;
+        if off + buf.len() > code.len() {
+            return false;
+        }
+        buf.copy_from_slice(&code[off..off + buf.len()]);
+        true
+    };
+    let d = crate::spin::prove_delay_loop(&regs, &read).expect("delay loop recognized");
+    assert_eq!(d.ea, 0x0020_00FC);
+    assert_eq!(d.step, 1);
+    assert_eq!(d.remaining_passes(&regs, 0), 1000);
+    assert_eq!(d.remaining_passes(&regs, 999), 1);
+
+    // Locked inc must be rejected.
+    let mut locked = vec![0xF0u8];
+    locked.extend_from_slice(&code);
+    let read_locked = |va: u32, buf: &mut [u8]| -> bool {
+        let Some(off) = va.checked_sub(regs.eip) else { return false };
+        let off = off as usize;
+        if off + buf.len() > locked.len() {
+            return false;
+        }
+        buf.copy_from_slice(&locked[off..off + buf.len()]);
+        true
+    };
+    assert!(crate::spin::prove_delay_loop(&regs, &read_locked).is_none());
 }

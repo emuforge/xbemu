@@ -70,6 +70,9 @@ pub(crate) struct State {
     pub due: Option<u64>,
     /// Queued DPCs and when each went in.
     dpcs: VecDeque<(u32, u64)>,
+    /// Timers or wait timeouts ran out while IRQL >= DISPATCH_LEVEL: cleared
+    /// once polled below DISPATCH_LEVEL (transient, not in savestates).
+    pub ran_out: bool,
     /// Runs DPC routines; created on first use.
     pub dpc_thread: Option<usize>,
     pub in_dpc: bool,
@@ -89,10 +92,25 @@ impl Kernel {
 
     // ---------------------------------------------------------------- DPCs
 
-    /// Whether DPCs are queued, where the guest-code KfLowerIrql reads it
-    /// (`fs:[0x800]`): it enters the kernel only then.
-    fn dpc_sync(&self) {
-        self.gm.kw8(self.kpcr_va + KPCR_DPC_PENDING, u8::from(!self.timer.dpcs.is_empty()));
+    /// Whether anything waits for the IRQL to drop below DISPATCH_LEVEL:
+    /// queued DPCs, or timers/wait timeouts that ran out while raised.
+    pub(crate) fn dpc_waiting(&self) -> bool {
+        !self.timer.dpcs.is_empty() || self.timer.ran_out
+    }
+
+    /// Whether anything waits for the IRQL to drop, where the guest-code
+    /// KfLowerIrql reads it (`fs:[0x800]`): it enters the kernel only then.
+    pub(crate) fn dpc_sync(&self) {
+        self.gm.kw8(self.kpcr_va + KPCR_DPC_PENDING, u8::from(self.dpc_waiting()));
+    }
+
+    /// Records that a timer or wait timeout ran out while IRQL was raised so
+    /// the guest-code `KfLowerIrql` enters the kernel on drop.
+    pub(crate) fn timer_ran_out(&mut self) {
+        if !self.timer.ran_out {
+            self.timer.ran_out = true;
+            self.dpc_sync();
+        }
     }
 
     /// Queues a DPC with its system arguments; false if it was already
@@ -158,6 +176,7 @@ impl Kernel {
         t.fresh = true;
         t.state = ThreadState::Ready;
         self.timer.in_dpc = true;
+        self.runs = self.runs.wrapping_add(1);
         self.timer.dpc_saved_irql = self.irql();
         self.set_irql(DISPATCH_LEVEL);
     }
@@ -227,15 +246,13 @@ impl Kernel {
         self.gm.w32(timer + KT_SIGNAL, 0)?;
         self.gm.w32(timer + KT_DPC, dpc)?;
         self.gm.w32(timer + KT_PERIOD, period_ms)?;
-        let rel =
-            if due < 0 { due.wrapping_neg() } else { due.wrapping_sub(self.system_time() as i64) }
-                .max(0) as u64;
-        self.gm.w64(timer + KT_DUE, self.interrupt_time().wrapping_add(rel))?;
+        let at = if due < 0 || due > self.system_time() as i64 { self.ke_due(due) } else { 0 };
+        self.gm.w64(timer + KT_DUE, at)?;
         if self.timer.timers.len() == MAX_TIMERS {
             log::error!(target: "kernel", "ke: out of timer slots");
             return Ok(was);
         }
-        let due_ns = self.now().saturating_add(rel.saturating_mul(100));
+        let due_ns = self.due_ns(at);
         self.timer.timers.push(TimerEntry {
             timer,
             due_ns,
@@ -251,7 +268,15 @@ impl Kernel {
 
     /// Fires expired timers; returns the next due time and whether one fired.
     pub(crate) fn timer_poll(&mut self) -> (Option<u64>, bool) {
+        if self.timer.ran_out && self.irql() < DISPATCH_LEVEL {
+            self.timer.ran_out = false;
+            self.dpc_sync();
+        }
         let Some(due) = self.timer.due else { return (None, false) };
+        if self.intr_first(self.runs_timers) {
+            return (Some(due), false);
+        }
+        self.runs_timers = self.runs;
         let now = self.now();
         if now < due {
             return (Some(due), false);
@@ -264,9 +289,9 @@ impl Kernel {
                 i += 1;
                 continue;
             }
-            let (timer, apc, apc_ctx, apc_thread) = {
+            let (timer, apc, apc_ctx, apc_thread, prev_due, period_ns) = {
                 let t = &self.timer.timers[i];
-                (t.timer, t.apc, t.apc_ctx, t.apc_thread)
+                (t.timer, t.apc, t.apc_ctx, t.apc_thread, t.due_ns, t.period_ns)
             };
             let _ = self.gm.w32(timer + KT_SIGNAL, 1);
             let dpc = self.gm.r32(timer + KT_DPC).unwrap_or(0);
@@ -289,10 +314,13 @@ impl Kernel {
                 );
             }
             fired = true;
-            let t = &mut self.timer.timers[i];
-            if t.period_ns != 0 {
-                let next = t.due_ns + t.period_ns;
-                t.due_ns = if next > now { next } else { now + t.period_ns };
+            if period_ns != 0 {
+                let next = self.next_tick_ns(prev_due.saturating_add(period_ns));
+                self.timer.timers[i].due_ns = if next > now {
+                    next
+                } else {
+                    self.next_tick_ns(now.saturating_add(period_ns))
+                };
                 i += 1;
             } else {
                 let _ = self.gm.w8(timer + KT_INSERTED, 0);
@@ -359,6 +387,9 @@ fn nt_create_timer(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u
     }
     k.timer_init(timer, a[2])?;
     let h = k.ob_handle(timer, ObType::Timer);
+    if h == 0 {
+        return Ok(u64::from(STATUS_INSUFFICIENT_RESOURCES));
+    }
     k.gm.w32(a[0], h)?;
     Ok(u64::from(STATUS_SUCCESS))
 }

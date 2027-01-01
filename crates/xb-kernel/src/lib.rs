@@ -58,6 +58,7 @@ pub use kernel::{
     Handles, InitError, KERNEL_PA, KERNEL_VA, Kernel, KernelConfig, TRAP_LEN, TRAP_VA,
 };
 pub use loader::{BootError, BootInfo, BootOptions, Persisted, ram_size_for};
+pub use paging::{SELFMAP_SIZE, SELFMAP_VA, selfmap_entry, selfmap_read};
 pub use platform::{DisplayMode, NullPlatform, Platform};
 pub use run::{AvPack, ConsoleConfig, FatalReport, RunOutcome, TitleExit, video};
 pub use state::STATE_LAYOUT;

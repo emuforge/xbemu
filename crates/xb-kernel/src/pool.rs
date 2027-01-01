@@ -43,6 +43,7 @@ pub(crate) struct Pool {
     pub ob: u32,
     pub lost: u32,
     given_logged: u32,
+    out_logged: u32,
 }
 
 impl Pool {
@@ -66,16 +67,23 @@ impl Kernel {
     }
 
     /// More pool: a chunk of free pages, mapped where no page of the pool
-    /// is, joins the free list.
+    /// is, joins the free list. If a 64 KiB chunk does not fit, falls back
+    /// to page granularity and reclaims spare pages via [`Kernel::mm_make_room`].
     fn pool_grow(&mut self, size: u32) -> bool {
-        let chunk = align_up(size.max(POOL_CHUNK), POOL_CHUNK);
-        let Some(va) = self.gm.space.find_free(chunk, POOL_VA, GPU_WINDOW, POOL_CHUNK, false)
-        else {
-            return false;
-        };
-        if !self.gm.alloc_at(va, chunk) {
-            return false;
+        let mut chunk = align_up(size.max(POOL_CHUNK), POOL_CHUNK);
+        let mut va = self.gm.space.find_free(chunk, POOL_VA, GPU_WINDOW, POOL_CHUNK, false);
+        if va.is_none_or(|v| !self.gm.alloc_at(v, chunk)) {
+            chunk = align_up(size, PAGE_SIZE);
+            va = if self.mm_make_room(chunk) {
+                self.gm.space.find_free(chunk, POOL_VA, GPU_WINDOW, PAGE_SIZE, false)
+            } else {
+                None
+            };
+            if va.is_none_or(|v| !self.gm.alloc_at(v, chunk)) {
+                return false;
+            }
         }
+        let va = va.expect("allocated pool chunk");
         self.pool.len += chunk;
         self.pool_free(va, chunk);
         true
@@ -97,7 +105,13 @@ impl Kernel {
                 return va;
             }
             if !self.pool_grow(size) {
-                log::error!(target: "kernel", "pool: out of kernel pool for {size} bytes");
+                self.pool.out_logged += 1;
+                let n = self.pool.out_logged;
+                if n <= 4 || n.is_power_of_two() {
+                    log::error!(target: "kernel", "pool: out of kernel pool for {size} bytes (#{n}; RAM free {} KiB:{})",
+                        self.gm.phys.free_bytes() >> 10, self.gm.phys.free_runs_text());
+                    self.log_out_of_memory("out of kernel pool");
+                }
                 return 0;
             }
         }
@@ -123,6 +137,30 @@ impl Kernel {
         } else {
             self.pool.lost += size;
         }
+    }
+
+    /// The pages the free list holds whole, outside the initial range: the
+    /// bytes [`Kernel::pool_give_back`] would return to RAM.
+    pub(crate) fn pool_spare_bytes(&self) -> u32 {
+        let (first_va, first_len) = self.pool.first;
+        let first_end = first_va + first_len;
+        let mut n = 0u32;
+        for &(va, len) in &self.pool.free {
+            let end = va + len;
+            let mut a = align_up(va, PAGE_SIZE);
+            let mut b = end & !(PAGE_SIZE - 1);
+            if a < first_end && b > first_va {
+                if a >= first_va {
+                    a = first_end;
+                } else {
+                    b = first_va;
+                }
+            }
+            if a < b {
+                n = n.saturating_add(b - a);
+            }
+        }
+        n
     }
 
     /// The pages the free list holds whole, outside the initial range (the

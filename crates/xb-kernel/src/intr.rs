@@ -32,6 +32,7 @@ const KI_CONNECTED: u32 = 0x10;
 const ISR_STACK: u32 = 0x4000;
 const ISR_PRIORITY: i32 = 2000;
 const IRQ_LINES: usize = 16;
+const RUNS_FIRST: u32 = 64;
 
 /// The interrupts' state.
 #[derive(Default)]
@@ -43,9 +44,9 @@ pub(crate) struct State {
     /// Runs ISRs; created on first use.
     pub isr_thread: Option<usize>,
     pub in_isr: bool,
-    isr_saved_irql: u8,
+    pub isr_saved_irql: u8,
     /// The thread an ISR interrupted.
-    isr_interrupted: Option<usize>,
+    pub isr_interrupted: Option<usize>,
     pub interrupts: u64,
 }
 
@@ -115,12 +116,29 @@ impl Kernel {
             self.intr.isr_interrupted = self.current.filter(|c| *c != ti);
             self.set_irql(level_irql);
             self.intr.interrupts += 1;
+            self.runs = self.runs.wrapping_add(1);
             self.stats.isr[level] += 1;
             self.sched.force_switch = true;
             self.resched = true;
             return true;
         }
         false
+    }
+
+    /// Whether an ISR or a DPC runs, or is to run, before any thread can, or
+    /// the title itself runs at DISPATCH_LEVEL or above. What only time brings
+    /// (timers and wait timeouts) waits for them, capped at [`RUNS_FIRST`]
+    /// between checks so a continuous interrupt stream cannot starve time
+    /// (Halo 2 voice chat timer cancellation; USB timeout vs completion).
+    pub(crate) fn intr_first(&self, seen: u32) -> bool {
+        if !self.intr.in_isr && !self.timer.in_dpc && self.irql() >= 2 {
+            return true;
+        }
+        self.runs.wrapping_sub(seen) < RUNS_FIRST
+            && (self.intr.in_isr
+                || self.timer.in_dpc
+                || self.dpc_pending()
+                || (self.hub.pending() & self.intr.enabled) != 0)
     }
 
     /// An ISR returned to the sentinel.

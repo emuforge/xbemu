@@ -46,10 +46,12 @@ pub const TRAP_VA: u32 = 0x8FF0_0000;
 /// Length of the trap range.
 pub const TRAP_LEN: u32 = 0x1000;
 
-/// The top of RAM kept from boot: the GPU's instance memory (D3D's 20 KiB)
-/// and the 64 KiB pad above it.
+/// The top of RAM kept from boot: the full 64 KiB GPU instance memory block
+/// and the 64 KiB pad above it. `MmClaimGpuInstanceMemory` gives back unused
+/// pages below the claimed size.
+pub(crate) const GPU_INSTANCE: u32 = 0x0001_0000;
 pub(crate) const GPU_PAD: u32 = 0x0001_0000;
-pub(crate) const GPU_TOP: u32 = 0x0000_5000 + GPU_PAD;
+pub(crate) const GPU_TOP: u32 = GPU_INSTANCE + GPU_PAD;
 /// The NV2A's view of RAM.
 pub(crate) const GPU_WINDOW: u32 = 0xF000_0000;
 /// The room that view has, whatever the RAM (Cxbx-Reloaded).
@@ -69,6 +71,8 @@ pub(crate) const ORD_APU_SPIN: u32 = 0x3F5;
 pub(crate) const ORD_PAGE_FAULT: u32 = 0x3F6;
 /// Its handler of every other vector.
 pub(crate) const ORD_GATE: u32 = 0x3F4;
+/// One-shot `XGetDevices` entry trap that releases the USB boot hold.
+pub(crate) const ORD_USB_ASKED: u32 = 0x3F3;
 
 // Kernel area layout (offsets from KERNEL_VA).
 const K_DATA: u32 = 0x2000; // 0x40 bytes per data export
@@ -338,6 +342,10 @@ pub(crate) struct SpinState {
     /// Consecutive misses during [`Self::clock_episode`], driving exponential
     /// backoff so real work is not walked every 100 us.
     pub miss_streak: u8,
+    /// Active volatile-memory counter delay loop being paced at console speed.
+    pub delay: Option<crate::spin::DelayLoop>,
+    /// Delay loop EIPs already logged (up to 16).
+    pub delay_logged: Vec<u32>,
 }
 
 /// How long after a hold on a proof until a time looks that find none are
@@ -463,6 +471,9 @@ pub struct Kernel {
     pub(crate) dev_kick: bool,
     pub(crate) dev_started: bool,
     pub(crate) apu_spins: u64,
+    /// One-shot `XGetDevices` patch site and original 7 prologue bytes,
+    /// restored on the first call after releasing the USB boot hold.
+    pub(crate) usb_asked_patch: Option<(u32, [u8; 7])>,
     pub(crate) fault_logged: u32,
     pub(crate) dbg_logged: u32,
 
@@ -476,6 +487,13 @@ pub struct Kernel {
     pub(crate) resched: bool,
     pub(crate) kprocess: u32,
     pub(crate) sched: ps::Sched,
+    /// ISRs and DPCs run so far, and that count at the last timer and wait
+    /// timeout checks (`intr_first`).
+    pub(crate) runs: u32,
+    pub(crate) runs_timers: u32,
+    pub(crate) runs_waits: u32,
+    /// Whether the last `kcall` yielded to pending DPCs first.
+    pub(crate) dpcs_first: bool,
 
     // Subsystems.
     pub(crate) pool: pool::Pool,
@@ -567,6 +585,7 @@ impl Kernel {
             dev_kick: true,
             dev_started: false,
             apu_spins: 0,
+            usb_asked_patch: None,
             fault_logged: 0,
             dbg_logged: 0,
             title: loader::Title::default(),
@@ -576,6 +595,10 @@ impl Kernel {
             resched: false,
             kprocess: 0,
             sched: ps::Sched::default(),
+            runs: 0,
+            runs_timers: 0,
+            runs_waits: 0,
+            dpcs_first: false,
             pool: pool::Pool::default(),
             ob: ob::State::default(),
             ke: ke::State::default(),
@@ -986,7 +1009,7 @@ impl Kernel {
             // As KfLowerIrql: DPCs queued while the routine ran at its IRQL
             // (KeSynchronizeExecution's, at the interrupt's) run now. They
             // waited for the next interrupt: Halo's vblank DPC a vblank late.
-            if c.irql < 2 && self.dpc_pending() {
+            if c.irql < 2 && self.dpc_waiting() {
                 self.resched = true;
             }
         }
@@ -1040,15 +1063,21 @@ impl Kernel {
     /// [`Kernel::clock_tick`] for guest time `now`.
     pub(crate) fn clock_tick_at(&mut self, p: &mut dyn Platform, now: u64) {
         self.device_tick(p, now);
-        let timer_due = self.timer.due.is_some_and(|d| now >= d);
-        let wait_due = self.ke.wait_due.is_some_and(|d| now >= d);
+        let timer_expired = self.timer.due.is_some_and(|d| now >= d);
+        let wait_expired = self.ke.wait_due.is_some_and(|d| now >= d);
+        if self.irql() >= 2 && (timer_expired || wait_expired) {
+            self.timer_ran_out();
+        }
+        let timer_due = timer_expired && !self.intr_first(self.runs_timers);
+        let wait_due = wait_expired && !self.intr_first(self.runs_waits);
         let slice_due = self.sched.slice_due.is_some_and(|d| now >= d);
         if timer_due {
             let (_, fired) = self.timer_poll();
             self.resched |= fired;
         }
         if wait_due {
-            self.check_waits(0);
+            self.io_poll(); // a disc read done by now is not late
+            self.check_waits_due();
             if let Some(cur) = self.current {
                 let cp = self.threads[cur].prio();
                 if self.threads[..self.threads_hi]
@@ -1123,6 +1152,7 @@ impl Kernel {
             ORD_ISR_RETURN => return self.intr_return(),
             ORD_SEH_RETURN | ORD_SEH_NESTED | ORD_SEH_COLLIDED => return self.seh_stub(ordinal),
             ORD_APU_SPIN => return self.apu_spin(p),
+            ORD_USB_ASKED => return self.usb_asked(p),
             ORD_PAGE_FAULT => return self.paging_passed_on(),
             ORD_GATE => {
                 let why = "an interrupt gate of the kernel's was entered";
@@ -1137,6 +1167,19 @@ impl Kernel {
             }
             _ => {}
         }
+        // A timer that `clock_tick` just ended queued its DPC: run pending DPCs
+        // before dispatching the kernel call (EIP stays at the trap) so a DPC
+        // that re-arms its timer does not run behind `KeCancelTimer`.
+        if self.dpc_pending()
+            && !self.dpcs_first
+            && !self.timer.in_dpc
+            && !self.intr.in_isr
+            && self.irql() < 2
+        {
+            self.dpcs_first = true;
+            return;
+        }
+        self.dpcs_first = false;
         let Ok(ret) = self.gm.r32(esp) else {
             self.request_stop(format!("kernel call {ordinal} with no stack (esp {esp:08x})"));
             return;
@@ -1283,6 +1326,23 @@ impl Kernel {
         self.set_eip(ret);
     }
 
+    /// One-shot `XGetDevices` trap (fixups.rs): releases the USB boot hold and
+    /// restores the original 7-byte prologue so subsequent calls run directly.
+    fn usb_asked(&mut self, p: &mut dyn Platform) {
+        p.usb_release_boot_hold();
+        if let Some((site, orig)) = self.usb_asked_patch.take()
+            && self.gm.write(site, &orig).is_ok()
+        {
+            self.gm.invalidate_code(site, orig.len() as u32);
+        }
+        let Ok(ret) = self.gm.r32(self.esp()) else {
+            self.request_stop("the USB boot-hold stub has no stack".into());
+            return;
+        };
+        self.set_esp(self.esp() + 4);
+        self.set_eip(ret);
+    }
+
     /// `int 2Dh`, the debug service (DbgPrint, XAPI's OutputDebugStringA): EAX
     /// the service, ECX and EDX its arguments, and an `int 3` after it. With
     /// no debugger the kernel takes a print (service 1, ECX a STRING) and
@@ -1388,6 +1448,9 @@ impl Kernel {
         exit: Exit,
         cpu: Option<&mut dyn xb_cpu::Cpu>,
     ) {
+        // Clear any callout redirection flag from the previous exit so non-kcall
+        // exits (kicks, frame holds) do not appear redirected (Tomb Raider: Legend).
+        self.redirected = false;
         self.stats.entries += 1;
         // The census's kick is no reason to look for a wait, nor for the
         // clock to leave its tick out: with it, the kernel does as without.
@@ -1469,6 +1532,9 @@ impl Kernel {
         // above (a DPC, or code that raised the IRQL); it happens when the
         // IRQL drops. An ISR's entry is the exception.
         let irql = self.irql();
+        if irql < 2 && !self.timer.in_dpc && self.dpc_waiting() {
+            self.resched = true;
+        }
         if self.resched
             && self.stop.is_none()
             && (self.sched.force_switch || !(running && irql >= 2))
@@ -1520,6 +1586,21 @@ impl Kernel {
         let sampled = std::mem::take(&mut self.spin.sample);
         let by_sampler = std::mem::take(&mut self.spin.by_sampler);
         let regs = self.frame.regs;
+        if let Some(d) = self.spin.delay {
+            let ok = self.spin.enabled
+                && regs.eip == d.eip
+                && self.current.is_some_and(|t| self.threads[t].state == ps::ThreadState::Running)
+                && self.stop.is_none()
+                && !self.intr.in_isr
+                && !self.redirected
+                && regs.eflags & eflags::IF != 0
+                && self.irql() < 2
+                && self.gm.r32(d.ea).is_ok_and(|c| d.remaining_passes(&regs, c) >= 2);
+            if ok {
+                return true;
+            }
+            self.spin.delay = None;
+        }
         if !(sampled || regs.eip == self.spin.eip) || !self.spin.enabled {
             return false;
         }
@@ -1547,6 +1628,39 @@ impl Kernel {
         if let Err(miss) = walk {
             let now_ns = after_look;
             let walked = !matches!(miss.why, Why::Irql | Why::Masked | Why::NoThread);
+            if walked
+                && matches!(miss.why, Why::Moved | Why::Store)
+                && !self.intr.in_isr
+                && !self.redirected
+            {
+                let gm = &self.gm;
+                let read = |va: u32, buf: &mut [u8]| gm.read(va, buf).is_ok();
+                if let Some(d) = crate::spin::prove_delay_loop(&regs, &read)
+                    && let Ok(count) = self.gm.r32(d.ea)
+                {
+                    let passes = d.remaining_passes(&regs, count);
+                    if passes >= 2 {
+                        let need = u64::from(passes - 1) * 90 / 11;
+                        if need > 10_000_000
+                            && self.spin.delay_logged.len() < 16
+                            && !self.spin.delay_logged.contains(&d.eip)
+                        {
+                            self.spin.delay_logged.push(d.eip);
+                            log::debug!(
+                                target: "kernel",
+                                "delay loop at {:08x} lasts the console's {} ms ({passes} passes)",
+                                d.eip,
+                                need / 1_000_000
+                            );
+                        }
+                        self.spin.delay = Some(d);
+                        self.spin.eip = d.eip;
+                        self.spin.miss_streak = 0;
+                        self.spin.look_after = None;
+                        return true;
+                    }
+                }
+            }
             if self.spin.clock_episode.is_some_and(|e| now_ns < e) {
                 self.spin.miss_streak = self.spin.miss_streak.saturating_add(1);
                 let shift = self.spin.miss_streak.saturating_sub(1).min(6);
@@ -1898,6 +2012,51 @@ impl Kernel {
         self.ticker.refreshed();
         let now = self.now();
         self.device_tick(p, now);
+        if let Some(d) = self.spin.delay {
+            if let Ok(count) = self.gm.r32(d.ea) {
+                let passes = d.remaining_passes(&self.frame.regs, count);
+                if passes >= 2 {
+                    let need_ns = u64::from(passes - 1) * 90 / 11;
+                    let max = std::time::Duration::from_nanos(need_ns.min(1_000_000));
+                    if !self.intr_deliverable() && !self.control.pending() {
+                        let mut due = self.timer.due;
+                        for dt in [
+                            self.ke.wait_due,
+                            self.dev_due,
+                            self.io_next_due(),
+                            self.sched.slice_due,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            due = Some(due.map_or(dt, |x| x.min(dt)));
+                        }
+                        let delay = due.map_or(max, |dt| self.clock.host_delay(dt).min(max));
+                        if !delay.is_zero() {
+                            self.wake.wait(delay);
+                        }
+                    }
+                    let slept = self.now().saturating_sub(now);
+                    let done = (slept * 11 / 90).min(u64::from(passes - 1)) as u32;
+                    let next = count.wrapping_add(done.wrapping_mul(d.step as u32));
+                    let _ = self.gm.w32(d.ea, next);
+                    if done >= passes - 1 {
+                        self.spin.delay = None;
+                    }
+                } else {
+                    self.spin.delay = None;
+                }
+            } else {
+                self.spin.delay = None;
+            }
+            self.update_time();
+            self.clock_tick(p);
+            self.io_take_timing();
+            self.frame_release();
+            self.frame_take();
+            self.exit_tail_with(p, cpu);
+            return;
+        }
         if !self.intr_deliverable() && !self.control.pending() {
             let mut due = self.timer.due;
             let others = [
@@ -1958,8 +2117,9 @@ impl Kernel {
     /// wait, device or I/O deadline so no timed event is overslept, while still
     /// waking immediately on any interrupt or I/O completion.
     pub(crate) fn spin_sleep(&mut self, max: std::time::Duration) {
-        let mut due = self.timer.due;
-        for d in [self.ke.wait_due, self.dev_due, self.io_next_due()].into_iter().flatten() {
+        let mut due = if self.irql() < 2 { self.timer.due } else { None };
+        let wait_due = if self.irql() < 2 { self.ke.wait_due } else { None };
+        for d in [wait_due, self.dev_due, self.io_next_due()].into_iter().flatten() {
             due = Some(due.map_or(d, |x| x.min(d)));
         }
         let delay = due.map_or(max, |d| self.clock.host_delay(d).min(max));

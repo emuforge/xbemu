@@ -447,6 +447,248 @@ fn not_ram(a: u32) -> Why {
     if a >= DEVICES { Why::Device(a) } else { Why::Unmapped(a) }
 }
 
+/// A volatile-memory counter delay loop (`inc/dec/add/sub dword [ea], step;
+/// cmp dword [ea], bound; jcc eip`), paced at the console's 6 cycles per pass
+/// (90/11 ns at 733.33 MHz) so timing-sensitive busy delays take real console
+/// time instead of finishing microseconds too early on a fast host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DelayLoop {
+    /// Loop entry EIP.
+    pub eip: u32,
+    /// Guest virtual address of the 32-bit counter in RAM.
+    pub ea: u32,
+    /// Per-pass increment/decrement applied to `[ea]`.
+    pub step: i32,
+    /// Bound register index (`Some(reg)`) or immediate (`None`).
+    bound_reg: Option<usize>,
+    /// Immediate bound when `bound_reg` is `None`.
+    bound_imm: u32,
+    /// x86 condition code nibble (`0x2` JB, `0x3` JNB, `0x5` JNZ, `0x6` JBE,
+    /// `0x7` JNBE, `0xC` JL, `0xD` JNL, `0xE` JLE, `0xF` JNLE).
+    cc: u8,
+}
+
+impl DelayLoop {
+    /// Remaining iterations (including the final exiting pass) from `count`,
+    /// or `0` if the loop diverges or wraps across the comparison domain.
+    pub fn remaining_passes(&self, regs: &Regs, count: u32) -> u32 {
+        let bound = match self.bound_reg {
+            Some(r) => regs.gpr[r],
+            None => self.bound_imm,
+        };
+        let s = i64::from(self.step);
+        if self.cc == 0x5 {
+            return if s == 1 {
+                bound.wrapping_sub(count)
+            } else if s == -1 {
+                count.wrapping_sub(bound)
+            } else {
+                0
+            };
+        }
+        let (sign, equal, up) = match self.cc {
+            0x2 => (false, false, true),  // JB
+            0x6 => (false, true, true),   // JBE
+            0xC => (true, false, true),   // JL
+            0xE => (true, true, true),    // JLE
+            0x7 => (false, false, false), // JNBE
+            0x3 => (false, true, false),  // JNB
+            0xF => (true, false, false),  // JNLE
+            0xD => (true, true, false),   // JNL
+            _ => return 0,
+        };
+        let c = if sign { i64::from(count as i32) } else { i64::from(count) };
+        let b = if sign { i64::from(bound as i32) } else { i64::from(bound) };
+        let far = if up { b - c } else { c - b };
+        let by = if up { s } else { -s };
+        if by < 0 && (far - by > 0 || (equal && far == by)) {
+            return 0;
+        }
+        let n = if by > 0 && (far > 0 || (equal && far == 0)) {
+            if equal { far / by + 1 } else { (far + by - 1) / by }
+        } else {
+            1
+        };
+        let last = c + n * s;
+        let (lo, hi) = if sign {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        } else {
+            (0, i64::from(u32::MAX))
+        };
+        if last < lo || last > hi || n > i64::from(u32::MAX) {
+            return 0;
+        }
+        n as u32
+    }
+}
+
+/// Decodes a 32-bit memory ModRM/SIB operand from `code[*i..]`, returning
+/// `(reg_field, effective_address)` or `None` for register operands or bounds.
+fn decode_mem32(code: &[u8], i: &mut usize, gpr: &[u32; 8]) -> Option<(u8, u32)> {
+    let modrm = *code.get(*i)?;
+    *i += 1;
+    let m = modrm >> 6;
+    let regf = (modrm >> 3) & 7;
+    let rm = modrm & 7;
+    if m == 3 {
+        return None;
+    }
+    let read_disp = |code: &[u8], i: &mut usize, m: u8| -> Option<u32> {
+        match m {
+            0 => Some(0),
+            1 => {
+                let d = *code.get(*i)? as i8 as i32 as u32;
+                *i += 1;
+                Some(d)
+            }
+            2 => {
+                let b = code.get(*i..*i + 4)?;
+                *i += 4;
+                Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            _ => None,
+        }
+    };
+    let ea = if rm == 4 {
+        let sib = *code.get(*i)?;
+        *i += 1;
+        let scale = 1u32 << (sib >> 6);
+        let index = usize::from((sib >> 3) & 7);
+        let base = usize::from(sib & 7);
+        let idx_val = if index == 4 { 0 } else { gpr[index].wrapping_mul(scale) };
+        if m == 0 && base == 5 {
+            let b = code.get(*i..*i + 4)?;
+            *i += 4;
+            idx_val.wrapping_add(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        } else {
+            let disp = read_disp(code, i, m)?;
+            gpr[base].wrapping_add(idx_val).wrapping_add(disp)
+        }
+    } else if m == 0 && rm == 5 {
+        let b = code.get(*i..*i + 4)?;
+        *i += 4;
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        let disp = read_disp(code, i, m)?;
+        gpr[usize::from(rm)].wrapping_add(disp)
+    };
+    Some((regf, ea))
+}
+
+/// Checks whether the code at `regs.eip` is a 3-instruction volatile-memory
+/// counter delay loop (`inc/dec/add/sub dword [mem]`, `cmp dword [mem], reg/imm`,
+/// `jcc eip`).
+pub(crate) fn prove_delay_loop(
+    regs: &Regs,
+    read: &dyn Fn(u32, &mut [u8]) -> bool,
+) -> Option<DelayLoop> {
+    let mut buf = [0u8; 36];
+    let mut len = buf.len();
+    while len > 0 && !read(regs.eip, &mut buf[..len]) {
+        len -= 1;
+    }
+    let code = &buf[..len];
+    let mut i = 0usize;
+
+    // Instruction 0: inc/dec/add/sub dword [mem] (no lock, no fs/gs/16-bit).
+    let op0 = *code.get(i)?;
+    i += 1;
+    let (ea, step) = match op0 {
+        0xFF => {
+            let (regf, ea) = decode_mem32(code, &mut i, &regs.gpr)?;
+            match regf {
+                0 => (ea, 1),
+                1 => (ea, -1),
+                _ => return None,
+            }
+        }
+        0x81 => {
+            let (regf, ea) = decode_mem32(code, &mut i, &regs.gpr)?;
+            let b = code.get(i..i + 4)?;
+            i += 4;
+            let imm = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            match regf {
+                0 => (ea, imm),
+                5 => (ea, imm.wrapping_neg()),
+                _ => return None,
+            }
+        }
+        0x83 => {
+            let (regf, ea) = decode_mem32(code, &mut i, &regs.gpr)?;
+            let imm = i32::from(*code.get(i)? as i8);
+            i += 1;
+            match regf {
+                0 => (ea, imm),
+                5 => (ea, imm.wrapping_neg()),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if step == 0 {
+        return None;
+    }
+
+    // Instruction 1: cmp dword [ea], reg/imm.
+    let op1 = *code.get(i)?;
+    i += 1;
+    let (ea2, bound_reg, bound_imm) = match op1 {
+        0x81 => {
+            let (regf, ea2) = decode_mem32(code, &mut i, &regs.gpr)?;
+            if regf != 7 {
+                return None;
+            }
+            let b = code.get(i..i + 4)?;
+            i += 4;
+            (ea2, None, u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        0x83 => {
+            let (regf, ea2) = decode_mem32(code, &mut i, &regs.gpr)?;
+            if regf != 7 {
+                return None;
+            }
+            let imm = *code.get(i)? as i8 as i32 as u32;
+            i += 1;
+            (ea2, None, imm)
+        }
+        0x39 => {
+            let (regf, ea2) = decode_mem32(code, &mut i, &regs.gpr)?;
+            (ea2, Some(usize::from(regf)), 0)
+        }
+        _ => return None,
+    };
+    if ea2 != ea {
+        return None;
+    }
+
+    // Instruction 2: jcc back to regs.eip.
+    let op2 = *code.get(i)?;
+    i += 1;
+    let (cc, target) = match op2 {
+        0x72 | 0x73 | 0x75 | 0x76 | 0x77 | 0x7C | 0x7D | 0x7E | 0x7F => {
+            let rel = *code.get(i)? as i8 as i32 as u32;
+            i += 1;
+            (op2 & 0x0F, regs.eip.wrapping_add(i as u32).wrapping_add(rel))
+        }
+        0x0F => {
+            let op3 = *code.get(i)?;
+            i += 1;
+            if !matches!(op3, 0x82 | 0x83 | 0x85 | 0x86 | 0x87 | 0x8C | 0x8D | 0x8E | 0x8F) {
+                return None;
+            }
+            let b = code.get(i..i + 4)?;
+            i += 4;
+            let rel = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            (op3 & 0x0F, regs.eip.wrapping_add(i as u32).wrapping_add(rel))
+        }
+        _ => return None,
+    };
+    if target != regs.eip {
+        return None;
+    }
+    Some(DelayLoop { eip: regs.eip, ea, step, bound_reg, bound_imm, cc })
+}
+
 /// Whether the code at `regs` comes back to the state it stopped in (the
 /// same instruction, registers and flags) having changed nothing: a loop
 /// that waits for something outside itself.

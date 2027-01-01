@@ -97,10 +97,11 @@ pub fn unknown_device_status(path: &str) -> NtStatus {
 /// The symbolic links of `\??`.
 ///
 /// Names are kept as given (`\??\D:`, `\??\CdRom0:`) and found in any case;
-/// targets are canonical device paths.
+/// targets are canonical device paths (keeping a trailing `\` when a link
+/// points to a volume's root folder rather than the volume itself).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkTable {
-    links: Vec<(String, String)>,
+    links: Vec<(String, String, bool)>,
 }
 
 impl LinkTable {
@@ -113,16 +114,36 @@ impl LinkTable {
     /// The target of the link `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.links.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, t)| t.as_str())
+        self.links.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|(_, t, _)| t.as_str())
     }
 
-    /// Sets the link `name` to `target`, replacing one of that name. False
-    /// when the table is full.
+    /// True if `name` exists and is a kernel-owned default link that a title's
+    /// `IoCreateSymbolicLink` may replace.
+    #[must_use]
+    pub fn is_ours(&self, name: &str) -> bool {
+        self.links
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .is_some_and(|(_, _, ours)| *ours)
+    }
+
+    /// Sets the link `name` to `target`, replacing one of that name and
+    /// marking it non-default (`ours = false`). False when the table is full.
     pub fn set(&mut self, name: &str, target: &str) -> bool {
-        if let Some(link) = self.links.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            *link = (name.to_owned(), target.to_owned());
+        self.set_with_flag(name, target, false)
+    }
+
+    /// Sets a kernel-owned default link `name` to `target` (`ours = true`),
+    /// which a title's `IoCreateSymbolicLink` may overwrite. False when full.
+    pub fn set_ours(&mut self, name: &str, target: &str) -> bool {
+        self.set_with_flag(name, target, true)
+    }
+
+    fn set_with_flag(&mut self, name: &str, target: &str, ours: bool) -> bool {
+        if let Some(link) = self.links.iter_mut().find(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+            *link = (name.to_owned(), target.to_owned(), ours);
         } else if self.links.len() < MAX_LINKS {
-            self.links.push((name.to_owned(), target.to_owned()));
+            self.links.push((name.to_owned(), target.to_owned(), ours));
         } else {
             return false;
         }
@@ -132,13 +153,40 @@ impl LinkTable {
     /// Removes the link `name`; false if there is none.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.links.len();
-        self.links.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        self.links.retain(|(n, _, _)| !n.eq_ignore_ascii_case(name));
         self.links.len() != before
     }
 
     /// Every link as (name, target).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.links.iter().map(|(n, t)| (n.as_str(), t.as_str()))
+        self.links.iter().map(|(n, t, _)| (n.as_str(), t.as_str()))
+    }
+
+    /// True if `name` names a drive volume itself without a trailing `\`
+    /// (for example `\Device\Harddisk0\Partition5` or `\??\Z:` linked to that),
+    /// rather than its root directory. FATX and GDFX refuse
+    /// `FILE_DIRECTORY_FILE` on such a name with `STATUS_NOT_A_DIRECTORY`
+    /// (MechAssault 2 relies on `XGetDiskSectorSize("Z:")` failing so it uses
+    /// 16 KiB aligned reads).
+    #[must_use]
+    pub fn names_volume<'a>(&'a self, mut name: &'a str) -> bool {
+        if prefix_ci(name, r"\??\") {
+            let rest = &name[4..];
+            if rest.contains(['\\', '/']) {
+                return false;
+            }
+            let Some(target) = self.get(name) else {
+                return false;
+            };
+            name = target;
+        }
+        if name.is_empty() || name.ends_with('\\') || name.ends_with('/') {
+            return false;
+        }
+        let Some(canon) = self.canonicalize(name) else {
+            return false;
+        };
+        matches!(device_of(&canon), Some((Device::CdRom0 | Device::Partition(1..), "")))
     }
 
     /// The canonical device path of `input`: `/` read as `\`, a leading

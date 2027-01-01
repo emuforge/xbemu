@@ -106,7 +106,11 @@ impl Kernel {
         io.section(*b"VM  ", 1, |io, _| {
             self.gm.state(io);
         });
-        io.section(*b"KERN", 1, |io, _| {
+        if loading && io.failed().is_none() {
+            self.paging_restore_selfmap();
+        }
+        // Version 2 added the handle table's LIFO free list.
+        io.section(*b"KERN", 2, |io, version| {
             let mut now = self.clock.now_ns();
             now.state(io);
             if loading && io.failed().is_none() {
@@ -148,8 +152,14 @@ impl Kernel {
                 let held = self.threads.iter().any(|t| t.wait.hold.is_some());
                 self.flip_hold.restore(flips, held);
             }
+            if version >= 2 {
+                self.ob.free_list.state(io);
+            } else if loading {
+                self.ob.rebuild_free_list();
+            }
         });
-        io.section(*b"THRD", 1, |io, _| {
+        // Version 2 added `wait_irql` and `boost_ns` per thread.
+        io.section(*b"THRD", 2, |io, version| {
             let mut n = self.threads_hi;
             n.state(io);
             if loading {
@@ -163,11 +173,20 @@ impl Kernel {
             }
             for t in &mut self.threads[..n] {
                 t.state(io);
+                if version >= 2 {
+                    t.wait_irql.state(io);
+                    t.boost_ns.state(io);
+                }
             }
         });
-        io.section(*b"TIMR", 1, |io, _| self.timer.state(io));
-        // Version 2 added the protection of single pages.
-        io.section(*b"MM  ", 2, |io, version| {
+        io.section(*b"TIMR", 1, |io, _| {
+            self.timer.state(io);
+            if loading {
+                self.timer.ran_out = false;
+            }
+        });
+        // Version 2 added the protection of single pages; version 3 added `va_last`.
+        io.section(*b"MM  ", 3, |io, version| {
             self.mm.state(io);
             let mut pages: Vec<(u32, u32)> =
                 self.mm.page_protect.iter().map(|(&page, &protect)| (page, protect)).collect();
@@ -179,10 +198,22 @@ impl Kernel {
             if loading {
                 self.mm.page_protect = pages.into_iter().collect();
             }
+            if version >= 3 {
+                self.mm.va_last.state(io);
+            } else if loading {
+                self.mm.va_last = self.mm.most_room();
+            }
         });
         io.section(*b"FILE", 1, |io, _| self.io_state(io));
         if loading && io.failed().is_none() {
             self.stop = None;
+            self.ex.device_flags = None;
+            self.spin.delay = None;
+            self.runs = 0;
+            self.runs_timers = 0;
+            self.runs_waits = 0;
+            self.dpcs_first = false;
+            self.dpc_sync();
             self.stats = crate::kernel::Stats {
                 count: vec![0; crate::exports::ORDINAL_MAX],
                 ..Default::default()

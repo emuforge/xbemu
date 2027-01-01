@@ -133,7 +133,7 @@ impl Kernel {
     /// At a kicked entry: a held thread whose flip came goes on.
     pub(crate) fn frame_release(&mut self) {
         if self.flip_hold.0.held.load(Ordering::Acquire) {
-            self.check_waits(0);
+            self.check_waits(0, false);
             self.resched = true;
         }
     }

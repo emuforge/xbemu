@@ -210,6 +210,7 @@ impl Kernel {
             // The wait ends with STATUS_USER_APC once the APCs ran (one in
             // an APC routine too: its chain goes on after).
             self.threads[ti].state = ThreadState::Ready;
+            self.boost_spend(ti, crate::ps::WAIT_COST_NS);
             self.apc_begin_ctx(ti);
             self.resched = true;
         }

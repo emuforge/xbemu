@@ -174,19 +174,38 @@ impl DeviceTiming {
 /// memory while it loads a game, and stops itself.
 #[must_use]
 pub fn title_timing_mode(title_id: u32, title_name: &str) -> Option<TimingMode> {
-    const TITLES: [(u32, Option<&str>); 6] = [
+    const TITLES: [(u32, Option<&str>); 7] = [
         (0x4C41_0014, Some("kotor ii")),
         (0, Some("sith lords")),
         (0x5553_003B, Some("prince of persia")),
         (0x5553_001D, None),
         (0x5553_0058, None),
         (0x4541_00A1, Some("nba live 07")),
+        // Tony Hawk's Project 8: at a faster disc the loading clip's reads
+        // land on the loading picture before it is drawn.
+        (0x4156_005E, Some("project 8")),
     ];
     let name = title_name.to_ascii_lowercase();
     TITLES
         .iter()
         .any(|&(id, part)| (id != 0 && id == title_id) || part.is_some_and(|p| name.contains(p)))
         .then_some(TimingMode::Console)
+}
+
+/// Extra disc seek delay in microseconds for titles whose non-contiguous disc
+/// reads must wait for head movement (0 for all other titles).
+///
+/// Tony Hawk's Project 8 draws its loading picture into its second frame
+/// buffer behind the first flip while opening the loading clip; a 50 ms seek
+/// delay gives the GPU time to finish the second copy before header reads
+/// overwrite the buffer.
+#[must_use]
+pub fn title_seek_us(title_id: u32, title_name: &str) -> u32 {
+    if title_id == 0x4156_005E || title_name.to_ascii_lowercase().contains("project 8") {
+        50_000
+    } else {
+        0
+    }
 }
 
 /// A synchronous read this long is worth handing to an I/O worker with only

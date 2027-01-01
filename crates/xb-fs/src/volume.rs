@@ -56,6 +56,8 @@ pub struct DirEntry {
     pub name: String,
     /// The file's size; 0 for a directory on the hard disk.
     pub size: u64,
+    /// Creation, last access, last write and change times (FILETIME).
+    pub times: [u64; 4],
     /// A directory.
     pub is_dir: bool,
 }
@@ -233,6 +235,20 @@ pub trait Volume: Send + Sync {
     fn host_file(&self, rel: &str) -> Option<PathBuf> {
         let _ = rel;
         None
+    }
+
+    /// Fast path for `NtQueryFullAttributesFile`: returns `Some(...)` when the
+    /// volume can answer directly without opening a handle, or `None` to fall
+    /// back to a full open.
+    fn query_facts(&self, rel: &str) -> Option<Result<FileFacts, NtStatus>> {
+        let _ = rel;
+        None
+    }
+
+    /// Ensures the directory at `rel` (and any missing parent directories)
+    /// exists on the volume, matching existing components case-insensitively.
+    fn ensure_dir(&self, rel: &str) {
+        let _ = rel;
     }
 }
 

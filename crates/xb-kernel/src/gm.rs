@@ -606,6 +606,12 @@ impl GuestMem {
         )
     }
 
+    /// Moves a movable page at `pa` to the lowest free physical page below it
+    /// before locking it (`AddressSpace::settle_low`).
+    pub(crate) fn settle_low(&mut self, pa: u32) -> u32 {
+        self.space.settle_low(&mut self.phys, &mut self.maps, self.hooks.as_mut(), pa)
+    }
+
     /// A kernel block that is freed again: a hole, not the top of the
     /// highest free run (`AddressSpace::alloc_block`).
     pub(crate) fn alloc_block(&mut self, len: u32) -> Option<u32> {

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::host::{DEFAULT_CLUSTER_SECTORS, HDD_SECTOR, PARTITIONS};
 use crate::lock;
+use crate::name::name_same;
 use crate::namespace::DeviceKind;
 use crate::status::NtStatus;
 use crate::types::{
@@ -71,7 +72,7 @@ fn seconds(filetime: u64) -> u64 {
 
 impl MemDir {
     fn position(&self, name: &str) -> Option<usize> {
-        self.entries.iter().position(|(n, _)| n.eq_ignore_ascii_case(name))
+        self.entries.iter().position(|(n, _)| name_same(n, name))
     }
 
     fn walk(&mut self, path: &[&str]) -> Option<&mut MemDir> {
@@ -594,12 +595,19 @@ impl VolumeFile for MemNode {
             .iter()
             .filter(|(name, _)| name.chars().count() < LISTING_NAME_MAX && keep(name))
             .map(|(name, entry)| match entry {
-                MemEntry::Dir(_) => DirEntry { name: name.clone(), size: 0, is_dir: true },
-                MemEntry::File(f) => DirEntry {
-                    name: name.clone(),
-                    size: f.bytes.read().map_or(0, |b| b.len() as u64),
-                    is_dir: false,
-                },
+                MemEntry::Dir(_) => {
+                    DirEntry { name: name.clone(), size: 0, times: [DISC_TIME; 4], is_dir: true }
+                }
+                MemEntry::File(f) => {
+                    let t = *lock(&f.times);
+                    let write = seconds(t[2]);
+                    DirEntry {
+                        name: name.clone(),
+                        size: f.bytes.read().map_or(0, |b| b.len() as u64),
+                        times: [seconds(t[0]), seconds(t[1]), write, write],
+                        is_dir: false,
+                    }
+                }
             })
             .collect()
     }

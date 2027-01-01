@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::lock;
-use crate::name::{fatx_name_valid, name_from_host, name_to_host};
+use crate::name::{fatx_name_valid, name_from_host, name_same, name_to_host};
 use crate::namespace::DeviceKind;
 use crate::status::NtStatus;
 use crate::sys;
@@ -503,7 +503,7 @@ impl DiskInner {
                 entries
                     .flatten()
                     .map(|e| e.file_name())
-                    .find(|name| name_from_host(&name.to_string_lossy()).eq_ignore_ascii_case(part))
+                    .find(|name| name_same(&name_from_host(&name.to_string_lossy()), part))
             });
             match matched {
                 Some(name) => out.push(name),
@@ -963,6 +963,79 @@ impl Volume for HostVolume {
         let (host, found) = self.disk.host_path(self.part, rel);
         (found == Found::Exists && fs::metadata(&host).is_ok_and(|m| m.is_file())).then_some(host)
     }
+
+    fn query_facts(&self, rel: &str) -> Option<Result<FileFacts, NtStatus>> {
+        if rel.is_empty() {
+            return None;
+        }
+        let mut host = self.disk.partition_dir(self.part);
+        if !host.is_dir() {
+            let _ = fs::create_dir_all(&host);
+        }
+        for part in rel.split('\\').filter(|p| !p.is_empty()) {
+            let enc = name_to_host(part);
+            if enc == "." || enc == ".." || enc.contains(['=', '~', '*', '?', '/', ':']) {
+                return None;
+            }
+            host.push(enc);
+        }
+        {
+            let open = lock(&self.disk.open);
+            let is_open = if self.disk.ignores_case {
+                let target = host.to_string_lossy();
+                open.keys().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&target))
+            } else {
+                open.contains_key(&host)
+            };
+            if is_open {
+                return None;
+            }
+        }
+        match fs::metadata(&host) {
+            Ok(md) => Some(Ok(facts_from_metadata(&md))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.disk.ignores_case => {
+                Some(Err(NtStatus::OBJECT_NAME_NOT_FOUND))
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn ensure_dir(&self, rel: &str) {
+        loop {
+            let (host, found) = self.disk.host_path(self.part, rel);
+            if found == Found::Exists {
+                return;
+            }
+            if fs::create_dir(&host).is_err() {
+                return;
+            }
+            log::debug!(target: "fs", "ensure Partition{}{rel}: created {}", self.part, host.display());
+        }
+    }
+}
+
+fn metadata_times(md: &fs::Metadata) -> [u64; 4] {
+    let secs = |t: io::Result<std::time::SystemTime>| {
+        filetime_from_unix(t.map(sys::unix_secs).unwrap_or(0), 0)
+    };
+    let write = secs(md.modified());
+    [filetime_from_unix(sys::creation_secs(md), 0), secs(md.accessed()), write, write]
+}
+
+fn facts_from_metadata(md: &fs::Metadata) -> FileFacts {
+    let [creation_time, last_access_time, last_write_time, change_time] = metadata_times(md);
+    FileFacts {
+        creation_time,
+        last_access_time,
+        last_write_time,
+        change_time,
+        size: if md.is_dir() { 0 } else { md.len() },
+        attributes: if md.is_dir() {
+            attributes::FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            attributes::FILE_ATTRIBUTE_NORMAL
+        },
+    }
 }
 
 /// Whether the file system holding `dir` ignores case: the same folder is
@@ -1137,24 +1210,7 @@ impl VolumeFile for HostNode {
 
     fn facts(&self) -> FileFacts {
         match self.metadata() {
-            Some(md) => {
-                let secs = |t: io::Result<std::time::SystemTime>| {
-                    filetime_from_unix(t.map(sys::unix_secs).unwrap_or(0), 0)
-                };
-                let write = secs(md.modified());
-                FileFacts {
-                    creation_time: filetime_from_unix(sys::creation_secs(&md), 0),
-                    last_access_time: secs(md.accessed()),
-                    last_write_time: write,
-                    change_time: write,
-                    size: if md.is_dir() { 0 } else { md.len() },
-                    attributes: if md.is_dir() {
-                        attributes::FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        attributes::FILE_ATTRIBUTE_NORMAL
-                    },
-                }
-            }
+            Some(md) => facts_from_metadata(&md),
             None => FileFacts {
                 creation_time: DISC_TIME,
                 last_access_time: DISC_TIME,
@@ -1237,8 +1293,9 @@ impl VolumeFile for HostNode {
             }
             let md = fs::metadata(entry.path()).ok();
             let is_dir = md.as_ref().is_some_and(fs::Metadata::is_dir);
+            let times = md.as_ref().map_or([DISC_TIME; 4], metadata_times);
             let size = if is_dir { 0 } else { md.map_or(0, |m| m.len()) };
-            out.push(DirEntry { name, size, is_dir });
+            out.push(DirEntry { name, size, times, is_dir });
         }
         out
     }

@@ -417,8 +417,7 @@ impl Kernel {
         // the last title's kept memory (D3D's saved display), where it was,
         // before anything else takes those pages
         if let Some(p) = opts.persisted {
-            self.mm_keep_restore(&p.ranges);
-            self.ex.av_saved = p.av_saved;
+            self.ex.av_saved = self.mm_keep_restore(&p.ranges, p.av_saved);
             self.mm_last_ram(&p.ram);
         }
 
@@ -456,6 +455,9 @@ impl Kernel {
             disk.set_cache_title(info.title_id);
         }
         if let Some(pg) = &page {
+            if let Some(dir) = crate::ex::launch_dir(pg) {
+                self.io_set_launch_dir(&dir);
+            }
             self.launch_page_restore(pg);
         }
         let sections: Vec<(String, u32, u32)> =

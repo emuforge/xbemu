@@ -21,7 +21,7 @@
 //! The stub `call`s the trap address and the kernel returns to the pushed
 //! address, the registers as they were.
 
-use crate::kernel::{Kernel, ORD_APU_SPIN};
+use crate::kernel::{Kernel, ORD_APU_SPIN, ORD_USB_ASKED};
 
 const MAILBOX_WAIT: [u8; 11] = [
     0x05, 0x00, 0x08, 0x00, 0x00, // add eax, 0x800
@@ -96,6 +96,21 @@ const TIMER_PAST_TAIL: [u8; 22] = [
 const TIMER_PAST: usize = 0x1D; // past: mov cl, bl
 const TIMER_TAIL: usize = 0x25; // after the call [KfLowerIrql]
 const TIMER_PUSH: usize = 0x37; // ok's mov eax, [esp+32]: the arguments pushed
+
+// XGetDevices in XAPILIB's XPP section:
+//   push esi                         ; 56
+//   call [KeRaiseIrqlToDpcLevel]     ; FF 15 xx xx xx xx
+//   mov edx, [esp+8]                 ; 8B 54 24 08
+//   mov esi, [edx]                   ; 8B 32
+//   and dword [edx+4], 0             ; 83 62 04 00
+//   mov cl, al                       ; 8A C8
+//   mov [edx+8], esi                 ; 89 72 08
+//
+// On the first call, release the USB boot hold so controllers enumerate
+// promptly instead of waiting out the full 600 ms power-up window (Ski Racing
+// 2005/2006). The trap restores the original 7 prologue bytes once fired.
+const XGETDEVICES_BODY: [u8; 15] =
+    [0x8B, 0x54, 0x24, 0x08, 0x8B, 0x32, 0x83, 0x62, 0x04, 0x00, 0x8A, 0xC8, 0x89, 0x72, 0x08];
 
 /// Every offset of `pat` in `hay`, not overlapping.
 fn find_all(hay: &[u8], pat: &[u8]) -> Vec<usize> {
@@ -209,13 +224,57 @@ impl Kernel {
         patched
     }
 
+    /// Patches `XGetDevices` in `XPP` so its first call traps into
+    /// `ORD_USB_ASKED`, releases the USB boot hold, and restores the original
+    /// 7-byte prologue.
+    fn usb_fixups(&mut self, va: u32, code: &[u8], name: &str) -> u32 {
+        if self.usb_asked_patch.is_some()
+            || !name.eq_ignore_ascii_case("XPP")
+            || code.len() > 0x10_0000
+        {
+            return 0;
+        }
+        for at in find_all(code, &XGETDEVICES_BODY) {
+            if at < 7 || code[at - 7] != 0x56 || code[at - 6] != 0xFF || code[at - 5] != 0x15 {
+                continue;
+            }
+            let site = va + (at - 7) as u32;
+            let mut orig = [0u8; 7];
+            orig.copy_from_slice(&code[at - 7..at]);
+            // Stub: call ORD_USB_ASKED (5) + orig prologue (7) + jmp site+7 (5)
+            let stub = self.code_alloc(17);
+            if stub == 0 {
+                return 0;
+            }
+            let mut b = Vec::with_capacity(17);
+            put_rel(&mut b, 0xE8, stub, Self::trap(ORD_USB_ASKED));
+            b.extend_from_slice(&orig);
+            put_rel(&mut b, 0xE9, stub, site + 7);
+            self.gm.kwrite(stub, &b);
+            let mut patch = vec![0xE9];
+            patch.extend_from_slice(&stub.wrapping_sub(site + 5).to_le_bytes());
+            patch.extend_from_slice(&[0x90, 0x90]);
+            if self.gm.write(site, &patch).is_ok() {
+                self.usb_asked_patch = Some((site, orig));
+                log::debug!(
+                    target: "kernel",
+                    "fixups: XGetDevices at {site:08x} ({name}) releases USB boot hold (stub {stub:08x})"
+                );
+                return 1;
+            }
+        }
+        0
+    }
+
     /// The library code a section holds is patched as it loads, in
-    /// `[va, va + len)` (XMV's stream wait, D3D's timer callback): at boot
-    /// and as XeLoadSection loads one. Translations of the code it changed are
-    /// dropped.
+    /// `[va, va + len)` (XMV's stream wait, D3D's timer callback, XPP's
+    /// XGetDevices): at boot and as XeLoadSection loads one. Translations of
+    /// the code it changed are dropped.
     pub(crate) fn section_fixups(&mut self, va: u32, len: u32, name: &str) {
         let Ok(code) = self.gm.read_vec(va, len) else { return };
-        let n = self.xmv_fixups(va, &code, name) + self.timer_fixups(va, &code, name);
+        let n = self.xmv_fixups(va, &code, name)
+            + self.timer_fixups(va, &code, name)
+            + self.usb_fixups(va, &code, name);
         if n != 0 {
             self.gm.invalidate_code(va, len);
         }
@@ -323,5 +382,36 @@ mod tests {
         );
         t.k.gm.flush(&mut t.cpu);
         assert!(!t.cpu.invalidated.is_empty());
+    }
+
+    #[test]
+    fn xgetdevices_patches_in_xpp_and_unpatches_after_releasing_boot_hold() {
+        let mut t = testing::kernel();
+        let va = t.alloc(0x1000);
+        let orig = [0x56, 0xFF, 0x15, 0x10, 0x20, 0x01, 0x00];
+        let mut code = vec![0x90u8; 0x20];
+        code.extend_from_slice(&orig);
+        code.extend_from_slice(&XGETDEVICES_BODY);
+        code.resize(0x100, 0xC3);
+        t.k.gm.write(va, &code).unwrap();
+        t.k.section_fixups(va, 0x1000, "XPP");
+        let site = va + 0x20;
+        assert_eq!(t.k.gm.r8(site).unwrap(), 0xE9);
+        let stub = (site + 5).wrapping_add(t.k.gm.r32(site + 1).unwrap());
+        let call = (stub + 5).wrapping_add(t.k.gm.r32(stub + 1).unwrap());
+        assert_eq!(call, Kernel::trap(ORD_USB_ASKED));
+        assert_eq!(t.k.gm.read_vec(stub + 5, 7).unwrap(), orig);
+
+        // First call traps, releases the USB boot hold, and restores original bytes.
+        let esp = t.k.esp() - 4;
+        t.k.gm.w32(esp, stub + 5).unwrap();
+        t.k.set_esp(esp);
+        t.k.set_eip(Kernel::trap(ORD_USB_ASKED));
+        t.k.kcall(&mut t.p, ORD_USB_ASKED);
+        assert_eq!(t.p.usb_boot_hold_releases, 1);
+        assert_eq!(t.k.eip(), stub + 5);
+        assert_eq!(t.k.esp(), esp + 4);
+        assert_eq!(t.k.gm.read_vec(site, 7).unwrap(), orig);
+        assert!(t.k.usb_asked_patch.is_none());
     }
 }

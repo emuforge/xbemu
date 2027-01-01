@@ -191,11 +191,29 @@ fn the_boot_links_point_at_the_disc() {
     assert_eq!(fs.symbolic_link_target(r"\??\D:").as_deref(), Some(r"\Device\CdRom0"));
     assert_eq!(fs.symbolic_link_target(r"\??\CDROM0:").as_deref(), Some(r"\Device\CdRom0"));
     assert_eq!(fs.symbolic_links().len(), 2);
+    // Default D: can be replaced by a title, but once set by launch_dir it
+    // returns STATUS_OBJECT_NAME_COLLISION to preserve multi-game subfolders.
     fs.set_launch_dir(r"\Device\Harddisk0\Partition2\apps");
+    assert_eq!(
+        fs.create_symbolic_link(r"\??\D:", r"\Device\CdRom0"),
+        NtStatus::OBJECT_NAME_COLLISION
+    );
     assert_eq!(
         fs.canonicalize(Root::DosDevices, r"D:\default.xbe").as_deref(),
         Some(r"\Device\Harddisk0\Partition2\apps\default.xbe")
     );
+    // Trailing backslash is preserved on symbolic links so root-dir opens work.
+    assert_eq!(
+        fs.create_symbolic_link(r"\??\Y:", r"\Device\Harddisk0\Partition4\"),
+        NtStatus::SUCCESS
+    );
+    assert_eq!(
+        fs.symbolic_link_target(r"\??\Y:").as_deref(),
+        Some(r"\Device\Harddisk0\Partition4\")
+    );
+    assert_eq!(crate::title_seek_us(0x4156_005E, ""), 50_000);
+    assert_eq!(crate::title_seek_us(0, "Tony Hawk's Project 8"), 50_000);
+    assert_eq!(crate::title_seek_us(0x4D53_0004, "Halo"), 0);
 }
 
 #[test]
@@ -246,7 +264,7 @@ fn names_windows_cannot_hold_are_escaped_on_the_host() {
     assert!(dir.path().join("Partition1/=20/=63on").is_file());
     assert!(dir.path().join("Partition1/trail=2E").is_file());
     assert_eq!(get(&fs, &format!(r"{E}\ \CON")).unwrap(), b"1");
-    assert_eq!(names(&open_dir(&fs, E), None), [" ", "trail."]);
+    assert_eq!(names(&open_dir(&fs, &format!(r"{E}\")), None), [" ", "trail."]);
     assert_eq!(names(&open_dir(&fs, &format!(r"{E}\ ")), None), ["con"]);
 }
 
@@ -319,11 +337,17 @@ fn directory_options_must_fit_what_the_path_is() {
         put(fs, &file, b"x");
         assert_eq!(open(fs, &file, 0, Open, d).map(|(_, a)| a), Err(NtStatus::NOT_A_DIRECTORY));
         assert_eq!(open(fs, &file, 0, Open, nd).map(|(_, a)| a), Ok(CreateAction::Opened));
-        // The partition's root is a directory that always exists.
-        let (root, action) = open(fs, E, 0, OpenIf, d).unwrap();
+        // The partition's root with a trailing backslash is a directory that
+        // always exists; the bare volume without one is not a directory.
+        assert_eq!(open(fs, E, 0, OpenIf, d).map(|(_, a)| a), Err(NtStatus::NOT_A_DIRECTORY));
+        let e_root = format!(r"{E}\");
+        let (root, action) = open(fs, &e_root, 0, OpenIf, d).unwrap();
         assert!(root.is_dir() && !root.is_volume());
         assert_eq!(action, CreateAction::Opened);
-        assert_eq!(open(fs, E, 0, Create, d).map(|(_, a)| a), Err(NtStatus::OBJECT_NAME_COLLISION));
+        assert_eq!(
+            open(fs, &e_root, 0, Create, d).map(|(_, a)| a),
+            Err(NtStatus::OBJECT_NAME_COLLISION)
+        );
         // A directory reads and writes as an invalid request and a refusal.
         let (dirh, _) = open(fs, &dir, RW, Open, 0).unwrap();
         assert_eq!(dirh.read(0, &mut [0; 4]), Err(NtStatus::INVALID_DEVICE_REQUEST));
@@ -529,7 +553,8 @@ fn directories_enumerate_with_masks_and_restart() {
         assert_eq!(first.end_of_file, 5000);
         assert_eq!(first.allocation_size, 8192);
         assert_eq!(first.file_attributes, attributes::FILE_ATTRIBUTE_NORMAL);
-        assert_eq!(first.creation_time, DISC_TIME);
+        assert!(first.creation_time > DISC_TIME);
+        assert!(first.last_write_time > DISC_TIME);
         assert_eq!(d.query_directory(None, false, 0x100), Err(NtStatus::NO_MORE_FILES));
         assert_eq!(d.query_directory(None, false, 0x100), Err(NtStatus::NO_MORE_FILES));
         // The same mask again goes on; restart starts over.
@@ -591,7 +616,7 @@ fn a_listing_holds_the_entries_its_mask_matches_on_every_volume() {
     });
     let fs = mem_fs();
     fs.insert_disc(Arc::new(disc()));
-    check(&fs, r"\Device\CdRom0");
+    check(&fs, r"\Device\CdRom0\");
 }
 
 #[test]
@@ -690,10 +715,10 @@ fn a_deleted_file_stays_until_its_last_handle_closes() {
         // Still there, still readable through the other handle.
         let mut buf = [0; 3];
         assert_eq!(b.read(0, &mut buf), Ok(3));
-        assert_eq!(names(&open_dir(fs, Z), None), ["boot.baf"]);
+        assert_eq!(names(&open_dir(fs, &format!(r"{Z}\")), None), ["boot.baf"]);
         drop(b);
         assert_eq!(open_it().map(|_| ()), Err(NtStatus::OBJECT_NAME_NOT_FOUND));
-        assert!(names(&open_dir(fs, Z), None).is_empty());
+        assert!(names(&open_dir(fs, &format!(r"{Z}\")), None).is_empty());
 
         // The mark can be taken back.
         put(fs, &name, b"baf");
@@ -763,7 +788,7 @@ fn files_and_directories_rename() {
 
         // A directory, relative to its parent's handle.
         put(fs, &format!(r"{Z}\cache\inside"), b"in");
-        let root = open_dir(fs, Z);
+        let root = open_dir(fs, &format!(r"{Z}\"));
         let (d, _) = open(
             fs,
             &format!(r"{Z}\cache"),
@@ -876,7 +901,7 @@ fn information_classes_have_their_guest_layouts() {
         assert_eq!(f.basic_information().last_write_time, stamp);
 
         // A directory.
-        let d = open_dir(fs, E);
+        let d = open_dir(fs, &format!(r"{E}\"));
         let std_dir = FileStandardInformation::from_bytes(
             &d.query_information(file_class::STANDARD, 0x18).unwrap(),
         )
@@ -891,7 +916,7 @@ fn information_classes_have_their_guest_layouts() {
 #[test]
 fn volume_information_describes_fatx_on_the_hard_disk() {
     on_both("volinfo", |fs| {
-        let f = open_dir(fs, E);
+        let f = open_dir(fs, &format!(r"{E}\"));
         let vol = FileFsVolumeInformation::from_bytes(
             &f.query_volume_information(fs_class::VOLUME).unwrap(),
         )
@@ -936,7 +961,7 @@ fn a_partition_fills_as_its_files_grow() {
     let (_dir, fs) = host_fs("usage");
     let disk = fs.hard_disk().unwrap().clone();
     let free = |fs: &FileSystem| {
-        let d = open_dir(fs, Z);
+        let d = open_dir(fs, &format!(r"{Z}\"));
         FileFsSizeInformation::from_bytes(&d.query_volume_information(fs_class::SIZE).unwrap())
             .unwrap()
             .available_allocation_units
@@ -1149,7 +1174,7 @@ fn formatting_a_cache_partition_empties_it_and_sets_its_cluster_size() {
     superblock[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     superblock[8..12].copy_from_slice(&8u32.to_le_bytes());
     assert_eq!(part.write(0, &superblock), Ok(4096));
-    assert!(names(&open_dir(&fs, Z), None).is_empty());
+    assert!(names(&open_dir(&fs, &format!(r"{Z}\")), None).is_empty());
     assert_eq!(std::fs::read_dir(dir.path().join("Partition5")).unwrap().count(), 0);
     assert_eq!(get(&fs, &format!(r"{E}\save.bin")).unwrap(), b"keep");
     // The head of the partition reads back raw, and the cluster size shows.
@@ -1592,4 +1617,41 @@ fn the_saved_layout_of_an_open_file_is_the_recorded_one() {
          read the old one where it differs, then record {:#018x} here",
         io.shape_hash()
     );
+}
+
+#[test]
+fn saves_apart_spaces_save_folder_timestamps_and_ensure_link_folders_creates_dirs() {
+    let (_dir, fs) = host_fs("saves-apart");
+    let title_dir = format!(r"{E}\UDATA\41560017");
+    mkdir(&fs, &format!(r"{E}\UDATA"));
+    mkdir(&fs, &title_dir);
+    mkdir(&fs, &format!(r"{title_dir}\save_a"));
+    mkdir(&fs, &format!(r"{title_dir}\save_b"));
+    mkdir(&fs, &format!(r"{title_dir}\save_c"));
+    let d = open_dir(&fs, &title_dir);
+    let mut times = Vec::new();
+    let mut restart = true;
+    while let Ok(info) = d.query_directory(None, restart, 0x200) {
+        times.push(info.last_write_time);
+        restart = false;
+    }
+    times.sort_unstable();
+    assert_eq!(times.len(), 3);
+    assert!(times[1] - times[0] >= 20_000_000, "2s FATX step between saves: {times:?}");
+    assert!(times[2] - times[1] >= 20_000_000, "2s FATX step between saves: {times:?}");
+
+    // Fast path query_full_attributes returns real size & attributes without opening.
+    put(&fs, &format!(r"{title_dir}\meta.bin"), b"hello world");
+    let info = fs.query_full_attributes(Root::None, &format!(r"{title_dir}\meta.bin")).unwrap();
+    assert_eq!(info.end_of_file, 11);
+    assert_eq!(info.file_attributes, attributes::FILE_ATTRIBUTE_NORMAL);
+
+    // ensure_link_folders creates missing Partition1 link target directories.
+    fs.set_symbolic_links(&[
+        (r"\??\T:".into(), format!(r"{E}\TDATA\4d530004")),
+        (r"\??\U:".into(), format!(r"{E}\UDATA\4d530004")),
+    ]);
+    fs.ensure_link_folders();
+    assert!(open_dir(&fs, r"\??\T:\").is_dir());
+    assert!(open_dir(&fs, r"\??\U:\").is_dir());
 }

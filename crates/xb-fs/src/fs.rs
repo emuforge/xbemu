@@ -112,7 +112,7 @@ impl FileSystem {
     #[must_use]
     pub fn new() -> Self {
         let mut links = LinkTable::new();
-        links.set(r"\??\D:", r"\Device\CdRom0");
+        links.set_ours(r"\??\D:", r"\Device\CdRom0");
         // The kernel's own, as on the Xbox (the dashboard's).
         links.set(r"\??\CdRom0:", r"\Device\CdRom0");
         log::debug!(target: "fs", r"link \??\D: -> \Device\CdRom0");
@@ -180,21 +180,32 @@ impl FileSystem {
         }
     }
 
-    /// `IoCreateSymbolicLink`: makes or replaces the link `name` (as given,
-    /// `\??\T:`) to `target`, stored in canonical form.
+    /// `IoCreateSymbolicLink`: creates the link `name` (as given, `\??\T:`) to
+    /// `target`, stored in canonical form (preserving a trailing `\` so a link
+    /// to a drive's root folder stays distinct from the bare volume).
     ///
     /// Fails with `STATUS_OBJECT_PATH_NOT_FOUND` when the target names a
-    /// drive letter with no link, `STATUS_INSUFFICIENT_RESOURCES` when the
-    /// table is full.
+    /// drive letter with no link, `STATUS_OBJECT_NAME_COLLISION` when a
+    /// non-default link of that name already exists, or
+    /// `STATUS_INSUFFICIENT_RESOURCES` when the table is full.
     pub fn create_symbolic_link(&self, name: &str, target: &str) -> NtStatus {
         let mut links = write(&self.links);
-        let Some(target) = links.canonicalize(target) else {
+        let Some(mut canon) = links.canonicalize(target) else {
             return NtStatus::OBJECT_PATH_NOT_FOUND;
         };
-        if !links.set(name, &target) {
+        if target.ends_with('\\') && canon.len() > 1 {
+            canon.push('\\');
+        }
+        if let Some(existing) = links.get(name)
+            && !links.is_ours(name)
+        {
+            log::debug!(target: "fs", "link {name} -> {canon}: there already, to {existing}");
+            return NtStatus::OBJECT_NAME_COLLISION;
+        }
+        if !links.set(name, &canon) {
             return NtStatus::INSUFFICIENT_RESOURCES;
         }
-        log::debug!(target: "fs", "link {name} -> {target}");
+        log::debug!(target: "fs", "link {name} -> {canon}");
         NtStatus::SUCCESS
     }
 
@@ -230,23 +241,20 @@ impl FileSystem {
         log::debug!(target: "fs", r"link \??\D: -> {dir}");
     }
 
+    fn join_root<'a>(root: Root<'a>, name: &'a str) -> std::borrow::Cow<'a, str> {
+        match root {
+            Root::None => std::borrow::Cow::Borrowed(name),
+            Root::DosDevices => std::borrow::Cow::Owned(format!(r"\??\{name}")),
+            Root::File(file) => std::borrow::Cow::Owned(format!(r"{}\{name}", file.path())),
+        }
+    }
+
     /// The canonical device path of `name` relative to `root`; `None` when it
     /// names a drive letter with no link.
     #[must_use]
     pub fn canonicalize(&self, root: Root<'_>, name: &str) -> Option<String> {
-        let joined;
-        let full = match root {
-            Root::None => name,
-            Root::DosDevices => {
-                joined = format!(r"\??\{name}");
-                &joined
-            }
-            Root::File(file) => {
-                joined = format!(r"{}\{name}", file.path());
-                &joined
-            }
-        };
-        read(&self.links).canonicalize(full)
+        let full = Self::join_root(root, name);
+        read(&self.links).canonicalize(&full)
     }
 
     /// `NtCreateFile` / `NtOpenFile`: opens `name` relative to `root`.
@@ -261,11 +269,27 @@ impl FileSystem {
         name: &str,
         params: &OpenParams,
     ) -> Result<(File, CreateAction), OpenError> {
-        let Some(path) = self.canonicalize(root, name) else {
-            log::debug!(target: "fs", "open {name}: no such drive");
-            return Err(OpenError { status: NtStatus::OBJECT_PATH_NOT_FOUND, information: 0 });
+        let full = Self::join_root(root, name);
+        let (path, is_bare_volume) = {
+            let links = read(&self.links);
+            let Some(path) = links.canonicalize(&full) else {
+                log::debug!(target: "fs", "open {name}: no such drive");
+                return Err(OpenError { status: NtStatus::OBJECT_PATH_NOT_FOUND, information: 0 });
+            };
+            let bare =
+                params.options & options::FILE_DIRECTORY_FILE != 0 && links.names_volume(&full);
+            (path, bare)
         };
         let fail = |status| OpenError { status, information: CreateAction::DoesNotExist as u32 };
+        if is_bare_volume {
+            log::debug!(
+                target: "fs",
+                "open {path} (options {:x}): {}",
+                params.options,
+                NtStatus::NOT_A_DIRECTORY
+            );
+            return Err(fail(NtStatus::NOT_A_DIRECTORY));
+        }
         let unknown = || {
             let status = unknown_device_status(&path);
             if self.unknown_logged.fetch_add(1, Ordering::Relaxed) < 64 {
@@ -325,9 +349,28 @@ impl FileSystem {
         }
     }
 
-    /// `NtQueryFullAttributesFile`: the times, size and attributes of `name`,
-    /// found by opening it (for no access, sharing everything) and closing it
-    /// again.
+    /// Ensures the directories targeted by symbolic links on `Partition1`
+    /// (`T:` and `U:`, under `TDATA` and `UDATA`) exist on the mounted volume.
+    /// When a savestate is loaded on a fresh hard disk folder where the title
+    /// never ran its startup mkdirs, missing link folders would otherwise fail
+    /// opens and free-space queries (Ninja Gaiden Black).
+    pub fn ensure_link_folders(&self) {
+        let Some(part1) = self.volume(Device::Partition(1)) else { return };
+        let links = self.symbolic_links();
+        let table = read(&self.links);
+        for (_, target) in links {
+            let Some(canon) = table.canonicalize(&target) else { continue };
+            if let Some((Device::Partition(1), rel)) = device_of(&canon)
+                && !rel.is_empty()
+            {
+                part1.ensure_dir(rel);
+            }
+        }
+    }
+
+    /// `NtQueryFullAttributesFile`: the times, size and attributes of `name`.
+    /// Uses a direct host stat fast path on hard disk partitions when safe,
+    /// falling back to opening for no access and closing again.
     ///
     /// # Errors
     /// The open's status.
@@ -336,6 +379,23 @@ impl FileSystem {
         root: Root<'_>,
         name: &str,
     ) -> Result<FileNetworkOpenInformation, NtStatus> {
+        if let Some(path) = self.canonicalize(root, name)
+            && let Some((device @ Device::Partition(1..), rel)) = device_of(&path)
+            && !rel.is_empty()
+            && let Some(volume) = self.volume(device)
+            && let Some(result) = volume.query_facts(rel)
+        {
+            let f = result?;
+            return Ok(FileNetworkOpenInformation {
+                creation_time: f.creation_time,
+                last_access_time: f.last_access_time,
+                last_write_time: f.last_write_time,
+                change_time: f.change_time,
+                allocation_size: allocation_size(f.size),
+                end_of_file: f.size,
+                file_attributes: f.attributes,
+            });
+        }
         let (file, _) = self.open(root, name, &OpenParams::open(0, share::ALL, 0))?;
         Ok(file.network_open_information())
     }
@@ -1006,7 +1066,9 @@ impl File {
         };
         if restart_scan || mask != dir.mask || dir.listing.is_none() {
             dir.next = 0;
-            dir.listing = Some(self.node.list(&|name| wildcard_match(&mask, name)));
+            let mut entries = self.node.list(&|name| wildcard_match(&mask, name));
+            saves_apart(&self.path(), &mut entries);
+            dir.listing = Some(entries);
             dir.mask = mask;
         }
         let DirState { listing, next, mask } = &mut *dir;
@@ -1022,10 +1084,10 @@ impl File {
         *next = i + 1;
         let info = FileDirectoryInformation {
             file_index: i as u32,
-            creation_time: DISC_TIME,
-            last_access_time: DISC_TIME,
-            last_write_time: DISC_TIME,
-            change_time: DISC_TIME,
+            creation_time: entry.times[0],
+            last_access_time: entry.times[1],
+            last_write_time: entry.times[2],
+            change_time: entry.times[3],
             end_of_file: entry.size,
             allocation_size: allocation_size(entry.size),
             file_attributes: if entry.is_dir {
@@ -1171,6 +1233,33 @@ impl File {
         let hi = (offset + u64::from(len) + FS_PAGE - 1) & !(FS_PAGE - 1);
         *lock(&self.cached) = (lo, hi);
         (hi - lo) as u32
+    }
+}
+
+/// Ensures subdirectories in a title's save folder (ending in `\XXXXXXXX`,
+/// eight hex digits) have last-write timestamps at least two seconds apart
+/// (FATX's step). Copied saves on a fast host can share the same second, which
+/// causes Tony Hawk's Underground's sort loop to swap equal entries forever.
+fn saves_apart(path: &str, entries: &mut [DirEntry]) {
+    let Some(id) = path.rsplit('\\').next() else { return };
+    if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let mut dirs: Vec<usize> =
+        entries.iter().enumerate().filter_map(|(i, e)| e.is_dir.then_some(i)).collect();
+    if dirs.len() <= 1 {
+        return;
+    }
+    dirs.sort_by(|&a, &b| entries[a].times[2].cmp(&entries[b].times[2]).then(a.cmp(&b)));
+    const SEC: u64 = 10_000_000;
+    for pair in dirs.windows(2) {
+        let last = entries[pair[0]].times[2] / SEC;
+        let cur = &mut entries[pair[1]];
+        if cur.times[2] / SEC <= last {
+            let next = (last + 2) * SEC;
+            cur.times[2] = next;
+            cur.times[3] = next;
+        }
     }
 }
 

@@ -9,9 +9,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xb_fs::{File, NtStatus};
 
@@ -129,6 +129,14 @@ impl<T> Drop for Lane<T> {
     }
 }
 
+/// Tracks how many closer jobs are queued or currently running so savestate
+/// save/load can drain them before reading or replacing host files.
+#[derive(Default)]
+struct CloserState {
+    inflight: Mutex<usize>,
+    done: Condvar,
+}
+
 /// The I/O threads, each started when first needed: the DVD drive's and the
 /// hard disk's workers, side by side as the console's two drives work (a slow
 /// hard disk's writes do not hold the disc's reads up), and the closer.
@@ -137,6 +145,7 @@ pub(super) struct Workers {
     wake: WakeHandle,
     drives: [Option<Lane<Job>>; 2],
     closer: Option<Lane<CloseJob>>,
+    closer_state: Arc<CloserState>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -147,7 +156,13 @@ impl Workers {
     /// No thread yet. `wake` brings the guest-CPU thread to `io_poll` when a
     /// request is done.
     pub(super) fn new(wake: WakeHandle) -> Self {
-        Self { shared: Arc::default(), wake, drives: [None, None], closer: None }
+        Self {
+            shared: Arc::default(),
+            wake,
+            drives: [None, None],
+            closer: None,
+            closer_state: Arc::default(),
+        }
     }
 
     /// Hands a request to its drive's worker; gives it back when there is no
@@ -191,14 +206,55 @@ impl Workers {
     /// Queues work for the closer thread; done in place if there is none.
     pub(super) fn close(&mut self, job: CloseJob) {
         if self.closer.is_none() {
-            self.closer = Lane::spawn("xb-io-close", close_now);
+            let state = Arc::clone(&self.closer_state);
+            self.closer = Lane::spawn("xb-io-close", move |job| {
+                close_now(job);
+                let mut inflight = lock(&state.inflight);
+                *inflight = inflight.saturating_sub(1);
+                if *inflight == 0 {
+                    state.done.notify_all();
+                }
+            });
         }
         let left = match &self.closer {
-            Some(lane) => lane.send(job).err(),
+            Some(lane) => {
+                *lock(&self.closer_state.inflight) += 1;
+                match lane.send(job) {
+                    Ok(()) => None,
+                    Err(job) => {
+                        let mut inflight = lock(&self.closer_state.inflight);
+                        *inflight = inflight.saturating_sub(1);
+                        if *inflight == 0 {
+                            self.closer_state.done.notify_all();
+                        }
+                        Some(job)
+                    }
+                }
+            }
             None => Some(job),
         };
         if let Some(job) = left {
             close_now(job);
+        }
+    }
+
+    /// Waits up to `timeout` for all queued and running closer jobs to finish.
+    pub(super) fn closer_drain(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut inflight = lock(&self.closer_state.inflight);
+        while *inflight > 0 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, result) = self
+                .closer_state
+                .done
+                .wait_timeout(inflight, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inflight = guard;
+            if result.timed_out() {
+                break;
+            }
         }
     }
 }

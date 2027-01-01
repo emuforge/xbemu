@@ -1413,9 +1413,31 @@ fn the_real_disc_opens_its_xbe_and_lists_its_root_through_the_exports() {
     assert_eq!((st, fx.bytes(buf, 4)), (STATUS_SUCCESS, b"XBEH".to_vec()));
     let size = fx.query(h, file_class::STANDARD, 0x18).unwrap();
     assert!(FileStandardInformation::from_bytes(&size).unwrap().end_of_file > 4096);
-    let root = fx.open(r"\Device\CdRom0", READ, FILE_OPEN, SYNC | options::FILE_DIRECTORY_FILE);
+    let root = fx.open(r"\Device\CdRom0\", READ, FILE_OPEN, SYNC | options::FILE_DIRECTORY_FILE);
     let (names, st) = fx.list(root, None, true);
     assert_eq!(st, NtStatus::NO_MORE_FILES.0);
     assert!(names.iter().any(|n| n.eq_ignore_ascii_case("default.xbe")), "{names:?}");
     println!("the_real_disc: {} entries in the root", names.len());
+}
+
+#[test]
+fn overlapped_cached_hdd_read_without_event_or_apc_completes_synchronously() {
+    let mut fx = fixture();
+    let path = format!(r"{E}\save.dat");
+    let h = fx.open(&path, RW, FILE_OVERWRITE_IF, SYNC);
+    let data = vec![0x5Au8; 1024];
+    let src = fx.mem(1024);
+    fx.tk.k.gm.write(src, &data).unwrap();
+    let iosb = fx.iosb();
+    assert_eq!(fx.call_sync("NtWriteFile", &[h, 0, 0, 0, iosb, src, 1024, 0]), STATUS_SUCCESS);
+    fx.tk.call("NtClose", &[h]);
+
+    // Overlapped (no SYNC) and cached (no FILE_NO_INTERMEDIATE_BUFFERING),
+    // with neither Event nor ApcRoutine: must complete synchronously (SSX 3),
+    // not return STATUS_PENDING.
+    let h = fx.open(&path, READ, FILE_OPEN, 0);
+    let dst = fx.mem(1024);
+    let st = fx.call_sync("NtReadFile", &[h, 0, 0, 0, iosb, dst, 512, 0]);
+    assert_eq!(st, STATUS_SUCCESS);
+    assert_eq!(fx.tk.k.gm.read_vec(dst, 512).unwrap(), &data[..512]);
 }

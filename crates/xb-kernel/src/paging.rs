@@ -40,6 +40,71 @@ use xb_types::{CONTIG_WINDOW, PAGE_SIZE};
 
 use crate::kernel::{Kernel, ORD_GATE, ORD_PAGE_FAULT, TRAP_VA};
 
+/// Virtual base of the kernel's self-mapped page table window (PTEs at
+/// `0xC000_0000`, PDEs at `0xC030_0000`).
+pub const SELFMAP_VA: u32 = 0xC000_0000;
+/// Size of the self-mapped page table window (4 MiB).
+pub const SELFMAP_SIZE: u32 = 0x0040_0000;
+/// First PDE entry index inside the self-map (`0xC030_0000` in 4-byte entries).
+const SELFMAP_DIR: u32 = 0x000C_0000;
+/// 4 KiB page-table entry flags: present, writable, user, accessed, dirty.
+const ENTRY_4K: u32 = 0x067;
+/// 4 MiB page-directory entry flags: present, writable, accessed, dirty, 4 MiB, global.
+const ENTRY_4M: u32 = 0x1E3;
+
+/// Computes synthetic page-table or page-directory entry `n` inside the
+/// self-mapped window at [`SELFMAP_VA`] from the live RAM mappings.
+///
+/// `ram_page(p)` returns `Some((pa, writable))` when guest page `p` (`va >> 12`)
+/// maps RAM, or `None` when unmapped or MMIO. RAM at `0x8000_0000..0x8000_0000 + ram_size`
+/// is reported as 4 MiB large-page PDEs, matching the retail Xbox kernel
+/// (Xbox Music Mixer ring-3 decoder checks).
+#[must_use]
+pub fn selfmap_entry(ram_size: u32, n: u32, ram_page: impl Fn(u32) -> Option<(u32, bool)>) -> u32 {
+    let ram_view = |va: u32| va >= CONTIG_WINDOW && va - CONTIG_WINDOW < ram_size;
+    if n.wrapping_sub(SELFMAP_DIR) < 1024 {
+        let i = n - SELFMAP_DIR;
+        let va = i << 22;
+        if i == SELFMAP_VA >> 22 {
+            return ENTRY_4K & !0x4; // supervisor self-map PDE
+        }
+        if ram_view(va) {
+            return (va - CONTIG_WINDOW) | ENTRY_4M;
+        }
+        let first = va / PAGE_SIZE;
+        if (first..first + 1024).any(|p| ram_page(p).is_some()) {
+            return ENTRY_4K;
+        }
+        return 0;
+    }
+    let va = n.wrapping_mul(PAGE_SIZE);
+    if ram_view(va) {
+        return 0;
+    }
+    ram_page(n).map_or(0, |(pa, writable)| pa | if writable { ENTRY_4K } else { ENTRY_4K & !0x2 })
+}
+
+/// Reads `size` bytes (1..=4) at byte offset `off` inside the [`SELFMAP_VA`]
+/// self-mapped page table window.
+#[must_use]
+pub fn selfmap_read(
+    ram_size: u32,
+    off: u32,
+    size: u8,
+    ram_page: impl Fn(u32) -> Option<(u32, bool)>,
+) -> u32 {
+    let mut v = 0u32;
+    for b in 0..u32::from(size.min(4)) {
+        let at = off.wrapping_add(b);
+        if at >= SELFMAP_SIZE {
+            break;
+        }
+        let entry = selfmap_entry(ram_size, at / 4, &ram_page);
+        v |= ((entry >> (8 * (at % 4))) & 0xFF) << (8 * b);
+    }
+    v
+}
+
 const PRESENT: u32 = 1 << 0;
 const WRITE: u32 = 1 << 1;
 /// The accessed and dirty bits, which the processor sets by itself.
@@ -112,6 +177,30 @@ impl Kernel {
             tables.ram.write(tables.idt_pa + 8 * v, &KeptTables::gate(v));
         }
         self.paging = Paging { kept: true, ..Paging::new(Some(Arc::new(tables))) };
+        self.gm.map_mmio(SELFMAP_VA, SELFMAP_VA, SELFMAP_SIZE);
+    }
+
+    /// Reclaims any blank RAM pages saved in `0xC000_0000..0xC040_0000` by an
+    /// older build and restores the live MMIO self-map view after loading a
+    /// savestate (unless the title owns PDE `0x300`).
+    pub(crate) fn paging_restore_selfmap(&mut self) {
+        if !self.paging.kept {
+            return;
+        }
+        let title_owns =
+            self.paging.edited.as_ref().and_then(|t| t.directory_entry(SELFMAP_VA >> 22)).is_some();
+        if title_owns {
+            return;
+        }
+        for va in (SELFMAP_VA..SELFMAP_VA + SELFMAP_SIZE).step_by(PAGE_SIZE as usize) {
+            let e = self.gm.space.entry(va);
+            if e.is_ram() {
+                self.gm.free_at(va, PAGE_SIZE);
+            }
+            if !self.gm.space.entry(va).is_mmio() {
+                self.gm.map_mmio(va, va, PAGE_SIZE);
+            }
+        }
     }
 
     /// The title's own access to `va` faulted. Whether the kernel did what
@@ -119,20 +208,7 @@ impl Kernel {
     /// have, or in its page fault handler.
     pub(crate) fn paging_guest_fault(&mut self, va: u32, error_code: u32) -> bool {
         // Where the processor does it, this fault has been to the handler.
-        self.paging.kept
-            && (self.paging_fault(va)
-                || self.paging_self_map(va)
-                || self.paging_handler(va, error_code & 3))
-    }
-
-    /// The tables at `0xC000_0000` of a console. The kernel has none for
-    /// what it maps, so a page there is one with nothing present, as in the
-    /// reference. Xbox Music Mixer looks through them for entries to change,
-    /// and finds none.
-    fn paging_self_map(&mut self, va: u32) -> bool {
-        (0xC000_0000..0xC040_0000).contains(&va)
-            && !self.gm.mapped(va)
-            && self.gm.alloc_at(va & !(PAGE_SIZE - 1), PAGE_SIZE)
+        self.paging.kept && (self.paging_fault(va) || self.paging_handler(va, error_code & 3))
     }
 
     /// The title's page fault handler went on to the one it replaced: the
@@ -202,10 +278,17 @@ impl Kernel {
             Some((entry, None)) if entry & LARGE != 0 => self.gm.unmap_title(i * SPAN, SPAN),
             _ => {}
         }
+        if self.paging.kept && i == SELFMAP_VA >> 22 {
+            self.gm.map_mmio(SELFMAP_VA, SELFMAP_VA, SELFMAP_SIZE);
+        }
     }
 
     /// Directory entry `i` is the title's `entry` now.
     fn paging_add(&mut self, i: u32, entry: u32) {
+        if self.paging.kept && i == SELFMAP_VA >> 22 {
+            // Yield the synthetic MMIO self-map window while the title owns PDE 0x300.
+            self.gm.unmap_window(SELFMAP_VA, SELFMAP_SIZE);
+        }
         let pa = entry & !(PAGE_SIZE - 1);
         let mut table = None;
         if entry & LARGE != 0 {
@@ -444,9 +527,43 @@ mod tests {
         t.entry(xb_cpu::Exit::TlbFlush);
         assert!(!t.k.gm.mapped(VIEW));
 
-        // The console's own view of the tables has nothing present.
-        assert!(t.k.paging_guest_fault(0xC030_0D00, 0));
-        assert_eq!(t.k.gm.r32(0xC030_0D00).unwrap(), 0);
+        // The console's self-map window is mapped as MMIO and synthesizes live
+        // PDEs (4 MiB RAM view at 0x8000_0000, supervisor self-map at 0x300)
+        // and PTEs from the current address space.
+        assert!(t.k.gm.space.entry(0xC030_0D00).is_mmio());
+        let ram_size = t.k.gm.ram_size();
+        let ram_page = |p: u32| {
+            let e = t.k.gm.space.entry(p << 12);
+            e.is_ram().then(|| (e.pa(), e.access() == Access::ReadWrite))
+        };
+        assert_eq!(selfmap_read(ram_size, 0x30_0000 + 0x200 * 4, 4, ram_page), 0x0000_01E3);
+        assert_eq!(selfmap_read(ram_size, 0x30_0000 + 0x300 * 4, 4, ram_page), 0x0000_0063);
+        assert_eq!(selfmap_read(ram_size, 0x30_0D00, 4, ram_page), 0x0000_0067);
+        assert_eq!(selfmap_read(ram_size, 0x30_0400, 4, ram_page), 0);
+        // A mapped user page shows up in both its PDE and its PTE (and clears RW when read-only).
+        let user_va = 0x0040_1000u32;
+        assert!(t.k.gm.alloc_at(user_va, PAGE_SIZE));
+        let user_pa = t.k.gm.phys_of(user_va).unwrap();
+        let ram_page = |p: u32| {
+            let e = t.k.gm.space.entry(p << 12);
+            e.is_ram().then(|| (e.pa(), e.access() == Access::ReadWrite))
+        };
+        assert_eq!(selfmap_read(ram_size, 0x30_0000 + (user_va >> 22) * 4, 4, ram_page), 0x067);
+        assert_eq!(selfmap_read(ram_size, (user_va >> 12) * 4, 4, ram_page), user_pa | 0x067);
+        t.k.gm.protect(user_va, PAGE_SIZE, Access::Read);
+        let ram_page = |p: u32| {
+            let e = t.k.gm.space.entry(p << 12);
+            e.is_ram().then(|| (e.pa(), e.access() == Access::ReadWrite))
+        };
+        assert_eq!(selfmap_read(ram_size, (user_va >> 12) * 4, 4, ram_page), user_pa | 0x065);
+        // Yielding to a title-owned PDE at 0xC000_0000 unmaps the MMIO window,
+        // and clearing it restores the MMIO window.
+        write_entry(&t, SELFMAP_VA / SPAN, TABLE | 3);
+        t.k.paging_sync();
+        assert!(!t.k.gm.space.entry(SELFMAP_VA).is_mmio());
+        write_entry(&t, SELFMAP_VA / SPAN, 0);
+        t.k.paging_sync();
+        assert!(t.k.gm.space.entry(SELFMAP_VA).is_mmio());
     }
 
     #[test]

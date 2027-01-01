@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use xb_fs::{File, FileState, NtStatus};
+use xb_fs::{
+    CreateDisposition, Device, File, FileState, FileSystem, NtStatus, OpenParams, Root, device_of,
+};
 use xb_types::state::{StateIo, Stateful};
 
 use super::worker::Job;
@@ -32,6 +34,9 @@ impl Kernel {
             }
             let queued = (self.io.busy[0] + self.io.busy[1]) as usize;
             if self.io.held.len() >= queued {
+                if let Some(workers) = &self.io.workers {
+                    workers.closer_drain(DRIVE_WAIT);
+                }
                 return Ok(());
             }
             if Instant::now() >= end {
@@ -78,14 +83,18 @@ impl Kernel {
         self.io.next_due.state(io);
 
         if io.loading() {
+            if let Some(workers) = &self.io.workers {
+                workers.closer_drain(DRIVE_WAIT);
+            }
             if io.failed().is_some() || files.len() != opens.len() {
                 io.fail("the state's open files are cut short");
                 return;
             }
             self.io.files.clear();
+            fs.ensure_link_folders();
             for ((obj, serial, port), (is_file, state, target)) in opens.into_iter().zip(files) {
                 let kind = if is_file {
-                    match fs.reopen(&state) {
+                    match reopen_or_recreate_cache(&fs, &state) {
                         Ok(file) => Kind::File(Arc::new(file)),
                         Err(status) => {
                             // The title's handle stays; its next use of it fails.
@@ -131,6 +140,46 @@ impl Kernel {
             }
         }
     }
+}
+
+/// Reopens a saved file, recreating cleared Xbox Live ticket caches
+/// (`\Device\Harddisk0\Partition1\CACHE\LocalCache*`) as empty files if they
+/// were removed since the savestate was taken.
+fn reopen_or_recreate_cache(fs: &FileSystem, state: &FileState) -> Result<File, NtStatus> {
+    match fs.reopen(state) {
+        Ok(file) => Ok(file),
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND | NtStatus::OBJECT_PATH_NOT_FOUND)
+            if is_live_local_cache(&state.path) =>
+        {
+            if let Some(part1) = fs.volume(Device::Partition(1)) {
+                part1.ensure_dir(r"\CACHE");
+            }
+            let create = OpenParams::create(
+                state.access,
+                state.share,
+                CreateDisposition::OpenIf,
+                state.options,
+            );
+            let _ = fs.open(Root::None, &state.path, &create).map_err(|e| e.status)?;
+            log::info!(
+                target: "kernel",
+                "state: {}: cleared since the state was saved; recreated empty",
+                state.path
+            );
+            fs.reopen(state)
+        }
+        Err(status) => Err(status),
+    }
+}
+
+fn is_live_local_cache(path: &str) -> bool {
+    const PREFIX: &str = r"\CACHE\LocalCache";
+    matches!(
+        device_of(path),
+        Some((Device::Partition(1), rel))
+            if rel.len() >= PREFIX.len()
+                && rel.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    )
 }
 
 /// A held [`Job`] without its file.

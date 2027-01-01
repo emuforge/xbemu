@@ -133,6 +133,11 @@ pub(crate) struct State {
     timing: DeviceTiming,
     /// The mode the running title needs whatever the options say, if any.
     title_timing: Option<TimingMode>,
+    /// Extra disc seek delay in microseconds for titles that need head movement
+    /// modeled (Tony Hawk's Project 8); 0 for all other titles.
+    seek_us: u32,
+    /// Byte position on the disc right after the drive's last timed read.
+    disc_head: u64,
     workers: Option<Workers>,
     /// Requests the workers finished, held for the drive's time or for those
     /// asked before them.
@@ -189,6 +194,8 @@ impl Default for State {
             // reads, a quarter of it for overlapped ones (the reference's initial rates)
             timing: DeviceTiming::for_mode(TimingMode::Off),
             title_timing: None,
+            seek_us: 0,
+            disc_head: 0,
             workers: None,
             held: Vec::new(),
             disk: disk::Index::default(),
@@ -388,6 +395,15 @@ impl Kernel {
             log::info!(target: "fs", "{name} ({title_id:08x}) always loads at the console's disc speed");
         }
         self.io.title_timing = title;
+        self.io.seek_us = if title.is_some() { xb_fs::title_seek_us(title_id, name) } else { 0 };
+        self.io.disc_head = 0;
+        if self.io.seek_us != 0 {
+            log::info!(
+                target: "fs",
+                "console timing: disc seek {} ms for {title_id:08x}",
+                self.io.seek_us / 1000
+            );
+        }
         self.io.timing = DeviceTiming::for_mode(title.or(chosen).unwrap_or(TimingMode::Console));
         log::debug!(target: "fs", "{}", self.io.timing.describe());
     }
@@ -461,6 +477,9 @@ impl Kernel {
         }
         self.io_drain_file(object); // its reads and writes in flight complete first
         let Some(open) = self.io.files.remove(&object) else { return };
+        if let Some((port, _)) = open.port {
+            self.ob_dereference(port);
+        }
         let Kind::File(file) = open.kind else { return };
         // A request still in flight after the drain keeps the file open
         // until it ends.
@@ -1079,6 +1098,9 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
     let off = file.read_offset(at);
     let size = file.size();
     let is_async = file.is_async() && !file.read_completes_in_cache(off, len);
+    let has_ev_apc = a[1] != 0 || a[2] != 0;
+    let pends = is_async && file.read_pends(off, len, has_ev_apc);
+    let cached_sync = is_async && !pends;
     let (mut st, mut n) = (STATUS_SUCCESS, 0u32);
     if len == 0 {
         // Zero bytes succeed, past the end too, as the file systems check
@@ -1091,30 +1113,44 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
         runs_cut(&mut runs, n);
         resident_runs(k, &runs)?;
         // A synchronous read the cache doesn't hold waits for the drive, at
-        // any speed: the other threads run meanwhile.
+        // any speed: the other threads run meanwhile. An overlapped cached HDD
+        // read with neither event nor APC completes synchronously (SSX 3).
         let timing = k.io.timing;
         let kind = file.device_kind();
         let drive = !is_async && can_block(k) && !file.cache_holds(off, n);
-        let later = is_async || drive || (n >= SYNC_LATER_MIN && can_block(k));
+        let later = pends || ((cached_sync || n >= SYNC_LATER_MIN) && can_block(k)) || drive;
         // An overlapped read always takes the drive's time, console timing
         // or not: it lands a little later than the call, as on the Xbox.
         // Total Immersion Racing polls its first video's read once right
         // after issuing it and breaks if the data is already there.
-        let cost = if is_async {
-            timing.cost(kind, n)
+        let (mut cost, seek_span) = if is_async {
+            (timing.cost(kind, n), Some((off, n)))
         } else if drive {
-            timing.sync_cost(kind, file.cache_fill(off, n))
+            let fill = file.cache_fill(off, n);
+            (timing.sync_cost(kind, fill), Some((off & !(xb_fs::FS_PAGE - 1), fill)))
         } else {
-            Duration::ZERO
+            (Duration::ZERO, None)
         };
-        let rq = Request { write: false, off, n, runs, data: Vec::new(), sync: !is_async, cost };
+        if k.io.seek_us != 0
+            && timing.sync_transfer
+            && kind == DeviceKind::Disc
+            && let Some((read_off, read_len)) = seek_span
+            && let SortKey::Gdfx { start_sector } = file.sort_key()
+        {
+            let at_byte = u64::from(start_sector) * u64::from(xb_fs::DISC_SECTOR) + read_off;
+            if at_byte != k.io.disc_head {
+                cost += Duration::from_micros(u64::from(k.io.seek_us));
+            }
+            k.io.disc_head = at_byte + u64::from(read_len);
+        }
+        let rq = Request { write: false, off, n, runs, data: Vec::new(), sync: !pends, cost };
         let rq = if later { k.io_later(object, &file, a, rq) } else { Some(rq) };
         let Some(rq) = rq else {
             file.advance(at, off + u64::from(n));
             log::trace!(target: "fs", "read {} +{off:x} {n} into {va:08x} {}{}{}", file.path(),
-                if is_async { "pending" } else { "waited for" },
+                if pends { "pending" } else { "waited for" },
                 if a[1] != 0 { " event" } else { "" }, if a[2] != 0 { " apc" } else { "" });
-            if is_async {
+            if pends {
                 io_status(k, a[4], STATUS_PENDING, 0)?; // until it completes
             } else {
                 k.block_current(); // the read's status replaces this when it completes
@@ -1137,7 +1173,7 @@ fn read_runs(k: &mut Kernel, a: &Args, mut runs: Vec<(u32, u32)>, len: u32) -> K
     file.advance(at, off + u64::from(n));
     log::trace!(target: "fs", "read {} +{off:x} {len} into {va:08x} -> {st:08x} n={n}{}{}", file.path(),
         if a[1] != 0 { " event" } else { "" }, if a[2] != 0 { " apc" } else { "" });
-    k.io_finish(&file, a, st, n, is_async)
+    k.io_finish(&file, a, st, n, pends)
 }
 
 /// NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset)
@@ -1317,12 +1353,19 @@ fn nt_set_information_file(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> K
     let data = k.gm.read_vec(a[2], size)?;
     let st = match a[4] {
         file_class::COMPLETION => {
-            // FileCompletionInformation: Port, Key (CreateIoCompletionPort)
+            // FileCompletionInformation: Port, Key (CreateIoCompletionPort).
+            // Hold an object reference to the port until the file closes or
+            // switches to another port.
             let info = FileCompletionInformation::from_bytes(&data).unwrap_or_default();
             match k.ob_lookup(info.port) {
                 Some((port, ObType::IoCompletion)) => {
-                    if let Some(open) = k.io.files.get_mut(&object) {
-                        open.port = Some((port, info.key));
+                    k.ob_reference(port);
+                    let old =
+                        k.io.files
+                            .get_mut(&object)
+                            .and_then(|open| open.port.replace((port, info.key)));
+                    if let Some((old_port, _)) = old {
+                        k.ob_dereference(old_port);
                     }
                     STATUS_SUCCESS
                 }

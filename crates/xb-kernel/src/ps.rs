@@ -93,6 +93,9 @@ const DEFAULT_PRIORITY: i32 = 8;
 pub(crate) const MAX_THREADS: usize = 128;
 pub(crate) const MAX_WAIT_OBJECTS: usize = 64;
 pub(crate) const MAX_CALLOUTS: usize = 4;
+/// Wait-boost quantum charge for entering a wait (10 of 60 quantum units = 1/6
+/// of a 20 ms quantum, matching the retail kernel).
+pub(crate) const WAIT_COST_NS: u64 = 3_333_334;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ThreadState {
@@ -170,11 +173,17 @@ pub(crate) struct Thread {
     pub slice_expired: bool,
     /// NT's wait boost (KiUnwaitThread): a thread a signal woke runs at
     /// priority + the signal's increment (up to 15) until a quantum of its
-    /// ends, a step a quantum.
+    /// ends, a step a quantum. `boost_ns` tracks how much of the current
+    /// quantum has been spent ([`Kernel::boost_spend`]).
     pub boost: i32,
+    pub boost_ns: u64,
     pub no_boost: bool,
     /// KeSetBasePriorityThread's +-16: +1, -1, else 0.
     pub saturation: i8,
+    /// The IRQL a thread waited at when it entered a wait at DISPATCH_LEVEL
+    /// or above (KTHREAD WaitIrql): KPCR IRQL drops to 0 while waiting so
+    /// other threads and DPCs run, and restores when this thread resumes.
+    pub wait_irql: u8,
     /// NtRemoveIoCompletion: where its packet goes (KeyContext, ApcContext,
     /// IoStatusBlock).
     pub port_out: [u32; 3],
@@ -472,6 +481,21 @@ impl Kernel {
         Some(ti) == self.intr.isr_thread || Some(ti) == self.timer.dpc_thread
     }
 
+    /// Charges a thread's wait boost against its quantum (running time or
+    /// [`WAIT_COST_NS`] per wait). Priority 14 and above are not charged,
+    /// matching the console kernel (Tork loading painter thread).
+    pub(crate) fn boost_spend(&mut self, ti: usize, ns: u64) {
+        let q = self.quantum_ns();
+        let t = &mut self.threads[ti];
+        if t.boost != 0 && t.priority < 14 {
+            t.boost_ns = t.boost_ns.saturating_add(ns);
+            if t.boost_ns >= q {
+                t.boost -= 1;
+                t.boost_ns = 0;
+            }
+        }
+    }
+
     /// The running thread's slice is due: a ready thread of its priority or
     /// above takes over, or it gets another. Without slices a thread polling
     /// at that priority kept the CPU for good once interrupts handed it
@@ -485,6 +509,7 @@ impl Kernel {
         }
         if self.threads[cur].boost != 0 {
             self.threads[cur].boost -= 1; // NT's quantum end: a step of its wait boost
+            self.threads[cur].boost_ns = 0;
         }
         let cp = self.threads[cur].prio();
         let other = self.threads[..self.threads_hi].iter().enumerate().any(|(i, t)| {
@@ -537,6 +562,7 @@ impl Kernel {
         // got the CPU back every time.
         if self.threads[cur].boost != 0 {
             self.threads[cur].boost -= 1;
+            self.threads[cur].boost_ns = 0;
         }
         // With none of its priority or above ready, NT gives the CPU to the
         // highest priority ready thread below it, and that thread keeps it
@@ -622,11 +648,38 @@ impl Kernel {
                 if self.sched.delay_last == Some(c) {
                     self.delay_away_ns = None;
                 }
+                let spent = t.slice_used_ns
+                    + if is_slice && t.slice_start_ns != 0 {
+                        now.saturating_sub(t.slice_start_ns)
+                    } else {
+                        0
+                    };
                 t.slice_used_ns = 0; // it waits or ends: a new quantum when it runs again
                 t.slice_expired = false;
                 t.ready_seq = 0;
                 if is_slice {
                     self.sched.slice_thread = None;
+                }
+                self.boost_spend(c, spent);
+                let is_kern = self.is_kernel_thread(c);
+                let state = self.threads[c].state;
+                if state == ThreadState::Waiting && !is_kern && !self.timer.in_dpc {
+                    if !self.intr.in_isr && self.irql() >= 2 {
+                        self.threads[c].wait_irql = self.irql();
+                        self.set_irql(0);
+                    } else if self.intr.in_isr
+                        && self.intr.isr_interrupted == Some(c)
+                        && self.intr.isr_saved_irql >= 2
+                    {
+                        self.threads[c].wait_irql = self.intr.isr_saved_irql;
+                        self.intr.isr_saved_irql = 0;
+                    }
+                } else if state == ThreadState::Terminated
+                    && !self.intr.in_isr
+                    && !self.timer.in_dpc
+                    && self.irql() >= 2
+                {
+                    self.set_irql(0);
                 }
             }
         }
@@ -662,7 +715,7 @@ impl Kernel {
             self.io_poll(); // a disc read done sets the event a thread waits on
             self.intr_dispatch(true);
             self.dpc_dispatch();
-            let mut deadline = self.check_waits(0);
+            let mut deadline = self.check_waits_due();
             if let Some(t) = timer_due {
                 deadline = Some(deadline.map_or(t, |d| d.min(t)));
             }
@@ -773,6 +826,10 @@ impl Kernel {
         self.frame.regs.fs_base = self.kpcr_va;
         self.threads[next].fresh = false;
         self.pcr_enter(next);
+        let wait_irql = std::mem::take(&mut self.threads[next].wait_irql);
+        if wait_irql != 0 {
+            self.set_irql(wait_irql);
+        }
         self.current = Some(next);
         let t = &mut self.threads[next];
         t.state = ThreadState::Running;
@@ -813,6 +870,9 @@ impl Kernel {
             self.ob_close(unique);
         }
         self.gm.kw32(et + ET_UNIQUE_THREAD, 0);
+        if !self.intr.in_isr && !self.timer.in_dpc && self.irql() >= 2 {
+            self.set_irql(0);
+        }
         self.resched = true;
     }
 
@@ -843,7 +903,7 @@ impl Kernel {
             if prev == 1 {
                 self.resched = true;
                 if self.threads[ti].state == ThreadState::Waiting {
-                    self.check_waits(0); // its wait, left while it was suspended
+                    self.check_waits_due(); // its wait, left while it was suspended
                 }
             }
         }

@@ -15,10 +15,11 @@ use crate::kernel::{
 use crate::platform::Platform;
 
 const OB_HEADER: u32 = 0x10;
-/// The Xbox kernel's handle table grows as it fills. Super Monkey Ball
-/// Deluxe opens its disc's ~4100 files as it boots, most of them twice, and
-/// keeps them open.
-const MAX_HANDLES: usize = 16384;
+/// Initial handle table capacity (grows dynamically in 4096-slot chunks up to
+/// [`MAX_HANDLES_CAP`], matching the console's growing handle table).
+const INITIAL_HANDLES: usize = 16384;
+const HANDLE_GROW_STEP: usize = 4096;
+const MAX_HANDLES_CAP: usize = 1_048_576;
 
 const OB_NAMES: u32 = KERNEL_VA + K_OB_NAMES;
 const OBJ_OPENIF: u32 = 0x80;
@@ -30,8 +31,12 @@ const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 pub(crate) struct State {
     /// Per handle index: the object body's VA (0: free) and its type.
     handles: Vec<(u32, ObType)>,
-    /// Handles are taken round the table from the one after the last given.
+    /// Lowest slot index never handed out yet (starts at 1).
     next: usize,
+    /// Closed handle slots reused LIFO, as the console's handle table free
+    /// list works (Worms 3D opens, closes, and reopens a music bank and reads
+    /// using the first handle).
+    pub(crate) free_list: Vec<u32>,
     /// Body size of each freeable type's objects (`u32::MAX`: sizes mixed,
     /// never freed).
     size: [u32; OB_TYPES],
@@ -49,8 +54,9 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            handles: vec![(0, ObType::Thread); MAX_HANDLES],
+            handles: vec![(0, ObType::Thread); INITIAL_HANDLES],
             next: 1,
+            free_list: Vec::new(),
             size: [0; OB_TYPES],
             counted: HashMap::new(),
             owned: HashSet::new(),
@@ -67,12 +73,29 @@ impl State {
         self.owned.clear();
         self.waited.clear();
     }
+
+    /// Reconstructs the LIFO free list when loading an older savestate that did
+    /// not store it: free slots below the highest live slot are pushed in
+    /// descending order so the lowest free slot is popped first.
+    pub(crate) fn rebuild_free_list(&mut self) {
+        self.free_list.clear();
+        let mut top = self.handles.len();
+        while top > 1 && self.handles[top - 1].0 == 0 {
+            top -= 1;
+        }
+        self.next = top.max(1);
+        for i in (1..self.next).rev() {
+            if self.handles[i].0 == 0 {
+                self.free_list.push(i as u32);
+            }
+        }
+    }
 }
 
-/// File and symbolic-link objects, all one size, whose host state goes with
-/// them, and timers.
+/// File, symbolic-link, timer, and I/O completion port objects, all one size,
+/// whose host state goes with them.
 fn freeable(ty: ObType) -> bool {
-    matches!(ty, ObType::File | ObType::Symlink | ObType::Timer)
+    matches!(ty, ObType::File | ObType::Symlink | ObType::Timer | ObType::IoCompletion)
 }
 
 /// Events, semaphores, mutants and threads go as the console's do: with
@@ -121,6 +144,13 @@ impl Kernel {
                 return;
             }
             self.timer_forget(object);
+        } else if ty == ObType::IoCompletion {
+            // A completion port goes with its last handle and the last file
+            // associated with it (The Thing makes one per file opened).
+            if self.object_waited(object) {
+                return;
+            }
+            self.port_gone(object);
         }
         self.gm.kw32(hdr + 8, 0); // a stale lookup of it fails the type check
         self.pool.ob = self.pool.ob.saturating_sub(OB_HEADER + size);
@@ -244,31 +274,41 @@ impl Kernel {
         h + OB_HEADER
     }
 
-    /// A new handle to `object`, or 0. Handles are taken round the table
-    /// from the one after the last given, so a handle just closed isn't the
-    /// next one opened (Test Drive closes an archive's file handle a second
-    /// time as it frees its slots; that number was its loader thread's by
-    /// then).
+    /// A new handle to `object`, or 0. Closed handles are reused LIFO as on
+    /// the console (Worms 3D), and when none are free the table grows in
+    /// 4096-slot chunks up to [`MAX_HANDLES_CAP`].
     pub(crate) fn ob_handle(&mut self, object: u32, ty: ObType) -> u32 {
-        for _ in 1..MAX_HANDLES {
-            let i = if self.ob.next >= MAX_HANDLES { 1 } else { self.ob.next };
-            self.ob.next = i + 1;
-            if self.ob.handles[i].0 == 0 {
-                self.ob.handles[i] = (object, ty);
-                let hdr = object - OB_HEADER;
-                let n = self.gm.r32(hdr + 4).unwrap_or(0);
-                let _ = self.gm.w32(hdr + 4, n + 1); // HandleCount
-                return i as u32 * 4;
+        let i = if let Some(slot) = self.ob.free_list.pop() {
+            slot as usize
+        } else {
+            let mut i = self.ob.next.max(1);
+            while i < self.ob.handles.len() && self.ob.handles[i].0 != 0 {
+                i += 1;
             }
-        }
-        log::error!(target: "kernel", "ob: out of handles");
-        0
+            if i >= self.ob.handles.len() {
+                if self.ob.handles.len() >= MAX_HANDLES_CAP {
+                    log::error!(target: "kernel", "ob: out of handles");
+                    return 0;
+                }
+                let new_len = (self.ob.handles.len() + HANDLE_GROW_STEP).min(MAX_HANDLES_CAP);
+                self.ob.handles.resize(new_len, (0, ObType::Thread));
+                log::debug!(target: "kernel", "ob: the handle table grows to {new_len} slots");
+            }
+            self.ob.next = i + 1;
+            i
+        };
+        self.ob.handles[i] = (object, ty);
+        let hdr = object - OB_HEADER;
+        let n = self.gm.r32(hdr + 4).unwrap_or(0);
+        let _ = self.gm.w32(hdr + 4, n + 1); // HandleCount
+        i as u32 * 4
     }
 
-    /// The object a handle names, and its type.
+    /// The object a handle names, and its type. The low 2 bits are ignored as
+    /// on the console.
     pub(crate) fn ob_lookup(&self, handle: u32) -> Option<(u32, ObType)> {
         let i = (handle / 4) as usize;
-        if handle & 3 != 0 || i == 0 || i >= MAX_HANDLES || self.ob.handles[i].0 == 0 {
+        if i == 0 || i >= self.ob.handles.len() || self.ob.handles[i].0 == 0 {
             return None;
         }
         Some(self.ob.handles[i])
@@ -280,7 +320,9 @@ impl Kernel {
         let hdr = object - OB_HEADER;
         let count = self.gm.r32(hdr + 4).unwrap_or(1).wrapping_sub(1);
         let _ = self.gm.w32(hdr + 4, count);
-        self.ob.handles[(handle / 4) as usize].0 = 0;
+        let slot = (handle / 4) as usize;
+        self.ob.handles[slot].0 = 0;
+        self.ob.free_list.push(slot as u32);
         if count == 0 {
             self.ob_unname(object); // a named object goes from the namespace with its last handle
             if matches!(ty, ObType::File | ObType::Symlink) {
@@ -402,30 +444,37 @@ fn nt_close(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
 }
 
 /// NtDuplicateObject(SourceHandle, TargetHandle, Options): DUPLICATE_CLOSE_SOURCE is 1.
-/// NtCurrentThread (-2) duplicates to a real handle of the running thread.
+/// NtCurrentThread (-2) duplicates to a real handle of the running thread. With
+/// DUPLICATE_CLOSE_SOURCE, the console closes the source first and LIFO reuses
+/// its slot, so the target receives the source's own handle number.
 fn nt_duplicate_object(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    let found = if a[0] == 0xFFFF_FFFE {
+    let is_self = a[0] == 0xFFFF_FFFE && k.current.is_some();
+    let found = if is_self {
         k.current.map(|t| (k.threads[t].ethread, ObType::Thread))
     } else {
         k.ob_lookup(a[0])
     };
-    let Some((obj, ty)) = found else {
-        return Ok(u64::from(STATUS_INVALID_HANDLE));
+    let h = match found {
+        None => 0,
+        Some(_) if (a[2] & 1) != 0 && !is_self => a[0] & !3,
+        Some((obj, ty)) => k.ob_handle(obj, ty),
     };
-    let h = k.ob_handle(obj, ty);
-    if h == 0 {
-        return Ok(u64::from(STATUS_INSUFFICIENT_RESOURCES));
+    if a[1] != 0 {
+        k.gm.w32(a[1], h)?;
     }
-    k.gm.w32(a[1], h)?;
-    if a[2] & 1 != 0 && a[0] != 0xFFFF_FFFE {
-        k.ob_close(a[0]);
-    }
-    Ok(u64::from(STATUS_SUCCESS))
+    Ok(u64::from(if h != 0 {
+        STATUS_SUCCESS
+    } else if found.is_some() {
+        STATUS_INSUFFICIENT_RESOURCES
+    } else {
+        STATUS_INVALID_HANDLE
+    }))
 }
 
 /// ObOpenObjectByName(ObjectAttributes, ObjectType, ParseContext, Handle):
 /// a named event, semaphore or mutant (OpenEvent, OpenSemaphore, OpenMutex;
-/// Chicago Enforcer's loading screen opens its events by name).
+/// Chicago Enforcer's loading screen opens its events by name). Zeros
+/// `*Handle` on failure.
 fn ob_open_object_by_name(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let name = k.ob_attr_name(a[0])?;
     let found = if name.is_empty() { None } else { k.ob_named(&name) };
@@ -435,17 +484,19 @@ fn ob_open_object_by_name(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
             log::debug!(target: "kernel", "ob: open {}: no such object",
                 if name.is_empty() { "(no name)".into() } else { String::from_utf8_lossy(&name) });
         }
+        k.gm.w32(a[3], 0)?;
         return Ok(u64::from(STATUS_OBJECT_NAME_NOT_FOUND));
     };
-    if a[1] != 0 && k.type_va[ty as usize] != a[1] {
-        return Ok(u64::from(STATUS_OBJECT_TYPE_MISMATCH));
-    }
-    let h = k.ob_handle(obj, ty);
-    if h == 0 {
-        return Ok(u64::from(STATUS_INSUFFICIENT_RESOURCES));
-    }
+    let type_ok = a[1] == 0 || k.type_va[ty as usize] == a[1];
+    let h = if type_ok { k.ob_handle(obj, ty) } else { 0 };
     k.gm.w32(a[3], h)?;
-    Ok(u64::from(STATUS_SUCCESS))
+    Ok(u64::from(if h != 0 {
+        STATUS_SUCCESS
+    } else if type_ok {
+        STATUS_INSUFFICIENT_RESOURCES
+    } else {
+        STATUS_OBJECT_TYPE_MISMATCH
+    }))
 }
 
 pub(crate) fn register(k: &mut Kernel) {

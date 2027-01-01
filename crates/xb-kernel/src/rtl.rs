@@ -110,43 +110,51 @@ fn narrow(c: u16) -> u8 {
 
 /// The simple uppercase of the scripts titles write names in: ASCII,
 /// Latin-1, Latin Extended-A, Greek, Cyrillic and the fullwidth forms;
-/// everything else is its own uppercase.
+/// everything else is its own uppercase, matching the console's own table.
 pub(crate) fn upcase(c: u16) -> u16 {
     match c {
         0x61..=0x7A => c - 32,
-        0xB5 => 0x39C,                      // micro sign: Greek capital mu
         0xE0..=0xFE if c != 0xF7 => c - 32, // Latin-1 letters (not the division sign)
         0xFF => 0x178,
-        // Latin Extended-A: case pairs, upper even and lower odd
-        0x100..=0x137 | 0x14A..=0x177 => c & !1,
+        // Latin Extended-A: case pairs, upper even and lower odd (not dotless i)
+        0x100..=0x137 | 0x14A..=0x177 if c != 0x131 => c & !1,
         // upper odd, lower even
         0x139..=0x148 | 0x179..=0x17E => c - u16::from(c & 1 == 0),
-        0x17F => 0x53,           // long s
         0x3C2 => 0x3A3,          // final sigma
         0x3B1..=0x3CB => c - 32, // Greek
         0x430..=0x44F => c - 32, // Cyrillic
-        0x450..=0x45F => c - 80,
+        0x451..=0x45F if c != 0x45D => c - 80,
         0xFF41..=0xFF5A => c - 32, // fullwidth a-z
         _ => c,
     }
 }
 
-/// The simple lowercase of the same scripts as [`upcase`] (Unicode's
-/// mapping; the reference has no downcase).
+/// The simple lowercase of the same scripts as [`upcase`].
 fn downcase(c: u16) -> u16 {
     match c {
         0x41..=0x5A => c + 32,
         0xC0..=0xDE if c != 0xD7 => c + 32, // not the multiplication sign
         0x130 => 0x69,                      // dotted capital I
-        0x100..=0x137 | 0x14A..=0x177 => c | 1,
+        0x100..=0x137 | 0x14A..=0x177 if c != 0x131 => c | 1,
         0x139..=0x148 | 0x179..=0x17E => c + u16::from(c & 1 != 0),
         0x178 => 0xFF,
         0x391..=0x3A1 | 0x3A3..=0x3AB => c + 32,
         0x410..=0x42F => c + 32,
-        0x400..=0x40F => c + 80,
+        0x401..=0x40F if c != 0x40D => c + 80,
         0xFF21..=0xFF3A => c + 32,
         _ => c,
     }
+}
+
+/// Uppercase of a Latin-1 byte (`?` when its uppercase lies outside Latin-1).
+fn rtl_upper(c: u8) -> u8 {
+    let u = upcase(u16::from(c));
+    if u < 0x100 { u as u8 } else { b'?' }
+}
+
+/// Lowercase of a Latin-1 byte.
+fn rtl_lower(c: u8) -> u8 {
+    if c.is_ascii_uppercase() || (matches!(c, 0xC0..=0xDE) && c != 0xD7) { c + 32 } else { c }
 }
 
 /// RtlInitAnsiString(DestinationString, SourceString)
@@ -165,16 +173,12 @@ fn rtl_init_unicode_string(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> K
     Ok(0)
 }
 
-fn ascii_upper(c: u8) -> u8 {
-    c.to_ascii_uppercase()
-}
-
 fn compare(k: &Kernel, s1: u32, s2: u32, nocase: bool) -> KResult<i32> {
     let (d1, d2) = (str_get(k, s1)?, str_get(k, s2)?);
     for i in 0..u32::from(d1.len.min(d2.len)) {
         let (mut c1, mut c2) = (k.gm.r8(d1.buf.wrapping_add(i))?, k.gm.r8(d2.buf.wrapping_add(i))?);
         if nocase {
-            (c1, c2) = (ascii_upper(c1), ascii_upper(c2));
+            (c1, c2) = (rtl_upper(c1), rtl_upper(c2));
         }
         if c1 != c2 {
             return Ok(i32::from(c1) - i32::from(c2));
@@ -277,14 +281,14 @@ fn rtl_move_memory(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u
     Ok(0)
 }
 
-/// RtlLowerChar(Character): ASCII case only
+/// RtlLowerChar(Character): Latin-1 case
 fn rtl_lower_char(_k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    Ok(u64::from((a[0] as u8).to_ascii_lowercase()))
+    Ok(u64::from(rtl_lower(a[0] as u8)))
 }
 
-/// RtlUpperChar(Character): ASCII case only
+/// RtlUpperChar(Character): Latin-1 case
 fn rtl_upper_char(_k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    Ok(u64::from(ascii_upper(a[0] as u8)))
+    Ok(u64::from(rtl_upper(a[0] as u8)))
 }
 
 /// RtlUpcaseUnicodeChar(SourceCharacter) -> WCHAR (Midtown Madness 3, on its
@@ -346,12 +350,11 @@ fn unicode_to_multi_byte(k: &mut Kernel, a: &Args, case: fn(u16) -> u16) -> KRes
 }
 
 /// RtlUpperString(DestinationString, SourceString): as much of it as fits,
-/// ASCII case
+/// Latin-1 case
 fn rtl_upper_string(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let (dst, src) = (str_get(k, a[0])?, str_get(k, a[1])?);
     let n = src.len.min(dst.max);
-    let text: Vec<u8> =
-        k.gm.read_vec(src.buf, u32::from(n))?.into_iter().map(ascii_upper).collect();
+    let text: Vec<u8> = k.gm.read_vec(src.buf, u32::from(n))?.into_iter().map(rtl_upper).collect();
     k.gm.write(dst.buf, &text)?;
     k.gm.w16(a[0], n)?;
     Ok(0)
@@ -1187,11 +1190,14 @@ mod tests {
     }
 
     #[test]
-    fn the_character_exports_fold_ascii_and_the_unicode_ones_the_c_table() {
+    fn the_character_exports_fold_latin1_and_the_unicode_ones_the_xbox_table() {
         let mut t = slow();
         assert_eq!(t.call32("RtlUpperChar", &[u32::from(b'q')]), u32::from(b'Q'));
-        assert_eq!(t.call32("RtlUpperChar", &[0xE9]), 0xE9);
+        assert_eq!(t.call32("RtlUpperChar", &[0xE9]), 0xC9);
+        assert_eq!(t.call32("RtlUpperChar", &[0xFF]), u32::from(b'?'));
         assert_eq!(t.call32("RtlLowerChar", &[0x100 | u32::from(b'Q')]), u32::from(b'q'));
+        assert_eq!(t.call32("RtlLowerChar", &[0xC9]), 0xE9);
+        assert_eq!(t.call32("RtlLowerChar", &[0xD7]), 0xD7);
         assert_eq!(t.call32("RtlLowerChar", &[u32::from(b'[')]), u32::from(b'['));
         assert_eq!(t.call32("RtlUpcaseUnicodeChar", &[0xE9]), 0xC9);
         assert_eq!(t.call32("RtlUpcaseUnicodeChar", &[0x44F]), 0x42F);
@@ -1201,13 +1207,10 @@ mod tests {
 
     #[test]
     fn the_case_tables_agree_with_unicode_and_with_each_other() {
-        // where the reference's table differs from Unicode's simple uppercase:
-        // the dotless i, which it pairs with the dotted capital
-        let c_only = [0x131u16];
         for c in 0..=0xFFFFu16 {
             let ch = char::from_u32(u32::from(c));
             let (up, down) = (upcase(c), downcase(c));
-            if up != c && !c_only.contains(&c) {
+            if up != c {
                 let mut u = ch.unwrap().to_uppercase();
                 assert_eq!((u.next(), u.next()), (char::from_u32(u32::from(up)), None), "{c:04x}");
             }
@@ -1220,6 +1223,15 @@ mod tests {
                 assert_eq!(upcase(down), if c == 0x130 { 0x49 } else { c }, "{c:04x}");
             }
         }
+        assert_eq!(upcase(0xB5), 0xB5);
+        assert_eq!(upcase(0x131), 0x131);
+        assert_eq!(upcase(0x17F), 0x17F);
+        assert_eq!(upcase(0x450), 0x450);
+        assert_eq!(upcase(0x45D), 0x45D);
+        assert_eq!(rtl_upper(0xE9), 0xC9);
+        assert_eq!(rtl_upper(0xFF), b'?');
+        assert_eq!(rtl_lower(0xC9), 0xE9);
+        assert_eq!(rtl_lower(0xD7), 0xD7);
     }
 
     #[test]

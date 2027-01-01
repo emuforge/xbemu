@@ -14,7 +14,7 @@ use xb_devices::{
     ACI_BASE, ACI_SIZE, Aci, NIC_BASE, NIC_SIZE, Nic, OHCI_BASE, OHCI_SIZE, Ohci, Ports,
 };
 use xb_gpu::{NV2A_MMIO_BASE, NV2A_MMIO_SIZE};
-use xb_kernel::{DisplayMode, Platform};
+use xb_kernel::{DisplayMode, Platform, SELFMAP_SIZE, SELFMAP_VA, selfmap_read};
 use xb_types::PAGE_SIZE;
 
 use crate::machine::Shared;
@@ -44,11 +44,12 @@ pub(crate) struct Devices {
     /// Pages of the catch-all register file that were written.
     misc: HashMap<u32, Box<[u8; PAGE_SIZE as usize]>>,
     logged: u32,
+    selfmap_logged: u32,
 }
 
 impl Devices {
     pub(crate) fn new(ohci: Ohci, aci: Aci, nic: Nic, ports: Ports) -> Self {
-        Self { ohci, aci, nic, ports, misc: HashMap::new(), logged: 0 }
+        Self { ohci, aci, nic, ports, misc: HashMap::new(), logged: 0, selfmap_logged: 0 }
     }
 
     fn misc_read(&self, off: u32, size: u8) -> u32 {
@@ -74,6 +75,7 @@ impl Devices {
 /// Which device a physical address belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Window {
+    PageTables,
     Nv2a,
     Apu,
     Aci,
@@ -86,7 +88,8 @@ impl Window {
     /// The window holding `pa` and its base and size, in the reference's
     /// registration order (the catch-all last).
     fn at(pa: u32) -> Option<(Self, u32, u32)> {
-        const WINDOWS: [(Window, u32, u32); 6] = [
+        const WINDOWS: [(Window, u32, u32); 7] = [
+            (Window::PageTables, SELFMAP_VA, SELFMAP_SIZE),
             (Window::Nv2a, NV2A_MMIO_BASE, NV2A_MMIO_SIZE),
             (Window::Apu, xb_apu::MMIO_BASE, xb_apu::MMIO_LEN),
             (Window::Ohci, OHCI_BASE, OHCI_SIZE),
@@ -99,6 +102,7 @@ impl Window {
 
     fn name(self) -> &'static str {
         match self {
+            Self::PageTables => "page tables",
             Self::Nv2a => "nv2a",
             Self::Apu => "apu",
             Self::Aci => "aci",
@@ -162,6 +166,9 @@ impl MachineBus {
 
     fn read_in(&self, dev: &mut Devices, w: Window, off: u32, size: u8) -> u32 {
         match w {
+            Window::PageTables => selfmap_read(self.shared.ram.size(), off, size, |p| {
+                self.shared.cpu.table.ram_page(p)
+            }),
             Window::Nv2a => self.shared.gpu.mmio_read(off, size),
             Window::Apu => self.apu.mmio_read(off, size),
             Window::Aci => dev.aci.mmio_read(off, size),
@@ -173,6 +180,22 @@ impl MachineBus {
 
     fn write_in(&self, dev: &mut Devices, w: Window, off: u32, size: u8, value: u32) {
         match w {
+            Window::PageTables => {
+                let now = selfmap_read(self.shared.ram.size(), off, size, |p| {
+                    self.shared.cpu.table.ram_page(p)
+                });
+                let mask = if size >= 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+                if ((now ^ value) & mask) != 0 && dev.selfmap_logged < 4 {
+                    dev.selfmap_logged += 1;
+                    log::debug!(
+                        target: "core",
+                        "paging: a store of {:x} to the page tables' self-map at {:08x} (it reads {:x}): left as it was",
+                        value & mask,
+                        SELFMAP_VA + off,
+                        now
+                    );
+                }
+            }
             Window::Nv2a => self.shared.gpu.mmio_write(off, size, value),
             // `Bus::mmio_write` cannot ask for the store to be executed
             // again, so a busy voice is waited for (`Apu::try_mmio_write`
@@ -389,6 +412,10 @@ impl Platform for MachinePlatform {
 
     fn ram_freed(&mut self, pa: u32, len: u32) {
         self.shared.gpu.mem_events().freed(pa, len);
+    }
+
+    fn usb_release_boot_hold(&mut self) {
+        self.dev.borrow_mut().ohci.release_boot_hold();
     }
 }
 

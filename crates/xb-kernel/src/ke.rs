@@ -58,6 +58,9 @@ const BOOT_FILETIME: u64 = 0x01C0_739B_EB8F_8000;
 /// (and I/O completion's).
 pub(crate) const SIGNAL_INCREMENT: i32 = 1;
 
+/// The clock's tick in 100 ns units (1 ms, `KeTimeIncrement`).
+const TICK_100NS: u64 = 10_000;
+
 const PORT_PACKETS: usize = 512;
 
 #[derive(Clone, Copy, Default)]
@@ -69,7 +72,7 @@ struct PortPacket {
 }
 
 #[derive(Default)]
-struct Port {
+pub(crate) struct Port {
     obj: u32,
     packets: std::collections::VecDeque<PortPacket>,
 }
@@ -87,9 +90,10 @@ pub(crate) struct State {
     times_t: u64,
     /// Earliest wait timeout of a waiting thread.
     pub wait_due: Option<u64>,
-    ports: Vec<Port>,
+    pub(crate) ports: Vec<Port>,
     port_warned: u32,
     sem_told: bool,
+    cs_underflow_logged: u32,
 }
 
 impl Kernel {
@@ -127,6 +131,34 @@ impl Kernel {
     /// Now as NT's interrupt time (100 ns since boot).
     pub(crate) fn interrupt_time(&self) -> u64 {
         self.since_boot_100ns()
+    }
+
+    /// When an NT time (negative: relative from now; non-negative: absolute
+    /// system time) falls, in `KeInterruptTime` 100 ns units. Relative times
+    /// count from the last 1 ms tick boundary shown to the title.
+    pub(crate) fn ke_due(&self, nt: i64) -> u64 {
+        if nt >= 0 {
+            return (nt as u64).wrapping_sub(BOOT_FILETIME).wrapping_sub(self.ke.time_offset);
+        }
+        let mut now = self.since_boot_100ns();
+        if self.ke.times_t <= now && now - self.ke.times_t < 2 * TICK_100NS {
+            now = self.ke.times_t;
+        }
+        (now - now % TICK_100NS).saturating_add(nt.unsigned_abs())
+    }
+
+    /// Guest time in nanoseconds when a wait or timer with `due_100ns`
+    /// expires: at the end of the 1 ms tick containing `due_100ns`, matching
+    /// the console's 1 ms clock interrupt.
+    pub(crate) fn due_ns(&self, due_100ns: u64) -> u64 {
+        const FAR: u64 = u64::MAX / 400;
+        let clamped = due_100ns.min(FAR);
+        self.ke.boot_ns.saturating_add((clamped / TICK_100NS + 1) * TICK_100NS * 100)
+    }
+
+    /// The 1 ms tick boundary strictly after `now_ns`.
+    pub(crate) fn next_tick_ns(&self, now_ns: u64) -> u64 {
+        self.due_ns(now_ns.saturating_sub(self.ke.boot_ns) / 100)
     }
 
     fn wr_ksystem_time(&self, va: u32, t: u64) {
@@ -254,29 +286,29 @@ impl Kernel {
     }
 
     /// NT's KiUnwaitThread: a thread below the real-time range a signal woke
-    /// runs at its priority + the increment (up to 15), unless that is no
-    /// more than it has. Without it a thread woken at the priority of one
-    /// spinning waited out the spinner's quantum: Nightfire's main loop
-    /// polls a counter its worker advances, and the worker ran 20 ms late
-    /// every few frames.
-    pub(crate) fn boost(&mut self, ti: usize, inc: i32) {
+    /// runs at its priority + the increment (up to 15), unless that is below
+    /// its current boost. Returns whether a boost was applied or refreshed.
+    pub(crate) fn boost(&mut self, ti: usize, inc: i32) -> bool {
         let t = &mut self.threads[ti];
         if inc <= 0 || t.no_boost || t.priority >= 16 {
-            return;
+            return false;
         }
         let b = (t.priority + inc).min(15) - t.priority;
-        if b > t.boost {
-            t.boost = b;
+        if b < t.boost {
+            return false;
         }
+        t.boost = b;
+        t.boost_ns = 0;
+        true
     }
 
     /// Ends the waits that are satisfied (`inc`: the signal's increment, 0
-    /// for a timer's or none) or timed out; the earliest timeout left. A
-    /// suspended thread's wait is left as it is until it is resumed: on NT
-    /// its suspend APC took it out of the wait, and the signal goes to
-    /// another waiter or stays (AMF Bowling 2004 suspends its cache copier
-    /// while it waits on the game's file lock).
-    pub(crate) fn check_waits(&mut self, inc: i32) -> Option<u64> {
+    /// for a timer's or none) or, when `timeouts` is true, timed out; returns
+    /// the earliest timeout left. A suspended thread's wait is left as it is
+    /// until it is resumed: on NT its suspend APC took it out of the wait, and
+    /// the signal goes to another waiter or stays (AMF Bowling 2004 suspends
+    /// its cache copier while it waits on the game's file lock).
+    pub(crate) fn check_waits(&mut self, inc: i32, timeouts: bool) -> Option<u64> {
         let now = self.now();
         let mut earliest: Option<u64> = None;
         for i in 0..self.threads_hi {
@@ -290,7 +322,9 @@ impl Kernel {
                 let t = &mut self.threads[i];
                 t.ctx.regs.gpr[reg::EAX] = idx as u32;
                 t.state = ThreadState::Ready;
-                self.boost(i, inc);
+                if !self.boost(i, inc) {
+                    self.boost_spend(i, crate::ps::WAIT_COST_NS);
+                }
             } else if let Some(seq) = self.threads[i].wait.hold {
                 // A frame-latency hold: until a flip, or its deadline; the
                 // thread was between two instructions, its registers stay.
@@ -304,12 +338,13 @@ impl Kernel {
                     earliest = Some(earliest.map_or(d, |e| e.min(d)));
                 }
             } else if let Some(d) = self.threads[i].wait.deadline {
-                if now >= d {
+                if timeouts && now >= d {
                     // A delay ends successfully; a wait times out.
                     let t = &mut self.threads[i];
                     t.ctx.regs.gpr[reg::EAX] =
                         if t.wait.objects.is_empty() { STATUS_SUCCESS } else { STATUS_TIMEOUT };
                     t.state = ThreadState::Ready;
+                    self.boost_spend(i, crate::ps::WAIT_COST_NS);
                 } else {
                     earliest = Some(earliest.map_or(d, |e| e.min(d)));
                 }
@@ -319,10 +354,20 @@ impl Kernel {
         earliest
     }
 
+    /// Checks waits with timeout deferral while ISRs/DPCs or high IRQL are
+    /// active ([`Kernel::intr_first`]).
+    pub(crate) fn check_waits_due(&mut self) -> Option<u64> {
+        let timeouts = !self.intr_first(self.runs_waits);
+        if timeouts {
+            self.runs_waits = self.runs;
+        }
+        self.check_waits(0, timeouts)
+    }
+
     /// After something was signaled (`inc`: its priority increment): wake
     /// waiters, and let a higher-priority thread that became ready run first.
     fn signaled(&mut self, inc: i32) {
-        self.check_waits(inc);
+        self.check_waits(inc, false);
         if let Some(cur) = self.current {
             let cp = self.threads[cur].prio();
             if self.threads[..self.threads_hi]
@@ -374,8 +419,10 @@ impl Kernel {
 
     /// Waits on objects with an NT timeout (PLARGE_INTEGER in 100 ns: NULL
     /// forever, negative relative, positive absolute system time, zero a
-    /// poll). An alertable wait runs the thread's queued APCs instead and
-    /// returns STATUS_USER_APC (apc.rs).
+    /// poll). An alertable wait that cannot be satisfied at once runs the
+    /// thread's queued APCs instead and returns STATUS_USER_APC (WrestleMania
+    /// 21 polls its cache file alertably after ReadFileEx with no completion
+    /// routine).
     pub(crate) fn wait(
         &mut self,
         objs: &[u32],
@@ -385,6 +432,13 @@ impl Kernel {
         alertable: bool,
     ) -> KResult<u32> {
         let Some(ti) = self.current else { return Ok(STATUS_SUCCESS) };
+        let mut w =
+            Wait { objects: objs.to_vec(), wait_all, deadline: None, cs, alertable, hold: None };
+        let ethread = self.threads[ti].ethread;
+        if let Some(idx) = self.satisfied(ethread, &w) {
+            self.take(ti, &w, idx);
+            return Ok(idx as u32);
+        }
         if alertable && self.apc_pending(ti) {
             let esp = self.esp();
             let ret = self.gm.r32(esp)?;
@@ -392,13 +446,6 @@ impl Kernel {
                 self.redirected = true;
                 return Ok(0);
             }
-        }
-        let mut w =
-            Wait { objects: objs.to_vec(), wait_all, deadline: None, cs, alertable, hold: None };
-        let ethread = self.threads[ti].ethread;
-        if let Some(idx) = self.satisfied(ethread, &w) {
-            self.take(ti, &w, idx);
-            return Ok(idx as u32);
         }
         let count = objs.len();
         let to = if timeout_va != 0 { self.gm.r64(timeout_va)? as i64 } else { 0 };
@@ -420,7 +467,7 @@ impl Kernel {
                 }
                 return Ok(if count != 0 { STATUS_TIMEOUT } else { STATUS_SUCCESS });
             }
-            let deadline = self.now().saturating_add((rel_100ns as u64).saturating_mul(100));
+            let deadline = self.due_ns(self.ke_due(to));
             w.deadline = Some(deadline);
             if self.ke.wait_due.is_none_or(|d| deadline < d) {
                 self.ke.wait_due = Some(deadline);
@@ -600,6 +647,13 @@ impl Kernel {
             _ => 0,
         }
     }
+
+    /// Removes the host queue for a freed I/O completion port object.
+    pub(crate) fn port_gone(&mut self, obj: u32) {
+        if let Some(i) = self.ke.ports.iter().position(|p| p.obj == obj) {
+            self.ke.ports.swap_remove(i);
+        }
+    }
 }
 
 fn ok(v: u32) -> KResult<u64> {
@@ -648,6 +702,9 @@ fn nt_create_event(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u
         k.ob_name(ev, ObType::Event, &name);
     }
     let h = k.ob_handle(ev, ObType::Event);
+    if h == 0 {
+        return ok(STATUS_INSUFFICIENT_RESOURCES);
+    }
     k.gm.w32(a[0], h)?;
     ok(STATUS_SUCCESS)
 }
@@ -727,6 +784,9 @@ fn nt_create_semaphore(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResu
         k.ob_name(sem, ObType::Semaphore, &name);
     }
     let h = k.ob_handle(sem, ObType::Semaphore);
+    if h == 0 {
+        return ok(STATUS_INSUFFICIENT_RESOURCES);
+    }
     k.gm.w32(a[0], h)?;
     ok(STATUS_SUCCESS)
 }
@@ -772,6 +832,9 @@ fn nt_create_mutant(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<
         k.ob_name(m, ObType::Mutant, &name);
     }
     let h = k.ob_handle(m, ObType::Mutant);
+    if h == 0 {
+        return ok(STATUS_INSUFFICIENT_RESOURCES);
+    }
     k.gm.w32(a[0], h)?;
     ok(STATUS_SUCCESS)
 }
@@ -794,9 +857,6 @@ fn nt_release_mutant(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult
 /// the packets queued, the packets themselves on the host. The Thing creates
 /// one as it boots.
 fn nt_create_io_completion(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
-    if k.ke.ports.len() == 64 {
-        return ok(STATUS_INSUFFICIENT_RESOURCES);
-    }
     let obj = k.ob_create(ObType::IoCompletion, 0x28);
     if obj == 0 {
         return ok(STATUS_INSUFFICIENT_RESOURCES);
@@ -804,6 +864,9 @@ fn nt_create_io_completion(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> K
     k.init_header(obj, OBJ_QUEUE, 10, 0)?;
     k.ke.ports.push(Port { obj, packets: std::collections::VecDeque::new() });
     let h = k.ob_handle(obj, ObType::IoCompletion);
+    if h == 0 {
+        return ok(STATUS_INSUFFICIENT_RESOURCES);
+    }
     k.gm.w32(a[0], h)?;
     ok(STATUS_SUCCESS)
 }
@@ -1023,10 +1086,20 @@ fn rtl_enter_critical_section(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -
     Ok(0)
 }
 
-/// RtlLeaveCriticalSection(CriticalSection)
+/// RtlLeaveCriticalSection(CriticalSection): leaving a section nobody owns
+/// leaves LockCount at -1 rather than underflowing to -2 (FIFA Soccer 2005 /
+/// FIFA 06 leave a shared section twice between main and loading threads).
 fn rtl_leave_critical_section(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64> {
     let cs = a[0];
     let rec = k.gm.r32(cs + CS_RECURSION)?.wrapping_sub(1);
+    if (rec as i32) < 0 {
+        if k.ke.cs_underflow_logged < 8 {
+            k.ke.cs_underflow_logged += 1;
+            log::debug!(target: "kernel", "ke: a critical section nobody is in ({cs:08x}) left by {:08x}: it stays free",
+                current_ethread(k));
+        }
+        return Ok(0);
+    }
     let lock = (k.gm.r32(cs + CS_LOCK_COUNT)? as i32).wrapping_sub(1);
     k.gm.w32(cs + CS_RECURSION, rec)?;
     k.gm.w32(cs + CS_LOCK_COUNT, lock as u32)?;
@@ -1157,8 +1230,11 @@ fn kf_lower_irql(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KResult<u64
     // (Halo's push-buffer wait: its vblank DPC never ran, the flip stalled).
     let now = a[0] as u8;
     k.set_irql(now);
-    if now < 2 && k.dpc_pending() {
-        k.resched = true; // DPCs queued while the IRQL was raised run now
+    if now < 2 {
+        if k.dpc_waiting() {
+            k.resched = true; // DPCs queued or timers run out while IRQL was raised
+        }
+        k.dpc_sync();
     }
     Ok(0)
 }
@@ -1301,6 +1377,7 @@ fn ke_set_base_priority_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) 
     };
     t.priority = p.clamp(1, 15);
     t.boost = 0;
+    t.boost_ns = 0;
     k.resched = true;
     ok(old as u32)
 }
@@ -1317,6 +1394,7 @@ fn ke_set_priority_thread(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) -> KR
     let old = t.priority;
     t.priority = a[1] as i32;
     t.boost = 0;
+    t.boost_ns = 0;
     k.resched = true;
     ok(old as u32)
 }

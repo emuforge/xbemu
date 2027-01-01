@@ -152,6 +152,14 @@ const EEPROM_KEYS: [[[u32; 5]; 2]; 4] = [
     ],
 ];
 
+/// The certificate key of the retail BIOS, by its HMAC-SHA1 midstates: the
+/// same on every retail console (used to derive `XboxLANKey` from the XBE
+/// certificate's LAN key).
+const CERT_KEY: [[u32; 5]; 2] = [
+    [0x432B_4992, 0x3BAB_3F8D, 0x45A3_01C7, 0x256B_055B, 0xAB7B_AF97],
+    [0xF380_693E, 0x98ED_4F6E, 0x739B_79F9, 0x4A5F_FC10, 0xC443_D3B3],
+];
+
 /// The HD key every console had before they got identities of their own:
 /// the saves locked to the console use it.
 const LEGACY_HD_KEY: [u8; 16] = *b"0000000001\x00\x50\xF2\x00\x00\x01";
@@ -177,6 +185,10 @@ pub(crate) struct State {
     av_saved_logged: u32,
     /// TV encoder options logged (a bit each).
     av_option_logged: u32,
+    /// Presentation flags captured from the stack during D3D device creation
+    /// or reset (`MmClaimGpuInstanceMemory` / tile-aligned surface allocation)
+    /// before the next `AvSetDisplayMode`. Transient.
+    pub(crate) device_flags: Option<u32>,
     /// The last AV mode word a title set (0: none yet).
     pub av_mode: u32,
     smc_version_idx: u32,
@@ -197,6 +209,7 @@ impl Default for State {
             av_saved: 0,
             av_saved_logged: 0,
             av_option_logged: 0,
+            device_flags: None,
             av_mode: 0,
             smc_version_idx: 0,
             fsc_pages: 16,
@@ -232,7 +245,11 @@ impl Kernel {
         }
         if size + POOL_HDR > PAGE_SIZE {
             let len = align_up(size + POOL_HDR, PAGE_SIZE);
-            if let Some(pa) = self.gm.alloc_block(len) {
+            let mut pa = self.gm.alloc_block(len);
+            if pa.is_none() && self.mm_make_room(len) {
+                pa = self.gm.alloc_block(len);
+            }
+            if let Some(pa) = pa {
                 let p = CONTIG_WINDOW | pa;
                 self.gm.kfill(p, 0, len);
                 self.gm.kw32(p, size);
@@ -311,10 +328,15 @@ fn sha1_resumed(h: &[u32; 5], data: &[u8]) -> [u8; 20] {
     s.finalize()
 }
 
+/// HMAC-SHA1 under a key known by its inner and outer SHA-1 midstates.
+fn mid_hmac(mid: &[[u32; 5]; 2], data: &[u8]) -> [u8; 20] {
+    let inner = sha1_resumed(&mid[0], data);
+    sha1_resumed(&mid[1], &inner)
+}
+
 /// HMAC-SHA1 under the EEPROM key `key` (by its midstates).
 fn sec_hmac(key: usize, data: &[u8]) -> [u8; 20] {
-    let inner = sha1_resumed(&EEPROM_KEYS[key][0], data);
-    sha1_resumed(&EEPROM_KEYS[key][1], &inner)
+    mid_hmac(&EEPROM_KEYS[key], data)
 }
 
 /// Bytes at random, for a new console's identity: the standard library's
@@ -351,6 +373,18 @@ fn title_pal50(title_id: u32) -> bool {
 /// is zoomed in, with nothing gained at the sides.
 fn title_no_widescreen(title_id: u32) -> bool {
     title_id == 0x5655_0041 // Crash Tag Team Racing
+}
+
+/// Multi-region NA+EU titles that pick German or Italian by the PAL video
+/// standard rather than the game region; both take PAL-60 so they still run at
+/// 60 Hz when PAL-60 is enabled.
+fn title_pal_language(title_id: u32, lang: u32) -> bool {
+    matches!(lang, 3 | 6)
+        && matches!(
+            title_id,
+            0x5553_0019 // Splinter Cell: Pandora Tomorrow
+                | 0x5553_003B // Prince of Persia: Warrior Within
+        )
 }
 
 /// The video standard of a console the running title is for (the EEPROM's
@@ -529,12 +563,34 @@ impl Kernel {
         }
         self.ex.eeprom_disk = self.ex.eeprom;
         // The regions follow the running title (a library mixes NTSC and PAL
-        // discs); the rest stays as stored. A title always sees the same
-        // image.
+        // discs); the rest stays as stored. A disc for several regions plays
+        // with the region of the market its language is from, keeping NTSC-M
+        // video except for titles that require the PAL video standard for DE/IT.
+        let lang = if language != 0 { language } else { rd32(&self.ex.eeprom, 0x90) };
+        let mut video_stays = false;
+        if self.title.game_region == 1
+            && self.title.game_regions & 2 != 0
+            && matches!(lang, 2 | 7 | 8)
+        {
+            self.title.game_region = 2;
+            video_stays = true;
+            log::debug!(target: "kernel", "ex: a disc for several regions, the language {lang}'s: Japan");
+        } else if self.title.game_region == 1
+            && self.title.game_regions & 4 != 0
+            && (matches!(lang, 3..=6) || lang == 9)
+        {
+            self.title.game_region = 4;
+            video_stays = !title_pal_language(self.title.title_id, lang);
+            log::debug!(target: "kernel", "ex: a disc for several regions, the language {lang}'s: Europe");
+        }
         let region = self.title.game_region;
-        let pal = region == 4;
+        let pal = region == 4 && !video_stays;
         self.ex.set_region(if region != 0 { region } else { 1 });
-        wr32(&mut self.ex.eeprom, 0x58, video_standard(region));
+        wr32(
+            &mut self.ex.eeprom,
+            0x58,
+            if video_stays { 0x0040_0100 } else { video_standard(region) },
+        );
         wr32(&mut self.ex.eeprom, 0xBC, if pal { 2 } else { 1 });
         // So do the video settings: the configuration's (widescreen,
         // 480p...). PAL titles at 60 Hz as a PAL console with PAL-60 on runs
@@ -563,24 +619,6 @@ impl Kernel {
         // what an EEPROM kept: one left at surround or mono by another
         // console played that way without a word in the settings.
         wr32(&mut self.ex.eeprom, 0x98, if cfg.surround { 0x0001_0002 } else { 0 });
-        // The language stays the console's whatever the disc's folders are
-        // called, as in the reference: a title whose disc lacks it finds
-        // that out from its own files, as on the console (Dino Crisis 3's
-        // European disc names its folders en, fr, ge, it, sp).
-        // A disc for North America and Japan both plays as a Japanese
-        // console's when the language is Japanese, Korean or Chinese (a
-        // console of those markets): Capcom Fighting Evolution's World disc
-        // reads the region, not the language, and is Capcom Fighting Jam on
-        // a Japanese console. Both regions NTSC, so the video stays.
-        let lang_now = rd32(&self.ex.eeprom, 0x90);
-        if self.title.game_region == 1
-            && self.title.game_regions & 2 != 0
-            && matches!(lang_now, 2 | 7 | 8)
-        {
-            self.title.game_region = 2;
-            self.ex.set_region(2);
-            log::debug!(target: "kernel", "ex: a disc for several regions, the language {lang_now}'s: Japan");
-        }
         // And the time zone: the one the EEPROM keeps, with its daylight
         // saving rules, as the console keeps the dashboard's. None kept (a
         // new EEPROM's zeros), or one given for the run: that offset from
@@ -636,6 +674,15 @@ fn ex_query_non_volatile_setting(k: &mut Kernel, _p: &mut dyn Platform, a: &Args
         k.gm.write(a[2], &k.ex.sec[0x2C..0x30])?;
     } else {
         k.gm.write(a[2], &k.ex.eeprom[offset..offset + size])?;
+    }
+    // A PAL console (factory AV region PAL-I, 0x300) has no HDTV modes in
+    // ExQueryNonVolatileSetting(0x08): Splinter Cell Bonus Disc (PAL) reads
+    // this directly and reboots in a loop if 480p is exposed. TV encoder
+    // capabilities keep the bits for 720p patches.
+    if index == 0x08 && (rd32(&k.ex.eeprom, 0x58) & 0x0F00) == 0x0300 {
+        let masked =
+            rd32(&k.ex.eeprom, 0x94) & !(video::HD_480P | video::HD_720P | video::HD_1080I);
+        k.gm.w32(a[2], masked)?;
     }
     Ok(u64::from(STATUS_SUCCESS))
 }
@@ -1077,32 +1124,60 @@ fn av_send_tv_encoder_option(k: &mut Kernel, _p: &mut dyn Platform, a: &Args) ->
     Ok(0)
 }
 
-/// Whether the 0x30 bytes at `p` have the shape of D3DPRESENT_PARAMETERS: a
-/// display mode's size, a back buffer count of 0 - 3, Windowed and
-/// EnableAutoDepthStencil 0 or 1, a format, no flag but D3D's own (0x3F1), a
-/// refresh of 0, 50 or 60.
-fn present_params(p: &[u8]) -> bool {
+/// How closely a 0x34-byte slice resembles `D3DPRESENT_PARAMETERS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PresentLook {
+    No,
+    Like,
+    Sure,
+}
+
+/// Checks whether the 0x34 bytes at `p` have the shape of
+/// `D3DPRESENT_PARAMETERS`: a display mode's size, format, back buffer count
+/// 0..=3, `Windowed` and `EnableAutoDepthStencil` 0 or 1, valid flags
+/// (`0x3F1`), and refresh 0, 50 or 60. `Sure` additionally checks window
+/// handle == 0, fullscreen, valid multisample type, swap effect or depth
+/// format, and presentation interval (`< 0x100`).
+fn present_look(p: &[u8]) -> PresentLook {
     let (w, h, fmt, count) = (rd32(p, 0), rd32(p, 4), rd32(p, 8), rd32(p, 12));
     let (windowed, autods, flags, hz) = (rd32(p, 28), rd32(p, 32), rd32(p, 40), rd32(p, 44));
-    matches!(w, 640 | 720 | 1280 | 1920)
-        && matches!(h, 480 | 576 | 720 | 1080)
-        && fmt != 0
-        && fmt < 0x80
-        && count <= 3
-        && windowed <= 1
-        && autods <= 1
-        && flags & !0x3F1 == 0
-        && matches!(hz, 0 | 50 | 60)
+    if !matches!(w, 640 | 720 | 1280 | 1920)
+        || !matches!(h, 480 | 576 | 720 | 1080)
+        || fmt == 0
+        || fmt >= 0x80
+        || count > 3
+        || windowed > 1
+        || autods > 1
+        || flags & !0x3F1 != 0
+        || !matches!(hz, 0 | 50 | 60)
+    {
+        return PresentLook::No;
+    }
+    let (ms, swap, window, ds) = (rd32(p, 16), rd32(p, 20), rd32(p, 24), rd32(p, 36));
+    let interval = rd32(p, 48) & 0x7FFF_FFFF;
+    let ty = ms & 0xFFFF;
+    let sampled = ty == 0 || ((ty & 0xCCCC) == 0 && (ty & 0x0F) != 0 && (ty & 0xF0) != 0);
+    let depth = autods != 0 && (0x2A..=0x31).contains(&ds);
+    let sure = window == 0
+        && windowed == 0
+        && ms < 0x0010_0000
+        && sampled
+        && swap <= 3
+        && (swap != 0 || depth)
+        && (depth || autods == 0)
+        && interval < 0x100;
+    if sure { PresentLook::Sure } else { PresentLook::Like }
 }
 
 impl Kernel {
-    /// The presentation flags on the frames above the call (their first 4
-    /// KiB: the structure, or a pointer to it), as D3D sets the mode from a
-    /// title's CreateDevice or Reset with the parameters a local (XIII:
-    /// 0x101).
-    fn stack_present_flags(&self) -> Option<u32> {
+    /// Presentation flags on the frames above the call (their first 4 KiB:
+    /// the structure or a pointer to it), as D3D makes a device or sets a mode
+    /// from a title's `CreateDevice` or `Reset` with local parameters.
+    fn stack_present_flags(&self) -> (PresentLook, u32) {
         let esp = self.esp();
-        let mut buf = [0u8; 0x30];
+        let mut buf = [0u8; 0x34];
+        let mut best = PresentLook::No;
+        let mut flags = 0;
         for i in 0..1024u32 {
             let s = esp.wrapping_add(4 * i);
             let Ok(v) = self.gm.r32(s) else { break };
@@ -1111,55 +1186,46 @@ impl Kernel {
                     continue;
                 }
                 let Some(pa) = self.gm.phys_of(at) else { continue };
-                if self.gm.phys_of(at.wrapping_add(0x30)) == pa.checked_add(0x30)
+                if self.gm.phys_of(at.wrapping_add(0x34)) == pa.checked_add(0x34)
                     && self.gm.ram().read(pa, &mut buf)
-                    && present_params(&buf)
                 {
-                    return Some(rd32(&buf, 40));
+                    let look = present_look(&buf);
+                    if look > best {
+                        best = look;
+                        flags = rd32(&buf, 40);
+                        if best == PresentLook::Sure {
+                            return (best, flags);
+                        }
+                    }
                 }
             }
         }
-        None
+        (best, flags)
     }
 
-    /// The title's own shape, 16:9 or 4:3, to the machine:
-    /// D3DPRESENT_PARAMETERS.Flags' D3DPRESENTFLAG_WIDESCREEN (0x10), which a
-    /// title that draws anamorphic 16:9 sets. The AV mode tells it only on a
-    /// standard-definition output (its WSS flag); a 480p or HD mode is the
-    /// same for both shapes, and D3D sets the mode from no frame that still
-    /// holds the parameters. A title keeps them for its Reset (a global in its
-    /// data, or on its heap): the structure is found in RAM by its shape. Of
-    /// several, the one whose PROGRESSIVE and 10X11PIXELASPECTRATIO flags fit
-    /// the AV mode (0: none). Hitman Blood Money at 480p (0x150: widescreen,
-    /// progressive, 10x11), Hitman 2 on a standard-definition output (0x130,
-    /// the mode's WSS set), Vice City (0x20, no WSS). `stack`: called from
-    /// AvSetDisplayMode, whose callers' frames are looked at first.
-    pub(crate) fn av_title_scan(&mut self, p: &mut dyn Platform, stack: bool) {
-        if let Some(sf) = stack.then(|| self.stack_present_flags()).flatten() {
-            let wide = sf & 0x10 != 0;
-            p.set_title_widescreen(wide);
-            log::debug!(target: "kernel", "av: the title's presentation flags {sf:08x} (its call): {}",
-                if wide { "16:9" } else { "4:3" });
-            return;
-        }
+    fn ram_present_flags(&self, m: u32) -> (PresentLook, u32) {
         const CHUNK: u32 = 1 << 20;
-        let m = self.ex.av_mode;
         let reg = (m >> 16) & 0xFF;
         let (hd, fpar) = (m & 0x8000_0000 != 0, (0x0F..=0x12).contains(&reg));
         let ram = self.gm.ram();
         let ram_size = ram.size();
-        let mut best: Option<u32> = None;
+        let mut best = PresentLook::No;
         let mut best_score = -1i32;
-        let mut buf = vec![0u8; (CHUNK + 0x30) as usize];
+        let mut best_flags = 0u32;
+        let mut buf = vec![0u8; (CHUNK + 0x34) as usize];
         let mut base = 0u32;
         while base < ram_size {
-            let n = (ram_size - base).min(CHUNK + 0x30) as usize;
+            let n = (ram_size - base).min(CHUNK + 0x34) as usize;
             if ram.read(base, &mut buf[..n]) {
                 let mut off = 0usize;
                 while off < CHUNK as usize && off + 0x34 <= n {
-                    let at = &buf[off..off + 0x30];
+                    let at = &buf[off..off + 0x34];
                     off += 4;
-                    if !matches!(rd32(at, 0), 640 | 720 | 1280 | 1920) || !present_params(at) {
+                    if !matches!(rd32(at, 0), 640 | 720 | 1280 | 1920) {
+                        continue;
+                    }
+                    let look = present_look(at);
+                    if look == PresentLook::No || look < best {
                         continue;
                     }
                     let fl = rd32(at, 40);
@@ -1168,28 +1234,91 @@ impl Kernel {
                     } else {
                         i32::from(hd == (fl & 0x40 != 0)) * 2 + i32::from(fpar == (fl & 0x100 != 0))
                     };
-                    if score > best_score {
+                    if look > best || score > best_score {
+                        best = look;
                         best_score = score;
-                        best = Some(fl);
+                        best_flags = fl;
                     }
                 }
             }
             base = base.saturating_add(CHUNK);
         }
-        match best {
-            // (the shape the title gave at an earlier mode stays: XIII and
-            // Conker set the mode again later with no parameters left in
-            // reach)
-            None => {
-                log::debug!(target: "kernel", "av: the title's presentation parameters not found");
+        (best, best_flags)
+    }
+
+    /// Captures sure `D3DPRESENT_PARAMETERS` from the caller's stack while D3D
+    /// creates a device (`made = true`, in `MmClaimGpuInstanceMemory`) or
+    /// allocates a display surface (`made = false`, tile-aligned contiguous
+    /// allocation during `CreateDevice` or `Reset`).
+    pub(crate) fn av_device(&mut self, made: bool) {
+        let (look, fl) = self.stack_present_flags();
+        if look == PresentLook::Sure {
+            self.ex.device_flags = Some(fl);
+        } else if made {
+            self.ex.device_flags = None;
+        }
+    }
+
+    /// Determines the title's 16:9 vs 4:3 shape for the display. Standard
+    /// definition AV modes carry bit 28 (WSS); HD/480p modes inspect
+    /// `D3DPRESENT_PARAMETERS` captured at device creation/reset, on the
+    /// current stack, or in RAM (`Sure` preferred over `Like`).
+    pub(crate) fn av_title_scan(&mut self, p: &mut dyn Platform, stack: bool) {
+        let m = self.ex.av_mode;
+        let made = if stack {
+            self.ex.device_flags.take()
+        } else {
+            self.ex.device_flags = None;
+            None
+        };
+        if m != 0 && (m & 0x8000_0000) == 0 {
+            let wide = m & 0x1000_0000 != 0;
+            p.set_title_widescreen(wide);
+            log::debug!(
+                target: "kernel",
+                "av: the title's shape, by its mode's signal: {}",
+                if wide { "16:9" } else { "4:3" }
+            );
+            return;
+        }
+        let (s_look, sf) = if let Some(fl) = made {
+            (PresentLook::Sure, fl)
+        } else if stack {
+            self.stack_present_flags()
+        } else {
+            (PresentLook::No, 0)
+        };
+        let (r_look, rf) = if s_look == PresentLook::Sure {
+            (PresentLook::No, 0)
+        } else {
+            self.ram_present_flags(m)
+        };
+        if s_look != PresentLook::Sure && r_look != PresentLook::Sure {
+            if p.title_shape_known() {
+                log::debug!(target: "kernel", "av: the title's presentation parameters not found: its shape stays");
+                return;
             }
-            Some(fl) => {
-                let wide = fl & 0x10 != 0;
-                p.set_title_widescreen(wide);
-                log::debug!(target: "kernel", "av: the title's presentation flags {fl:08x}: {}",
-                    if wide { "16:9" } else { "4:3" });
+            if s_look == PresentLook::No && r_look == PresentLook::No {
+                log::debug!(target: "kernel", "av: the title's presentation parameters not found");
+                return;
             }
         }
+        let call = s_look == PresentLook::Sure
+            || (r_look != PresentLook::Sure && s_look != PresentLook::No);
+        let fl = if call { sf } else { rf };
+        let wide = fl & 0x10 != 0;
+        p.set_title_widescreen(wide);
+        log::debug!(
+            target: "kernel",
+            "av: the title's presentation flags {fl:08x}{}{}: {}",
+            if call { " (its call)" } else { "" },
+            if s_look == PresentLook::Sure || r_look == PresentLook::Sure {
+                ""
+            } else {
+                " (not sure)"
+            },
+            if wide { "16:9" } else { "4:3" }
+        );
     }
 }
 
@@ -1198,8 +1327,9 @@ fn av_set_display_mode(k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResul
     log::debug!(target: "kernel", "av: display mode {:08x} format {:08x} pitch {} fb {:08x}", a[2], a[3], a[4], a[5]);
     if a[2] != 0 {
         // AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
-        // 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz.
-        let refresh_hz = if a[2] & 0x4000_0000 != 0 { 50 } else { 60 };
+        // 0x58030314 is); the 480-line, 480p, HD and VGA modes are 60 Hz.
+        let refresh_hz =
+            if k.console.av_pack != AvPack::Vga && a[2] & 0x4000_0000 != 0 { 50 } else { 60 };
         k.ex.av_mode = a[2];
         p.set_display_mode(DisplayMode {
             mode: a[2],
@@ -1272,6 +1402,16 @@ pub(crate) fn launch_xbe(page: &[u8]) -> Option<String> {
     }
     out.extend(rest.iter().map(|&c| if c == b';' { b'\\' } else { c }));
     (out.len() > dev + 1).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The launch page's directory before `;`, used to point `D:` at a game's
+/// subfolder on multi-game discs (`\Device\CdRom0\TW;default.xbe`).
+pub(crate) fn launch_dir(page: &[u8]) -> Option<String> {
+    let raw = page.get(LAUNCH_PATH_OFF..LAUNCH_PATH_OFF + LAUNCH_PATH_LEN)?;
+    let p = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())];
+    let semi = p.iter().position(|&c| c == b';')?;
+    launch_xbe(page)?;
+    Some(String::from_utf8_lossy(&p[..semi]).into_owned())
 }
 
 impl Kernel {
@@ -1397,9 +1537,18 @@ fn hal_read_smbus_value(k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResu
     Ok(u64::from(STATUS_SUCCESS))
 }
 
-/// HalWriteSMBusValue(Address, Command, WriteWord, DataValue): the kernel
-/// keeps nothing of it; the machine may.
-fn hal_write_smbus_value(_k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResult<u64> {
+/// HalWriteSMBusValue(Address, Command, WriteWord, DataValue): SMC reset
+/// register (addr 0x20, command 2) powers off (0x80), resets (0x01), or cycles
+/// power (0x40); other writes are forwarded to the machine.
+fn hal_write_smbus_value(k: &mut Kernel, p: &mut dyn Platform, a: &Args) -> KResult<u64> {
+    if (a[0] & 0xFE) == 0x20 && a[1] == 0x02 && (a[3] & 0xC1) != 0 {
+        let what = if a[3] & 0x80 != 0 { "shut down" } else { "reset" };
+        k.stop = Some(Stop::Exit(
+            TitleExit::Shutdown,
+            format!("title {what} the console through the SMC"),
+        ));
+        return Ok(u64::from(STATUS_SUCCESS));
+    }
     p.smbus(a[0] as u8, a[1] as u8, a[2] & 0xFF != 0, Some(a[3]));
     Ok(u64::from(STATUS_SUCCESS))
 }
@@ -1662,6 +1811,18 @@ impl Kernel {
         // the configuration's region, when it names one, over the disc's
         if let Some(r) = self.console.region.filter(|r| matches!(r, 1 | 2 | 4)) {
             self.title.game_region = r;
+        }
+
+        // XboxLANKey: first 16 bytes of HMAC-SHA1(retail BIOS certificate key,
+        // certificate LAN key at +0xB0), matching retail consoles for system
+        // link key exchange.
+        let lan_va = self.data_addr("XboxLANKey");
+        if lan_va != 0 && self.gm.mapped_range(cert.wrapping_add(0xB0), 16) {
+            let mut lan = [0u8; 16];
+            if self.gm.read(cert.wrapping_add(0xB0), &mut lan).is_ok() {
+                let derived = mid_hmac(&CERT_KEY, &lan);
+                self.gm.kwrite(lan_va, &derived[..16]);
+            }
         }
 
         // XeImageFileName: ANSI_STRING { Length, MaximumLength, Buffer }.
@@ -2292,24 +2453,45 @@ mod tests {
             ]
         );
         assert_eq!(t.k.ex.av_mode, 0x8801_0101);
-        // no presentation parameters anywhere: the shape is not told
-        assert!(t.p.widescreen.is_empty());
+        // SD mode 0x5803_0314 carries WSS bit 28 (16:9); HD mode 0x8801_0101
+        // has no presentation parameters in RAM so the shape stays.
+        assert_eq!(t.p.widescreen, [true]);
+
+        // VGA pack modes are always 60 Hz even when bit 30 is set.
+        let mut t = kernel_with(|c| c.console.av_pack = AvPack::Vga);
+        t.call("AvSetDisplayMode", &[0xFD00_0000, 0, 0xC006_0601, 0x12, 2560, 0x03C0_0000]);
+        assert_eq!(t.p.modes[0].refresh_hz, 60);
     }
 
-    /// D3DPRESENT_PARAMETERS for 640x480 with `flags`, at `va`.
+    /// D3DPRESENT_PARAMETERS for 640x480 with `flags`, at `va` (`Sure` shape).
     fn put_present_params(t: &TestKernel, va: u32, flags: u32) {
-        for (off, v) in [(0, 640), (4, 480), (8, 0x12), (12, 1), (32, 1), (40, flags), (44, 60)] {
+        for (off, v) in [
+            (0, 640),
+            (4, 480),
+            (8, 0x12),
+            (12, 1),
+            (20, 1),    // swap effect DISCARD
+            (32, 1),    // EnableAutoDepthStencil
+            (36, 0x2A), // D3DFMT_D24S8
+            (40, flags),
+            (44, 60),
+        ] {
             t.k.gm.w32(va + off, v).unwrap();
         }
     }
 
     #[test]
     fn the_titles_shape_is_found_in_its_presentation_parameters() {
-        // in its memory
+        // SD modes carry WSS in bit 28 directly (without scanning RAM).
+        let mut t = kernel();
+        t.call("AvSetDisplayMode", &[0, 0, 0x3002_0000, 0x12, 2560, 0]);
+        t.call("AvSetDisplayMode", &[0, 0, 0x2002_0000, 0x12, 2560, 0]);
+        assert_eq!(t.p.widescreen, [true, false]);
+        // HD/480p mode scans RAM when no stack parameters are present.
         let mut t = kernel();
         let pp = t.alloc(0x100);
         put_present_params(&t, pp + 0x40, 0x10);
-        t.call("AvSetDisplayMode", &[0, 0, 0x2002_0000, 0x12, 2560, 0]);
+        t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
         assert_eq!(t.p.widescreen, [true]);
         // of two, the one whose flags fit the mode: progressive for an HD mode
         let mut t = kernel();
@@ -2318,6 +2500,15 @@ mod tests {
         put_present_params(&t, pp + 0x80, 0x40);
         t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
         assert_eq!(t.p.widescreen, [false]);
+        // a Sure match beats a Like match even if Like matches mode flags better
+        let mut t = kernel();
+        let pp = t.alloc(0x100);
+        put_present_params(&t, pp, 0x10); // Sure, widescreen
+        put_present_params(&t, pp + 0x80, 0x40); // make Like by zeroing swap & ds
+        t.k.gm.w32(pp + 0x80 + 20, 0).unwrap();
+        t.k.gm.w32(pp + 0x80 + 36, 0).unwrap();
+        t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
+        assert_eq!(t.p.widescreen, [true]);
         // a local of the caller's, by a pointer on its stack, comes first
         let mut t = kernel();
         let pp = t.alloc(0x100);
@@ -2326,15 +2517,92 @@ mod tests {
         let esp = t.k.esp();
         t.k.gm.w32(esp - 4, pp).unwrap();
         t.k.set_esp(esp - 4);
-        t.call("AvSetDisplayMode", &[0, 0, 0x2002_0000, 0x12, 2560, 0]);
+        t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
         assert_eq!(t.p.widescreen, [true]);
+        // captured during MmClaimGpuInstanceMemory (CreateDevice) and updated on
+        // tile-aligned MmAllocateContiguousMemoryEx (Reset) before AvSetDisplayMode
+        let mut t = kernel();
+        let pp = t.alloc(0x100);
+        put_present_params(&t, pp, 0x100); // 4:3
+        let esp = t.k.esp();
+        t.k.gm.w32(esp - 4, pp).unwrap();
+        t.k.set_esp(esp - 4);
+        t.call("MmClaimGpuInstanceMemory", &[0x5000, 0]);
+        // stack frame gone before AvSetDisplayMode, but captured flags survive
+        t.k.gm.w32(esp - 4, 0).unwrap();
+        t.k.gm.fill(pp, 0, 0x40).unwrap();
+        t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
+        assert_eq!(t.p.widescreen, [false]);
         // something that only starts like one is none
         let mut t = kernel();
         let pp = t.alloc(0x100);
         put_present_params(&t, pp, 0x10);
         t.k.gm.w32(pp + 44, 75).unwrap();
-        t.call("AvSetDisplayMode", &[0, 0, 0x2002_0000, 0x12, 2560, 0]);
+        t.call("AvSetDisplayMode", &[0, 0, 0x8801_0101, 0x12, 2560, 0]);
         assert!(t.p.widescreen.is_empty());
+    }
+
+    #[test]
+    fn wave2_eeprom_region_crypto_and_smc_rules() {
+        // PAL-I masks 480p|720p|1080i in ExQueryNonVolatileSetting(0x08) while
+        // keeping widescreen and PAL-60.
+        let mut t = kernel_with(|c| {
+            c.console.video_flags = video::WIDESCREEN
+                | video::HD_480P
+                | video::HD_720P
+                | video::HD_1080I
+                | video::PAL60;
+        });
+        t.k.title.game_region = 4;
+        t.k.title.game_regions = 4;
+        let (_, _, _, val) = query(&mut t, 0x08, 4);
+        let flags = u32::from_le_bytes(val[..4].try_into().unwrap());
+        assert_eq!(flags, video::WIDESCREEN | video::PAL60);
+
+        // NA+EU disc with French switches game_region to 4 while keeping NTSC-M.
+        let mut t = kernel_with(|c| c.console.language = 4);
+        t.k.title.game_region = 1;
+        t.k.title.game_regions = 1 | 4;
+        let img = image(&mut t);
+        assert_eq!(t.k.title.game_region, 4);
+        assert_eq!(rd32(&img, 0x58), 0x0040_0100);
+        assert_eq!(rd32(&img, 0xBC), 1);
+
+        // NA+EU Splinter Cell PT with German switches to PAL-I video standard.
+        let mut t = kernel_with(|c| c.console.language = 3);
+        t.k.title.title_id = 0x5553_0019;
+        t.k.title.game_region = 1;
+        t.k.title.game_regions = 1 | 4;
+        let img = image(&mut t);
+        assert_eq!(t.k.title.game_region, 4);
+        assert_eq!(rd32(&img, 0x58), 0x0080_0300);
+
+        // XboxLANKey is derived via HMAC-SHA1(CERT_KEY, cert + 0xB0).
+        let mut t = kernel();
+        let base = t.alloc(0x1000);
+        let cert = base + 0x400;
+        let raw_lan = [0x11u8; 16];
+        t.k.gm.w32(base + 0x118, cert).unwrap();
+        t.k.gm.w32(cert + 0xA0, 1).unwrap();
+        t.k.gm.write(cert + 0xB0, &raw_lan).unwrap();
+        t.k.title.base = base;
+        t.k.title.image_size = 0x1000;
+        t.k.title_loaded();
+        let mut got = [0u8; 16];
+        t.k.gm.read(t.k.data_addr("XboxLANKey"), &mut got).unwrap();
+        assert_eq!(got, mid_hmac(&CERT_KEY, &raw_lan)[..16]);
+
+        // SMC reset / power-off via HalWriteSMBusValue(0x20, 0x02, 0, 0x80 / 0x01).
+        let mut t = kernel();
+        assert_eq!(t.call32("HalWriteSMBusValue", &[0x20, 0x02, 0, 0x80]), STATUS_SUCCESS);
+        assert_eq!(exit(&t).0, TitleExit::Shutdown);
+        assert!(exit(&t).1.contains("shut down"));
+
+        // launch_dir extracts the directory before ';' for multi-game discs.
+        let mut pg = vec![0u8; 0x1000];
+        let p = b"\\Device\\CdRom0\\TW;default.xbe";
+        pg[LAUNCH_PATH_OFF..LAUNCH_PATH_OFF + p.len()].copy_from_slice(p);
+        assert_eq!(launch_dir(&pg).as_deref(), Some("\\Device\\CdRom0\\TW"));
     }
 
     #[test]
