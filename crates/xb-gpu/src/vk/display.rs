@@ -125,6 +125,7 @@ struct DispSlot {
     ready: bool,
     generation: u64,
     swap_id: u32,
+    pa: u32,
     due_ns: u64,
     queued_ns: u64,
     held: u32,
@@ -328,8 +329,28 @@ impl DisplayRing {
         now_ns: u64,
         retire: Option<&mut RetireQueue>,
     ) -> Result<DispSlotInfo, vk::Result> {
+        self.acquire_write_slot_for(dev, width, height, 0, 0, now_ns, retire)
+    }
+
+    /// Acquires a writable display slot for a swap targeting guest memory `pa`
+    /// with monotonic `swap_id`. When all slots are occupied, immediately drops
+    /// an unheld waiting frame whose guest memory is overwritten by `pa` (or
+    /// already superseded by a flip in `present_late` mode) instead of stalling
+    /// the render thread.
+    #[expect(clippy::too_many_arguments, reason = "display slot acquisition parameters")]
+    pub fn acquire_write_slot_for(
+        &self,
+        dev: Option<&VkDevice>,
+        width: u32,
+        height: u32,
+        swap_id: u32,
+        pa: u32,
+        now_ns: u64,
+        retire: Option<&mut RetireQueue>,
+    ) -> Result<DispSlotInfo, vk::Result> {
         let w = width.max(1);
         let h = height.max(1);
+        let present_late = self.present_late.load(Ordering::Acquire);
 
         let (slot_idx, old_img, old_view, old_mem, old_w, old_h, prev_val) = {
             let mut inner = match self.inner.lock() {
@@ -343,6 +364,16 @@ impl DisplayRing {
             let idx = loop {
                 let waited_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 if let Some(i) = pick_free_or_reclaimable_slot(&mut inner, now_ns, waited_ns) {
+                    break i;
+                }
+                // Drop a waiting slot whose guest memory is overwritten by this
+                // frame (`pa`), or any waiting slot when `present_late` already
+                // flipped past `swap_id`.
+                let flipped = present_late && swap_id != 0 && swap_id <= inner.want;
+                if (pa != 0 || flipped)
+                    && let Some(i) = slot_waiting_locked(&inner, if flipped { 0 } else { pa })
+                {
+                    inner.stats.drops += 1;
                     break i;
                 }
                 waited = true;
@@ -383,6 +414,8 @@ impl DisplayRing {
             let s = &mut inner.slots[idx];
             s.state = DispSlotState::Pending;
             s.ready = false;
+            s.swap_id = swap_id;
+            s.pa = pa;
             s.queued_ns = now_ns;
             (idx, s.image, s.view, s.memory, s.width, s.height, s.value)
         };
@@ -712,6 +745,20 @@ fn pick_free_or_reclaimable_slot(
     None
 }
 
+fn slot_waiting_locked(inner: &DispInner, pa: u32) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, s) in inner.slots.iter().enumerate() {
+        if matches!(s.state, DispSlotState::Pending | DispSlotState::Ready)
+            && s.held == 0
+            && (pa == 0 || (s.pa == pa && inner.front != Some(i)))
+            && best.is_none_or(|b| s.swap_id < inner.slots[b].swap_id)
+        {
+            best = Some(i);
+        }
+    }
+    best
+}
+
 fn to_front_locked(inner: &mut DispInner, slot: usize, swap_id: u32, ready: bool) {
     for j in 0..DISP_SLOTS {
         if j == slot {
@@ -1007,5 +1054,32 @@ mod tests {
         assert_eq!(f2.swap_id, 101);
         assert!(f2.ready);
         ring.release_front(f2.slot);
+    }
+
+    #[test]
+    fn acquire_write_slot_for_drops_overwritten_waiting_slot_with_matching_pa() {
+        let ring = DisplayRing::new();
+        ring.set_present_late(true);
+
+        // Fill all 4 slots with unflipped swaps at distinct PAs (slot 1 = PA 0x2000).
+        let s0 = ring.acquire_write_slot_for(None, 640, 480, 10, 0x1000, 1, None).unwrap();
+        ring.submit_write_slot(s0.slot, 1, 10, 0);
+        ring.on_complete(1, 10);
+
+        let s1 = ring.acquire_write_slot_for(None, 640, 480, 11, 0x2000, 2, None).unwrap();
+        ring.submit_write_slot(s1.slot, 2, 11, 0);
+        ring.on_complete(2, 20);
+
+        let s2 = ring.acquire_write_slot_for(None, 640, 480, 12, 0x3000, 3, None).unwrap();
+        ring.submit_write_slot(s2.slot, 3, 12, 0);
+        ring.on_complete(3, 30);
+
+        let s3 = ring.acquire_write_slot_for(None, 640, 480, 13, 0x4000, 4, None).unwrap();
+        ring.submit_write_slot(s3.slot, 4, 13, 0);
+        ring.on_complete(4, 40);
+
+        // A new swap to PA 0x2000 reclaims slot 1 (matching overwritten PA 0x2000).
+        let s4 = ring.acquire_write_slot_for(None, 640, 480, 14, 0x2000, 5, None).unwrap();
+        assert_eq!(s4.slot, s1.slot);
     }
 }

@@ -24,7 +24,7 @@ use crate::tex::{
 };
 use crate::vk::compat::CompatRender;
 use crate::vk::dev::VkDevice;
-use crate::vk::quirks::GpuCaps;
+use crate::vk::quirks::{GpuCaps, any_read_access, any_write_access};
 use crate::vk::retire::{RETIRE_PARKED, RetireQueue, RetiredResource};
 
 /// Maximum side length of small swizzled render-to-texture targets kept at 1x
@@ -567,6 +567,9 @@ pub struct VkSurf {
     pub bindless_idx: Option<u32>,
     /// Recording generation that last touched this surface.
     pub rec_gen: u32,
+    /// `true` when this depth buffer's low-resolution depth state may be stale
+    /// after a partial clear, copy, or depth upload (`GpuQuirks::LRZ_OLD`).
+    pub lrz_old: bool,
     /// Deferred destruction timeline value (`0` = live, `RETIRE_PARKED` = park).
     pub destroy_after: u64,
 }
@@ -758,7 +761,8 @@ const fn layout_stage_access(
                         vk::AccessFlags2::from_raw(
                             vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
                                 | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
-                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw(),
+                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+                                | vk::AccessFlags2::SHADER_READ.as_raw(),
                         )
                     } else {
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
@@ -775,7 +779,8 @@ const fn layout_stage_access(
                         vk::AccessFlags2::from_raw(
                             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
                                 | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
-                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw(),
+                                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+                                | vk::AccessFlags2::SHADER_READ.as_raw(),
                         )
                     } else {
                         vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
@@ -827,8 +832,18 @@ pub unsafe fn cmd_transition_subrange(
     to: vk::ImageLayout,
     range: ImageSubRange,
 ) {
-    let (src_stage, src_access) = layout_stage_access(from, range.aspect, false);
-    let (dst_stage, dst_access) = layout_stage_access(to, range.aspect, true);
+    let (src_stage, mut src_access) = layout_stage_access(from, range.aspect, false);
+    let (dst_stage, mut dst_access) = layout_stage_access(to, range.aspect, true);
+    let quirks = dev.quirks();
+    if src_access.contains(vk::AccessFlags2::MEMORY_WRITE) {
+        src_access |= any_write_access(quirks);
+    }
+    if dst_access.contains(vk::AccessFlags2::MEMORY_READ) {
+        dst_access |= any_read_access(quirks);
+    }
+    if dst_access.contains(vk::AccessFlags2::MEMORY_WRITE) {
+        dst_access |= any_write_access(quirks);
+    }
     let barrier = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src_stage)
         .src_access_mask(src_access)
@@ -1037,6 +1052,17 @@ impl SurfPool {
         caps: &GpuCaps,
         max_image_dimension_2d: u32,
     ) -> &mut VkSurf {
+        if let Some(s) = self.surfs.get_mut(&desc.id)
+            && s.desc.xfmt != desc.xfmt
+            && crate::tex::xfmt_alpha(s.desc.xfmt) == desc.xfmt
+        {
+            // Promoted from X8R8G8B8 to A8R8G8B8: keep the backing image and
+            // force sampled/ordered views to rebuild without forced alpha=1.
+            s.sview_levels = 0;
+            s.oview_levels = 0;
+            s.desc.xfmt = desc.xfmt;
+            self.meta_gen = self.meta_gen.wrapping_add(1);
+        }
         let same_identity = self.surfs.get(&desc.id).is_some_and(|s| {
             s.desc.xfmt == desc.xfmt
                 && s.desc.w == desc.w
@@ -1221,19 +1247,8 @@ impl SurfPool {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: `ici` is valid on `dev`.
         let image = unsafe { dev.device().create_image(&ici, None) }?;
-        // SAFETY: `image` belongs to `dev`.
-        let req = unsafe { dev.device().get_image_memory_requirements(image) };
-        let Some(mt) = dev
-            .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
-        else {
-            // SAFETY: Cleaning up unbound image.
-            unsafe { dev.device().destroy_image(image, None) };
-            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        };
-        let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-        // SAFETY: `mai` matches `req` on `dev`.
-        let memory = match unsafe { dev.device().allocate_memory(&mai, None) } {
+        // SAFETY: `image` is a valid unbound image on `dev`.
+        let memory = match unsafe { dev.allocate_image_memory(image, "memory (surface)") } {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: Cleaning up unbound image.
@@ -1241,15 +1256,6 @@ impl SurfPool {
                 return Err(e);
             }
         };
-        // SAFETY: Binding compatible device memory to `image`.
-        if let Err(e) = unsafe { dev.device().bind_image_memory(image, memory, 0) } {
-            // SAFETY: Cleaning up failed bind.
-            unsafe {
-                dev.device().destroy_image(image, None);
-                dev.device().free_memory(memory, None);
-            }
-            return Err(e);
-        }
         let vci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -1891,19 +1897,8 @@ impl SurfPool {
 
         // SAFETY: `ici` is valid on `dev`.
         let image = unsafe { dev.device().create_image(&ici, None) }?;
-        // SAFETY: `image` belongs to `dev`.
-        let req = unsafe { dev.device().get_image_memory_requirements(image) };
-        let Some(mt) = dev
-            .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
-        else {
-            // SAFETY: Cleaning up unbound image.
-            unsafe { dev.device().destroy_image(image, None) };
-            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        };
-        let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-        // SAFETY: `mai` matches `req` on `dev`.
-        let memory = match unsafe { dev.device().allocate_memory(&mai, None) } {
+        // SAFETY: `image` is a valid unbound image on `dev`.
+        let memory = match unsafe { dev.allocate_image_memory(image, "memory (texture)") } {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: Cleaning up unbound image.
@@ -1911,15 +1906,6 @@ impl SurfPool {
                 return Err(e);
             }
         };
-        // SAFETY: Binding compatible device memory to `image`.
-        if let Err(e) = unsafe { dev.device().bind_image_memory(image, memory, 0) } {
-            // SAFETY: Cleaning up failed bind.
-            unsafe {
-                dev.device().destroy_image(image, None);
-                dev.device().free_memory(memory, None);
-            }
-            return Err(e);
-        }
 
         let aspect = if fmt_info.aspect.contains(vk::ImageAspectFlags::COLOR) {
             vk::ImageAspectFlags::COLOR
@@ -2178,32 +2164,13 @@ impl SurfPool {
         let Ok(image) = (unsafe { dev.device().create_image(&ici, None) }) else {
             return vk::Image::null();
         };
-        // SAFETY: `image` belongs to `dev`.
-        let req = unsafe { dev.device().get_image_memory_requirements(image) };
-        let Some(mt) = dev
-            .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+        // SAFETY: `image` is a valid unbound image on `dev`.
+        let Ok(memory) = (unsafe { dev.allocate_image_memory(image, "memory (surface copy)") })
         else {
             // SAFETY: Cleaning up unbound image.
             unsafe { dev.device().destroy_image(image, None) };
             return vk::Image::null();
         };
-        let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-        // SAFETY: `mai` matches `req` on `dev`.
-        let Ok(memory) = (unsafe { dev.device().allocate_memory(&mai, None) }) else {
-            // SAFETY: Cleaning up unbound image.
-            unsafe { dev.device().destroy_image(image, None) };
-            return vk::Image::null();
-        };
-        // SAFETY: Binding compatible device memory to `image`.
-        if unsafe { dev.device().bind_image_memory(image, memory, 0) }.is_err() {
-            // SAFETY: Cleaning up failed bind.
-            unsafe {
-                dev.device().destroy_image(image, None);
-                dev.device().free_memory(memory, None);
-            }
-            return vk::Image::null();
-        }
         self.down_scratch.push(DownScratch { image, memory, fmt, w, h, used_tick: tick });
         image
     }
@@ -2961,6 +2928,7 @@ fn make_surf_entry(desc: &SurfDesc, caps: &GpuCaps, scale: u32) -> VkSurf {
         drawn_prev: 0,
         bindless_idx: None,
         rec_gen: 0,
+        lrz_old: false,
         destroy_after: 0,
     }
 }
@@ -3019,6 +2987,7 @@ const fn needs_same_layout_barrier(layout: vk::ImageLayout) -> bool {
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
             | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             | vk::ImageLayout::RENDERING_LOCAL_READ_KHR
+            | vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
             | vk::ImageLayout::TRANSFER_DST_OPTIMAL
     )
 }
@@ -3123,5 +3092,25 @@ mod tests {
         // Stamping parked surfaces replaces RETIRE_PARKED with timeline value.
         pool.stamp_parked(12);
         assert_eq!(pool.parked_surfs[0].destroy_after, 12);
+
+        // Promoting X8R8G8B8 -> A8R8G8B8 keeps the surface in place (no park)
+        // and resets sampled view levels so alpha=1 views rebuild.
+        let x8 = SurfDesc {
+            id: 3,
+            xfmt: XFMT_LIN_X8R8G8B8,
+            w: 640,
+            h: 480,
+            pitch: 640 * 4,
+            ..SurfDesc::default()
+        };
+        let sx = pool.define_surf(&x8, &caps, 16384);
+        sx.sview_levels = 1;
+        let parked_before = pool.parked_count();
+        let a8 = SurfDesc { xfmt: XFMT_LIN_A8R8G8B8, ..x8 };
+        let sa = pool.define_surf(&a8, &caps, 16384);
+        assert_eq!(sa.desc.xfmt, XFMT_LIN_A8R8G8B8);
+        assert_eq!(sa.sview_levels, 0);
+        assert_eq!(pool.parked_count(), parked_before);
+        assert!(needs_same_layout_barrier(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT));
     }
 }

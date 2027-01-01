@@ -43,7 +43,7 @@ use crate::pb::pbres::{
     PT_LINELOOP, PT_POLYGON, PT_QUADLIST, PT_QUADLIST_EDGES, PT_QUADSTRIP, PT_QUADSTRIP_EDGES,
     PT_TRIANGLEFAN, PT_TRIANGLESTRIP, PbRes, PbResCaps, PbResHost, PbResIo, UploadTarget,
     prim_converted_with_fans, prim_count_with_fans, prim_indices_with_fans,
-    prim_topology_with_fans, tex_bytes, zread_map,
+    prim_topology_with_fans, tex_bytes_hdr, zread_map,
 };
 use crate::pb::vimm::{
     VIMM_ATTRS, is_vertex_data_method, vimm_element, vimm_element_bytes, vimm_method, vimm_span,
@@ -68,6 +68,7 @@ use crate::tex::{
     XFMT_LIN_F24S8, XFMT_LIN_L8, XFMT_LIN_L16, XFMT_LIN_R5G6B5, XFMT_LIN_R8G8B8A8,
     XFMT_LIN_X1R5G5B5, XFMT_LIN_X8R8G8B8, XFMT_P8, XFMT_R5G6B5, XFMT_R8G8B8A8, XFMT_X1R5G5B5,
     XFMT_X8R8G8B8, fmt_info, res_data_pa, res_from_header, res_info, res_subresource, tex_sign_xor,
+    xfmt_alpha,
 };
 use crate::vsh_cpu::{
     CONTEXT_REG_COUNT, ExecutionState, OutputRegister, Program, RegisterType, execute,
@@ -77,7 +78,12 @@ use crate::vsh_cpu::{
 // ---- Internal limits and constants ----
 
 const MAX_OBJS: usize = 128;
-const MAX_ZREADS: usize = 8;
+const MAX_SMALL_OBJS: usize = 384;
+const SMALL_PIXELS: u32 = 128 * 128;
+const MAX_TREE_OBJS: usize = 256;
+const MAX_ALL_OBJS: usize = MAX_OBJS + MAX_SMALL_OBJS + MAX_TREE_OBJS;
+const MAX_ZREADS: usize = 16;
+const OWED_NS: i64 = 100_000_000;
 const TEX_SLOTS: usize = 4096;
 const TEX_MAX: usize = 2816;
 const SENT_SLOTS: usize = 8192;
@@ -425,7 +431,203 @@ struct CohLandSlot {
 #[derive(Clone, Copy, Debug, Default)]
 struct WbNoteSlot {
     in_use: bool,
+    obj_id: u32,
+    pa: u32,
+    len: u32,
+    val: u64,
+    done: bool,
     landed: bool,
+}
+
+/// Result popped from [`Flipq`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlipqFrame {
+    id: u32,
+    at: u32,
+    ns: i64,
+    left_out: usize,
+    before: bool,
+    for_ns: i64,
+}
+
+/// Pure selection rule for [`Flipq`]: given `n` waiting frames (`pa[0]` oldest)
+/// and a flip to memory `start`, returns which frame index to show.
+#[inline]
+fn flipq_pick(pa: &[u32], start: u32, own: bool, lead: bool) -> usize {
+    let n = pa.len();
+    debug_assert!(n > 0);
+    if own {
+        return n - 1;
+    }
+    if start != 0 {
+        for i in (0..n).rev() {
+            if pa[i] == start {
+                return if lead && i > 0 { i - 1 } else { i };
+            }
+        }
+    }
+    n.saturating_sub(2)
+}
+
+/// PA-keyed atomic ring of swapped frames awaiting their guest display flip.
+struct Flipq {
+    id: [AtomicU32; PEND_SLOTS],
+    pa: [AtomicU32; PEND_SLOTS],
+    ns: [AtomicI64; PEND_SLOTS],
+    flipped: [AtomicBool; PEND_SLOTS],
+    head: AtomicU32,
+    tail: AtomicU32,
+}
+
+impl Flipq {
+    fn new() -> Self {
+        Self {
+            id: std::array::from_fn(|_| AtomicU32::new(0)),
+            pa: std::array::from_fn(|_| AtomicU32::new(0)),
+            ns: std::array::from_fn(|_| AtomicI64::new(0)),
+            flipped: std::array::from_fn(|_| AtomicBool::new(false)),
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn head(&self) -> u32 {
+        self.head.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn tail(&self) -> u32 {
+        self.tail.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn empty(&self) -> bool {
+        self.tail() == self.head()
+    }
+
+    fn reset(&self) {
+        self.head.store(0, Ordering::Release);
+        self.tail.store(0, Ordering::Release);
+    }
+
+    /// Decoder thread only. When full, drops the oldest entry so the newest
+    /// frame is always kept.
+    fn put(&self, id: u32, pa: u32, ns: i64, flipped: bool) {
+        let head = self.head.load(Ordering::Relaxed);
+        let i = (head as usize) & (PEND_SLOTS - 1);
+        let mut tail = self.tail();
+        while head.wrapping_sub(tail) >= PEND_SLOTS as u32 {
+            match self.tail.compare_exchange(
+                tail,
+                tail.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => tail = cur,
+            }
+        }
+        self.id[i].store(id, Ordering::Relaxed);
+        self.pa[i].store(pa, Ordering::Relaxed);
+        self.ns[i].store(ns, Ordering::Relaxed);
+        self.flipped[i].store(flipped, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::SeqCst);
+    }
+
+    fn take(&self, start: u32, own: bool, lead: bool) -> Option<FlipqFrame> {
+        let mut tail = self.tail();
+        loop {
+            let n = self.head().wrapping_sub(tail) as usize;
+            if n == 0 {
+                return None;
+            }
+            if n > PEND_SLOTS {
+                tail = self.tail();
+                continue;
+            }
+            let mut pas = [0u32; PEND_SLOTS];
+            for (k, slot) in pas.iter_mut().enumerate().take(n) {
+                *slot = self.pa[(tail.wrapping_add(k as u32) as usize) & (PEND_SLOTS - 1)]
+                    .load(Ordering::Acquire);
+            }
+            let left_out = flipq_pick(&pas[..n], start, own, lead);
+            let at = tail.wrapping_add(left_out as u32);
+            let id = self.id[(at as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
+            let ns = self.ns[(at as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
+            let before = own || (lead && left_out + 1 < n && pas[left_out + 1] == start);
+            let for_ns = if own {
+                0
+            } else {
+                self.ns[(at.wrapping_add(u32::from(before)) as usize) & (PEND_SLOTS - 1)]
+                    .load(Ordering::Acquire)
+            };
+            match self.tail.compare_exchange(
+                tail,
+                at.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FlipqFrame { id, at, ns, left_out, before, for_ns });
+                }
+                Err(cur) => tail = cur,
+            }
+        }
+    }
+
+    fn take_flipped(&self) -> Option<FlipqFrame> {
+        let mut tail = self.tail();
+        loop {
+            let head = self.head();
+            let mut take = head;
+            let mut i = tail;
+            while i != head {
+                if self.flipped[(i as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire) {
+                    take = i;
+                }
+                i = i.wrapping_add(1);
+            }
+            if take == head {
+                return None;
+            }
+            let id = self.id[(take as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
+            let ns = self.ns[(take as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
+            let left_out = take.wrapping_sub(tail) as usize;
+            match self.tail.compare_exchange(
+                tail,
+                take.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FlipqFrame {
+                        id,
+                        at: take,
+                        ns,
+                        left_out,
+                        before: false,
+                        for_ns: ns,
+                    });
+                }
+                Err(cur) => tail = cur,
+            }
+        }
+    }
+
+    fn drop_all(&self) {
+        let mut tail = self.tail();
+        loop {
+            let head = self.head();
+            if tail == head {
+                return;
+            }
+            match self.tail.compare_exchange(tail, head, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(cur) => tail = cur,
+            }
+        }
+    }
 }
 
 /// Cross-thread state shared between [`PbDraw`] on the decoder thread and the
@@ -435,13 +637,11 @@ pub struct PbDrawShared {
     novis: AtomicBool,
     phase: AtomicU32,
 
-    // Pending flip ring (up to 8 in-flight swaps awaiting guest flip_read).
-    pend_swap: [AtomicU32; PEND_SLOTS],
-    pend_pa: [AtomicU32; PEND_SLOTS],
-    pend_flipped: [AtomicBool; PEND_SLOTS],
-    pend_ns: [AtomicI64; PEND_SLOTS],
-    pend_head: AtomicU32,
-    pend_tail: AtomicU32,
+    // PA-keyed pending flip ring (up to 8 in-flight swaps awaiting guest flip_read).
+    fq: Flipq,
+    owed_ns: AtomicI64,
+    owed_pa: AtomicU32,
+    owed_due: AtomicU64,
 
     ahead_pa: AtomicU32,
     flipped_pa: AtomicU32,
@@ -470,6 +670,7 @@ pub struct PbDrawShared {
     coh_lands_mu: Mutex<[CohLandSlot; COH_LANDS]>,
     coh_lands_done: AtomicU32,
     wb_notes_mu: Mutex<[WbNoteSlot; WBN_SLOTS]>,
+    wb_notes_done: AtomicU32,
 
     // Atomic mirrors of counters for lock-free cross-thread diagnostics.
     draws: AtomicU64,
@@ -510,12 +711,10 @@ impl PbDrawShared {
             on: AtomicBool::new(false),
             novis: AtomicBool::new(false),
             phase: AtomicU32::new(0),
-            pend_swap: std::array::from_fn(|_| AtomicU32::new(0)),
-            pend_pa: std::array::from_fn(|_| AtomicU32::new(0)),
-            pend_flipped: std::array::from_fn(|_| AtomicBool::new(false)),
-            pend_ns: std::array::from_fn(|_| AtomicI64::new(0)),
-            pend_head: AtomicU32::new(0),
-            pend_tail: AtomicU32::new(0),
+            fq: Flipq::new(),
+            owed_ns: AtomicI64::new(0),
+            owed_pa: AtomicU32::new(0),
+            owed_due: AtomicU64::new(0),
             ahead_pa: AtomicU32::new(0),
             flipped_pa: AtomicU32::new(0),
             disp_starts: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -540,6 +739,7 @@ impl PbDrawShared {
             coh_lands_mu: Mutex::new([CohLandSlot::default(); COH_LANDS]),
             coh_lands_done: AtomicU32::new(0),
             wb_notes_mu: Mutex::new([WbNoteSlot::default(); WBN_SLOTS]),
+            wb_notes_done: AtomicU32::new(0),
             draws: AtomicU64::new(0),
             ff: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
@@ -653,7 +853,7 @@ impl PbDrawShared {
     }
 
     /// Records that the guest advanced the display flip read counter to `start`
-    /// and presents the oldest pending swap FIFO.
+    /// and presents the matching pending swap from the PA-keyed flip queue.
     pub fn flipped(&self, start: u32, back: &dyn PbDrawBack) {
         if !self.is_on() {
             return;
@@ -663,40 +863,32 @@ impl PbDrawShared {
             let slot = self.disp_starts_next.fetch_add(1, Ordering::Relaxed) % DISP_STARTS;
             self.disp_starts[slot].store(pa, Ordering::Release);
         }
-        if pa != 0 && self.ahead_pa.load(Ordering::Acquire) == pa {
+        let own = pa != 0 && self.ahead_pa.load(Ordering::Acquire) == pa;
+        if own {
             self.flipped_pa.store(pa, Ordering::Release);
         }
 
-        let mut tail = self.pend_tail.load(Ordering::Acquire);
-        let (swap_id, swap_ns) = loop {
-            if tail == self.pend_head.load(Ordering::Acquire) {
-                return;
+        let due = back.flip_vblank_ns();
+        let now = back.now_ns();
+        let Some(frame) = self.fq.take(pa, own, false) else {
+            if pa != 0 {
+                self.owed_pa.store(pa, Ordering::Relaxed);
+                self.owed_due.store(due, Ordering::Relaxed);
+                self.owed_ns.store(now as i64, Ordering::Release);
             }
-            let i = (tail as usize) & (PEND_SLOTS - 1);
-            let id = self.pend_swap[i].load(Ordering::Acquire);
-            let ns = self.pend_ns[i].load(Ordering::Acquire);
-            match self.pend_tail.compare_exchange(
-                tail,
-                tail.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break (id, ns),
-                Err(cur) => tail = cur,
-            }
+            return;
         };
 
-        let now = back.now_ns();
+        self.owed_ns.store(0, Ordering::Release);
         self.flipped_ns.store(now as i64, Ordering::Relaxed);
         self.shown_ns.store(now as i64, Ordering::Relaxed);
         self.frames_taken.fetch_add(1, Ordering::AcqRel);
-        back.frame_shown(tail.wrapping_add(1), swap_ns);
+        back.frame_shown(frame.at.wrapping_add(1), frame.ns);
         back.frame_flipped();
-        let due = back.flip_vblank_ns();
         if due > 0 {
-            back.disp_present_at(swap_id, due);
+            back.disp_present_at(frame.id, due);
         } else {
-            back.disp_present(swap_id);
+            back.disp_present(frame.id);
         }
     }
 
@@ -705,12 +897,7 @@ impl PbDrawShared {
     /// `PCRTC_START` write is part of D3D's flip sequence.
     #[must_use]
     pub fn flip_due(&self, back: &dyn PbDrawBack) -> bool {
-        if !self.is_on() {
-            return false;
-        }
-        let tail = self.pend_tail.load(Ordering::Acquire);
-        let head = self.pend_head.load(Ordering::Acquire);
-        if tail == head {
+        if !self.is_on() || self.fq.empty() {
             return false;
         }
         let now = back.now_ns() as i64;
@@ -944,8 +1131,9 @@ impl PbDrawShared {
         }
         let mut slots = self.wb_notes_mu.lock().unwrap_or_else(|e| e.into_inner());
         if slots[idx].in_use {
+            slots[idx].done = true;
             slots[idx].landed = landed;
-            slots[idx].in_use = false;
+            self.wb_notes_done.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1088,6 +1276,19 @@ struct PbObj {
     rows_written: u32,
     /// True when the head page was freed and `rows_written` resets on next write.
     rows_anew: bool,
+    /// True when inner pages are marked on the barrier (for large host pages).
+    inner: bool,
+    /// Write generation when guest RAM last held the whole GPU image.
+    mem_whole: u64,
+    /// Write generation when a RAM blit last uploaded rows `(0..rows_mem_w, 0..rows_mem_h)`.
+    rows_mem: u64,
+    rows_mem_w: u32,
+    rows_mem_h: u32,
+    /// Depth buffer read by vertex arrays (`vb_land_depth` cache).
+    z_vread: bool,
+    z_landed: u64,
+    z_sum: u64,
+    z_sum_ok: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1102,13 +1303,14 @@ struct ZReadEntry {
     w: u32,
     h: u32,
     edge_hash: [u64; 2],
+    used: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PbTex {
     id: u32,
     ok: bool,
-    key: [u32; 5],
+    key: [u32; 6],
     pa: u32,
     bytes: u32,
     pal_pa: u32,
@@ -1340,6 +1542,8 @@ pub struct PbDraw {
     overlay_on: bool,
     bound_rt: u32,
     bound_ds: u32,
+    clip_empty: bool,
+    rt_xa: bool,
     rt_cache_valid: bool,
     rt_cache_regs: [u32; 7],
     rt_cache_swap: u64,
@@ -1360,6 +1564,7 @@ pub struct PbDraw {
     binds: u64,
     wseq: u64,
     zr: Vec<ZReadEntry>,
+    zr_clock: u64,
     tex: Box<[PbTex; TEX_SLOTS]>,
     tex_count: usize,
     tex_use_seq: u64,
@@ -1387,7 +1592,11 @@ pub struct PbDraw {
     vb_drawn: Box<[u8; VB_BLOCKS / 8]>,
     vb_z: Box<[u8; VB_BLOCKS / 8]>,
     coh_done_seen: u32,
+    wb_done_seen: u32,
     guard_drops_seen: u32,
+    store_ask: bool,
+    over_pa: u32,
+    over_len: u32,
     copy_active: bool,
     copy_src_pa: u32,
     copy_dst_pa: u32,
@@ -1975,6 +2184,8 @@ impl PbDraw {
             overlay_on: false,
             bound_rt: 0,
             bound_ds: 0,
+            clip_empty: false,
+            rt_xa: false,
             rt_cache_valid: false,
             rt_cache_regs: [0; 7],
             rt_cache_swap: u64::MAX,
@@ -1993,6 +2204,7 @@ impl PbDraw {
             binds: 0,
             wseq: 0,
             zr: Vec::with_capacity(MAX_ZREADS),
+            zr_clock: 0,
             tex: Box::new([PbTex::default(); TEX_SLOTS]),
             tex_count: 0,
             tex_use_seq: 0,
@@ -2016,7 +2228,11 @@ impl PbDraw {
             vb_drawn: Box::new([0; VB_BLOCKS / 8]),
             vb_z: Box::new([0; VB_BLOCKS / 8]),
             coh_done_seen: 0,
+            wb_done_seen: 0,
             guard_drops_seen: 0,
+            store_ask: false,
+            over_pa: 0,
+            over_len: 0,
             copy_active: false,
             copy_src_pa: 0,
             copy_dst_pa: 0,
@@ -2104,6 +2320,7 @@ impl PbDraw {
         self.binds = 0;
         self.wseq = 0;
         self.zr.clear();
+        self.zr_clock = 0;
         self.imm = Vec::new();
         self.inl = Vec::new();
         self.idx = Vec::new();
@@ -2199,6 +2416,8 @@ impl PbDraw {
         self.vis_unsent = false;
         self.bound_rt = 0;
         self.bound_ds = 0;
+        self.clip_empty = false;
+        self.rt_xa = false;
         self.rt_cache_valid = false;
         self.vbind_cache_valid = false;
         self.vp_sent = false;
@@ -2210,6 +2429,7 @@ impl PbDraw {
         self.binds = 0;
         self.wseq = 0;
         self.zr.clear();
+        self.zr_clock = 0;
         self.tex.fill(PbTex::default());
         self.tex_count = 0;
         self.tex_use_seq = 0;
@@ -2230,14 +2450,20 @@ impl PbDraw {
         self.vb_drawn.fill(0);
         self.vb_z.fill(0);
         self.coh_done_seen = 0;
+        self.wb_done_seen = 0;
         self.guard_drops_seen = 0;
+        self.store_ask = false;
+        self.over_pa = 0;
+        self.over_len = 0;
         self.copy_active = false;
         self.copy_src_pa = 0;
         self.copy_dst_pa = 0;
         self.copy_len = 0;
 
-        self.shared.pend_head.store(0, Ordering::Release);
-        self.shared.pend_tail.store(0, Ordering::Release);
+        self.shared.fq.reset();
+        self.shared.owed_ns.store(0, Ordering::Release);
+        self.shared.owed_pa.store(0, Ordering::Release);
+        self.shared.owed_due.store(0, Ordering::Release);
         self.shared.ahead_pa.store(0, Ordering::Release);
         self.shared.flipped_pa.store(0, Ordering::Release);
         self.shared.shown_ns.store(0, Ordering::Release);
@@ -2766,6 +2992,8 @@ impl PbDraw {
         self.vp_sent = false;
         self.bound_rt = 0;
         self.bound_ds = 0;
+        self.clip_empty = false;
+        self.rt_xa = false;
         self.rt_cache_valid = false;
     }
 
@@ -2900,9 +3128,33 @@ impl PbDraw {
             .map(|(i, _)| i)
     }
 
+    #[inline]
+    const fn small_target(w: u32, h: u32) -> bool {
+        (w as u64).saturating_mul(h as u64) <= SMALL_PIXELS as u64
+    }
+
+    fn obj_room(&self, small: bool) -> bool {
+        if self.objs.len() >= MAX_ALL_OBJS {
+            return false;
+        }
+        let limit = if small { MAX_SMALL_OBJS } else { MAX_OBJS };
+        if self.objs.len() < limit {
+            return true;
+        }
+        let count = self
+            .objs
+            .iter()
+            .filter(|o| !o.owner && o.parent == 0 && Self::small_target(o.w, o.h) == small)
+            .count();
+        count < limit
+    }
+
     fn free_object_at(&mut self, idx: usize, io: &mut PbDrawIo<'_>) {
         self.rt_cache_valid = false;
         let obj = self.objs.swap_remove(idx);
+        if obj.inner && obj.bytes != 0 {
+            io.barrier.set_inner_pages(obj.pa, obj.bytes, false);
+        }
         self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
         if self.bound_rt == obj.id {
             self.bound_rt = 0;
@@ -2917,24 +3169,49 @@ impl PbDraw {
         self.shared.nobjs.store(self.objs.len() as u32, Ordering::Relaxed);
     }
 
-    fn evict_one_object(&mut self, keep_lo: u32, keep_hi: u32, io: &mut PbDrawIo<'_>) -> bool {
-        let victim = self
-            .objs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                !o.owner
-                    && o.parent == 0
-                    && o.id != self.bound_rt
-                    && o.id != self.bound_ds
-                    && o.id != self.shown_id
-                    && !(keep_hi > keep_lo && o.pa >= keep_lo && o.pa < keep_hi)
-                    && !self.zr.iter().any(|z| z.src_id == o.id)
-            })
-            .min_by_key(|(_, o)| o.bound)
-            .map(|(i, _)| i);
+    /// Lands unlanded GPU writes of the object at `idx` into guest RAM before
+    /// its table slot is reassigned to another target.
+    fn slot_give(&mut self, idx: usize, io: &mut PbDrawIo<'_>) {
+        let id = self.objs[idx].id;
+        let v = self.writeback_surf(idx, io);
+        if v != 0 {
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(v, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+        if let Some(cur) = self.obj_index_by_id(id) {
+            self.free_object_at(cur, io);
+        }
+    }
+
+    fn evict_one_object(
+        &mut self,
+        keep_lo: u32,
+        keep_hi: u32,
+        prefer_small: Option<bool>,
+        io: &mut PbDrawIo<'_>,
+    ) -> bool {
+        let pick = |match_small: Option<bool>| {
+            self.objs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    !o.owner
+                        && o.parent == 0
+                        && o.id != self.bound_rt
+                        && o.id != self.bound_ds
+                        && o.id != self.shown_id
+                        && !(keep_hi > keep_lo && o.pa >= keep_lo && o.pa < keep_hi)
+                        && !self.zr.iter().any(|z| z.src_id == o.id)
+                        && match_small.is_none_or(|sm| Self::small_target(o.w, o.h) == sm)
+                })
+                .min_by_key(|(_, o)| o.bound)
+                .map(|(i, _)| i)
+        };
+        let victim = pick(prefer_small).or_else(|| pick(None));
         if let Some(i) = victim {
-            self.free_object_at(i, io);
+            self.slot_give(i, io);
             true
         } else {
             false
@@ -2943,7 +3220,8 @@ impl PbDraw {
 
     fn owners_release(&mut self, io: &mut PbDrawIo<'_>) {
         for _ in 0..2 {
-            if self.objs.len() + 16 <= MAX_OBJS {
+            let tree = self.objs.iter().filter(|o| o.owner || o.parent != 0).count();
+            if self.objs.len() + 16 <= MAX_ALL_OBJS && tree + 16 <= MAX_TREE_OBJS {
                 return;
             }
             let mut best: Option<(usize, u64)> = None;
@@ -2978,7 +3256,8 @@ impl PbDraw {
             };
             let owner_id = self.objs[owner_idx].id;
             // Convert each child face view back into a standalone image,
-            // preserving its rendered pixels via copy before destroying the owner.
+            // preserving its rendered pixels via copy and rebinding coherence
+            // tracking before destroying the owner.
             for idx in 0..self.objs.len() {
                 if self.objs[idx].parent != owner_id {
                     continue;
@@ -2988,6 +3267,11 @@ impl PbDraw {
                 self.objs[idx].id = new_id;
                 self.objs[idx].parent = 0;
                 self.objs[idx].face = 0;
+                for c in &mut self.coh {
+                    if c.in_use && c.obj_id == was {
+                        c.obj_id = new_id;
+                    }
+                }
                 let v = self.objs[idx];
                 let sdesc = HleSurfDesc {
                     id: new_id,
@@ -3048,8 +3332,14 @@ impl PbDraw {
     }
 
     fn object_new(&mut self, mut desc: HleSurfDesc, io: &mut PbDrawIo<'_>) -> usize {
-        if self.objs.len() >= MAX_OBJS {
-            let _ = self.evict_one_object(0, 0, io);
+        let is_tree = desc.parent != 0 || desc.faces > 1 || desc.levels > 1;
+        let small = Self::small_target(desc.w, desc.h);
+        if is_tree {
+            if self.objs.len() >= MAX_ALL_OBJS {
+                let _ = self.evict_one_object(0, 0, None, io);
+            }
+        } else if !self.obj_room(small) {
+            let _ = self.evict_one_object(0, 0, Some(small), io);
         }
         self.ensure_device(io, false);
         if desc.parent == 0
@@ -3102,6 +3392,15 @@ impl PbDraw {
             lvl_w: [0; 16],
             rows_written: 0,
             rows_anew: false,
+            inner: false,
+            mem_whole: 0,
+            rows_mem: 0,
+            rows_mem_w: 0,
+            rows_mem_h: 0,
+            z_vread: false,
+            z_landed: 0,
+            z_sum: 0,
+            z_sum_ok: false,
         };
         self.objs.push(obj);
         self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
@@ -3183,8 +3482,26 @@ impl PbDraw {
         if head != self.objs[idx].frees_head && self.objs[idx].rows_written != 0 {
             self.objs[idx].rows_anew = true;
         }
+        let frees = io.barrier.frees(pa, bytes);
+        self.objs[idx].inner = self.objs[idx].inner && frees == self.objs[idx].frees_seen;
         self.objs[idx].frees_head = head;
-        self.objs[idx].frees_seen = io.barrier.frees(pa, bytes);
+        self.objs[idx].frees_seen = frees;
+    }
+
+    fn z_inner_sum(o: &PbObj, io: &PbDrawIo<'_>) -> u64 {
+        if o.bytes == 0 || (o.pa >> 12) + 2 > (o.pa.saturating_add(o.bytes) - 1) >> 12 {
+            return 0;
+        }
+        let (sum, w0, wl) = io.barrier.wseq_sum(o.pa, o.bytes);
+        sum.wrapping_sub(u64::from(w0)).wrapping_sub(u64::from(wl))
+    }
+
+    fn z_snap(o: &mut PbObj, io: &PbDrawIo<'_>) {
+        if o.bytes != 0 {
+            let _ = io.barrier.mem_written(io.barrier_host, o.pa, o.bytes);
+        }
+        o.z_sum = Self::z_inner_sum(o, io);
+        o.z_sum_ok = true;
     }
 
     fn obj_gpu_rows(&mut self, idx: usize, end: u64) {
@@ -3370,6 +3687,32 @@ impl PbDraw {
         self.obj_ensure(pa, xfmt, w, h, pitch, io)
     }
 
+    fn object_as(&mut self, idx: usize, xfmt: u32, io: &mut PbDrawIo<'_>) -> usize {
+        if self.objs[idx].xfmt != xfmt && xfmt == xfmt_alpha(xfmt) {
+            self.objs[idx].xfmt = xfmt;
+            let o = self.objs[idx];
+            let desc = HleSurfDesc {
+                id: o.id,
+                xfmt: o.xfmt,
+                w: o.w,
+                h: o.h,
+                pa: o.pa,
+                pitch: o.pitch,
+                role: 0,
+                parent: o.parent,
+                levels: o.levels,
+                faces: o.faces,
+                level: o.level,
+                face: o.face,
+                native: u16::from(o.native),
+            };
+            let _ = io.fe.reserve(HleCmd::ObjCreate(HleCmdObj { s: desc }));
+            io.fe.commit();
+            self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
+        }
+        idx
+    }
+
     fn obj_ensure(
         &mut self,
         pa: u32,
@@ -3379,16 +3722,17 @@ impl PbDraw {
         pitch: u32,
         io: &mut PbDrawIo<'_>,
     ) -> usize {
-        // Exact match (swizzled) or tallest linear surface with same PA, format,
-        // pitch, width, and height >= h.
+        // Exact match (swizzled) or tallest linear surface with same PA, format
+        // (aliasing X8R8G8B8 with A8R8G8B8), pitch, width, and height >= h.
+        let alpha_xfmt = xfmt_alpha(xfmt);
         let mut best: Option<(usize, u64)> = None;
         for (i, o) in self.objs.iter().enumerate() {
-            if o.owner || o.pa != pa || o.xfmt != xfmt || o.pitch != pitch {
+            if o.owner || o.pa != pa || xfmt_alpha(o.xfmt) != alpha_xfmt || o.pitch != pitch {
                 continue;
             }
             if pitch == 0 && o.w == w && o.h == h {
                 self.objs[i].last_swap = self.swaps;
-                return i;
+                return self.object_as(i, xfmt, io);
             }
             if pitch != 0 && o.w == w && o.h >= h {
                 let area = u64::from(o.w) * u64::from(o.h);
@@ -3399,7 +3743,7 @@ impl PbDraw {
         }
         if let Some((idx, _)) = best {
             self.objs[idx].last_swap = self.swaps;
-            return idx;
+            return self.object_as(idx, xfmt, io);
         }
 
         let native = self.is_native_key(pa, xfmt, pitch, w, h);
@@ -3442,6 +3786,7 @@ impl PbDraw {
 
         if pitch != 0 {
             let span = pitch.saturating_mul(h);
+            self.coh_land_over(pa, span, io);
             self.rt_mem_taken(pa, span, io);
             let _ = io.barrier.mem_written(io.barrier_host, pa, span);
             self.objs[new_idx].edge_hash = Self::span_edges_set(pa, span, io);
@@ -3959,6 +4304,9 @@ impl PbDraw {
             }
             if let Some(di) = self.rt_cache_di {
                 self.objs[di].bound = b;
+                if self.objs[di].z_vread {
+                    Self::z_snap(&mut self.objs[di], io);
+                }
             }
             return (self.bound_rt, self.bound_ds);
         }
@@ -3975,6 +4323,10 @@ impl PbDraw {
         let clip_w = (clip_h >> 16) & 0xFFFF;
         let clip_y = clip_v & 0xFFFF;
         let clip_ht = (clip_v >> 16) & 0xFFFF;
+        self.clip_empty = !swz && (clip_w == 0 || clip_ht == 0);
+        if self.clip_empty {
+            return (self.bound_rt, self.bound_ds);
+        }
 
         let (mut w, mut h) = if swz {
             (1u32 << ((sf >> 16) & 0xF), 1u32 << ((sf >> 24) & 0xF))
@@ -4048,6 +4400,9 @@ impl PbDraw {
             if (rt_id != 0 && o.id == rt_id) || (ds_id != 0 && o.id == ds_id) {
                 o.bound = b;
                 o.last_swap = sw;
+                if ds_id != 0 && o.id == ds_id && o.z_vread {
+                    Self::z_snap(o, io);
+                }
             }
         }
 
@@ -4099,6 +4454,14 @@ impl PbDraw {
             cpitch
         } else {
             0
+        };
+        self.rt_xa = if rt_id != 0
+            && col_xfmt != 0
+            && let Some(xi) = self.obj_index_by_id(rt_id)
+        {
+            self.objs[xi].xfmt != col_xfmt && self.objs[xi].xfmt == xfmt_alpha(col_xfmt)
+        } else {
+            false
         };
 
         if rt_id != self.bound_rt || ds_id != self.bound_ds {
@@ -4212,6 +4575,54 @@ impl PbDraw {
     }
 
     /// Uploads CPU-written linear rows into a render target when guest RAM
+    /// Computes contiguous dirty row runs of linear target `o` by walking
+    /// 4 KiB pages and clearing only inner pages actually observed dirty.
+    fn obj_cpu_rows(o: &PbObj, take: bool, io: &PbDrawIo<'_>) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let span = o.pitch.saturating_mul(o.h);
+        if span == 0 || o.pitch == 0 {
+            return runs;
+        }
+        let lo = o.pa;
+        let hi = lo.saturating_add(span);
+        let p0 = lo & !4095u32;
+        let pl = hi.saturating_sub(1) & !4095u32;
+        let mut p = p0;
+        loop {
+            let s0 = lo.max(p);
+            let s1 = hi.min(p.saturating_add(4096));
+            let edge = p == p0 || p == pl;
+            let dirty = if edge {
+                io.back.mem_dirty(p)
+                    && Self::span_hash(s0, s1.saturating_sub(s0), io)
+                        != o.edge_hash[usize::from(p != p0)]
+            } else if take {
+                io.barrier.mem_written(io.barrier_host, p, 4096)
+            } else {
+                io.back.mem_dirty(p)
+            };
+            if dirty {
+                let y0 = (s0.saturating_sub(lo)) / o.pitch;
+                let y1 = o.h.min((s1.saturating_sub(lo).saturating_add(o.pitch - 1)) / o.pitch);
+                if y1 > y0 {
+                    if let Some(last) = runs.last_mut()
+                        && y0 <= last.1
+                    {
+                        last.1 = last.1.max(y1);
+                    } else {
+                        runs.push((y0, y1));
+                    }
+                }
+            }
+            if p == pl {
+                break;
+            }
+            p = p.wrapping_add(4096);
+        }
+        runs
+    }
+
+    /// Uploads CPU-written linear rows into a render target when guest RAM
     /// pages have been written since the last GPU upload/render. Returns `true`
     /// if any bytes were uploaded.
     fn maybe_upload_cpu_target(&mut self, obj_idx: usize, io: &mut PbDrawIo<'_>) -> bool {
@@ -4220,16 +4631,27 @@ impl PbDraw {
             return false;
         }
         let span = o.pitch.saturating_mul(o.h);
-        if !o.cpu_dirty && !Self::span_written(o.pa, span, o.edge_hash, io) {
-            return false;
-        }
-        let rect = [HleRect { x1: 0, y1: 0, x2: o.w as i32, y2: o.h as i32 }];
-        let pts = [[0i32, 0i32]];
+        let runs = if o.cpu_dirty {
+            let _ = io.barrier.mem_written(io.barrier_host, o.pa, span);
+            vec![(0u32, o.h)]
+        } else {
+            let r = Self::obj_cpu_rows(&o, true, io);
+            if r.is_empty() {
+                return false;
+            }
+            r
+        };
+        let whole = runs.len() == 1 && runs[0].0 == 0 && runs[0].1 >= o.h;
+        let rects: Vec<HleRect> = runs
+            .iter()
+            .map(|&(y0, y1)| HleRect { x1: 0, y1: y0 as i32, x2: o.w as i32, y2: y1 as i32 })
+            .collect();
+        let pts: Vec<[i32; 2]> = runs.iter().map(|&(y0, _)| [0i32, y0 as i32]).collect();
         let res_host = BackResHost { back: io.back };
         let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
         self.pbres.res_upload(
             UploadTarget { id: o.id, pa: o.pa, pitch: o.pitch },
-            &rect,
+            &rects,
             &pts,
             io.barrier,
             io.barrier_host,
@@ -4242,6 +4664,9 @@ impl PbDraw {
         self.objs[obj_idx].has_gpu = true;
         self.objs[obj_idx].write_gen = wseq;
         self.objs[obj_idx].synced = wseq;
+        if whole || o.mem_whole == o.write_gen {
+            self.objs[obj_idx].mem_whole = wseq;
+        }
         self.rt_uploads += 1;
         true
     }
@@ -4353,15 +4778,23 @@ impl PbDraw {
     fn coh_arm(&mut self, obj: PbObj, io: &PbDrawIo<'_>) {
         // Only guard non-display, non-owner/child colour targets that are
         // swizzled or larger than WRITEBACK_MAX and not CPU-shared.
-        if obj.depth
+        let kept = !(obj.depth
             || obj.display
             || obj.parent != 0
             || obj.levels > 1
             || obj.faces > 1
             || obj.bytes == 0
             || obj.pa == 0
-            || (!obj.swz && (obj.bytes <= WRITEBACK_MAX || obj.cpu_used))
+            || (!obj.swz && (obj.bytes <= WRITEBACK_MAX || obj.cpu_used)));
+        if obj.pitch != 0
+            && obj.bytes != 0
+            && let Some(idx) = self.obj_index_by_id(obj.id)
+            && self.objs[idx].inner == kept
         {
+            io.barrier.set_inner_pages(obj.pa, obj.bytes, !kept);
+            self.objs[idx].inner = !kept;
+        }
+        if !kept {
             return;
         }
         if let Some(i) = self.coh_find_obj(obj.id) {
@@ -4402,29 +4835,133 @@ impl PbDraw {
         None
     }
 
-    fn coh_drain(&mut self, io: &PbDrawIo<'_>) {
-        let done_now = self.shared.coh_lands_done.load(Ordering::Acquire);
-        if done_now == self.coh_done_seen {
+    fn wb_alloc_note_slot(&self, obj_id: u32, pa: u32, len: u32, val: u64) -> Option<u32> {
+        let mut slots = self.shared.wb_notes_mu.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, s) in slots.iter_mut().enumerate() {
+            if !s.in_use {
+                *s = WbNoteSlot { in_use: true, obj_id, pa, len, val, done: false, landed: false };
+                return Some(i as u32);
+            }
+        }
+        None
+    }
+
+    fn wb_wait(&mut self, pa: u32, len: u32, io: &PbDrawIo<'_>) {
+        if len == 0 {
             return;
         }
-        self.coh_done_seen = done_now;
-        let mut landed_ranges = Vec::new();
+        let done = io.back.timeline_completed();
+        let mut need = 0u64;
         {
-            let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
-            for s in slots.iter_mut() {
-                if s.in_use && s.done {
-                    if s.landed {
-                        landed_ranges.push((s.pa, s.len));
-                    }
-                    *s = CohLandSlot::default();
+            let slots = self.shared.wb_notes_mu.lock().unwrap_or_else(|e| e.into_inner());
+            for s in slots.iter() {
+                if s.in_use
+                    && !s.done
+                    && s.val > done
+                    && ranges_overlap(s.pa, u64::from(s.len), pa, u64::from(len))
+                {
+                    need = need.max(s.val);
                 }
             }
         }
-        for (pa, len) in landed_ranges {
-            let edges = Self::span_edges_set(pa, len, io);
-            for o in &mut self.objs {
-                if o.pa == pa && o.bytes == len {
-                    o.edge_hash = edges;
+        if need > done {
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(need, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+    }
+
+    fn coh_land_over(&mut self, pa: u32, len: u32, io: &mut PbDrawIo<'_>) {
+        if len == 0 || !self.dev_up {
+            return;
+        }
+        let best_id = self
+            .objs
+            .iter()
+            .filter(|o| {
+                o.has_gpu
+                    && !o.owner
+                    && !o.depth
+                    && !is_dxt_xfmt(o.xfmt)
+                    && o.write_gen > o.synced
+                    && !(o.pa == pa && o.bytes == len)
+                    && !Self::obj_superseded(o)
+                    && !Self::obj_freed(o, io)
+                    && ranges_overlap(o.pa, u64::from(o.bytes), pa, u64::from(len))
+            })
+            .max_by_key(|o| o.write_gen)
+            .map(|o| o.id);
+        let mut wait_v = 0u64;
+        if let Some(id) = best_id
+            && let Some(idx) = self.obj_index_by_id(id)
+        {
+            self.over_pa = pa;
+            self.over_len = len;
+            wait_v = self.writeback_surf(idx, io);
+            self.over_len = 0;
+        }
+        self.wb_wait(pa, len, io);
+        if wait_v != 0 && io.back.timeline_completed() < wait_v {
+            io.back.back_urgent();
+            let _ = io.back.timeline_wait(wait_v, u64::MAX);
+            self.coh_waits += 1;
+            self.coh_drain(io);
+        }
+    }
+
+    fn coh_drain(&mut self, io: &PbDrawIo<'_>) {
+        let done_now = self.shared.coh_lands_done.load(Ordering::Acquire);
+        if done_now != self.coh_done_seen {
+            self.coh_done_seen = done_now;
+            let mut landed_ranges = Vec::new();
+            {
+                let mut slots = self.shared.coh_lands_mu.lock().unwrap_or_else(|e| e.into_inner());
+                for s in slots.iter_mut() {
+                    if s.in_use && s.done {
+                        if s.landed {
+                            landed_ranges.push((s.pa, s.len));
+                        }
+                        *s = CohLandSlot::default();
+                    }
+                }
+            }
+            for (pa, len) in landed_ranges {
+                let edges = Self::span_edges_set(pa, len, io);
+                for o in &mut self.objs {
+                    if o.pa == pa && o.bytes == len {
+                        o.edge_hash = edges;
+                    }
+                }
+            }
+        }
+        let wb_now = self.shared.wb_notes_done.load(Ordering::Acquire);
+        if wb_now != self.wb_done_seen {
+            self.wb_done_seen = wb_now;
+            let mut landed_wb = Vec::new();
+            {
+                let mut slots = self.shared.wb_notes_mu.lock().unwrap_or_else(|e| e.into_inner());
+                for s in slots.iter_mut() {
+                    if s.in_use && s.done {
+                        if s.landed {
+                            landed_wb.push((s.obj_id, s.pa, s.len));
+                        }
+                        *s = WbNoteSlot::default();
+                    }
+                }
+            }
+            for (obj_id, pa, len) in landed_wb {
+                let edges = Self::span_edges_set(pa, len, io);
+                if obj_id != 0 {
+                    if let Some(idx) = self.obj_index_by_id(obj_id) {
+                        self.objs[idx].edge_hash = edges;
+                    }
+                } else {
+                    for o in &mut self.objs {
+                        if o.pa == pa && o.bytes == len {
+                            o.edge_hash = edges;
+                        }
+                    }
                 }
             }
         }
@@ -4457,6 +4994,9 @@ impl PbDraw {
         let res_host = BackResHost { back: io.back };
         let caps = io.back.caps();
         let val = io.fe.next_value();
+        let keep_hot = u32::from(self.store_ask || self.over_len != 0);
+        let need_pa = if self.over_len != 0 { self.over_pa } else { 0 };
+        let need_len = self.over_len;
 
         if obj.swz {
             let off_plus1 =
@@ -4479,11 +5019,14 @@ impl PbDraw {
                 fb_len: len,
                 rows: 0,
                 view: 0,
+                keep_hot,
+                need_pa,
+                need_len,
             };
             let _ = io.fe.reserve(HleCmd::Readback(rb));
             io.fe.commit();
             let _ = io.back.land_swizzled(val, arena_off, obj.pa, obj.w, obj.h, bpp);
-        } else if caps.res.zero_copy {
+        } else if caps.res.zero_copy && keep_hot == 0 {
             let rb = HleCmdReadback {
                 value: val,
                 surf: obj.id,
@@ -4498,6 +5041,9 @@ impl PbDraw {
                 fb_len: 0,
                 rows: land_rows,
                 view: 0,
+                keep_hot: 0,
+                need_pa: 0,
+                need_len: 0,
             };
             let _ = io.fe.reserve(HleCmd::Readback(rb));
             io.fe.commit();
@@ -4521,6 +5067,9 @@ impl PbDraw {
                 fb_len: 0,
                 rows: land_rows,
                 view: 0,
+                keep_hot,
+                need_pa,
+                need_len,
             };
             if io.back.land_linear(val, fb - 1, obj.pa, len, obj.pitch, land_rows) {
                 rb.fb = fb;
@@ -4533,6 +5082,9 @@ impl PbDraw {
 
         if let Some(tok) = self.coh_alloc_land_slot(obj.pa, len) {
             let _ = io.back.land_note(val, false, tok);
+        }
+        if let Some(wb_tok) = self.wb_alloc_note_slot(obj.id, obj.pa, len, val) {
+            let _ = io.back.land_note(val, true, wb_tok);
         }
         io.barrier.guard_landing(obj.pa, obj.bytes, val);
         self.coh_lands += 1;
@@ -4557,6 +5109,9 @@ impl PbDraw {
         if val != 0 {
             self.writebacks += 1;
             self.objs[obj_idx].synced = obj.write_gen;
+            if rows >= obj.h || obj.rows_written == 0 {
+                self.objs[obj_idx].mem_whole = obj.write_gen;
+            }
         }
         val
     }
@@ -4654,7 +5209,18 @@ impl PbDraw {
                 continue;
             };
             let o = self.objs[idx];
+            if o.z_landed == o.write_gen {
+                continue;
+            }
             if Self::obj_freed(&o, io) {
+                self.objs[idx].z_landed = o.write_gen;
+                continue;
+            }
+            self.objs[idx].z_vread = true;
+            if self.swaps.saturating_sub(o.last_swap) > 1
+                || (o.z_sum_ok && Self::z_inner_sum(&o, io) != o.z_sum)
+            {
+                self.objs[idx].z_landed = o.write_gen;
                 continue;
             }
             let Some(zid) = self.zread_resolve(o.pa, XFMT_LIN_A8R8G8B8, o.w, o.h, o.pitch, io)
@@ -4686,6 +5252,7 @@ impl PbDraw {
                 && let Some(i_now) = self.obj_index_by_id(id)
             {
                 self.objs[i_now].synced = o.write_gen;
+                self.objs[i_now].z_landed = o.write_gen;
             }
         }
         if last != 0 {
@@ -4770,10 +5337,12 @@ impl PbDraw {
         } else {
             None
         };
-        if let Some((pa, len, _read)) = fill_req {
+        if let Some((pa, len, read)) = fill_req {
             self.run_close(io);
             let val = if self.dev_up {
+                self.store_ask = !read;
                 let lv = self.writeback_range_ex(pa, len, true, io);
+                self.store_ask = false;
                 if lv != 0 {
                     self.kick(io);
                 }
@@ -4916,7 +5485,12 @@ impl PbDraw {
             return None;
         }
         if let Some(i) = self.objs.iter().position(|o| {
-            !o.owner && o.pa == pa && o.xfmt == xfmt && o.pitch == pitch && o.w == w && o.h >= h
+            !o.owner
+                && o.pa == pa
+                && xfmt_alpha(o.xfmt) == xfmt_alpha(xfmt)
+                && o.pitch == pitch
+                && o.w == w
+                && o.h >= h
         }) {
             return Some(i);
         }
@@ -4937,7 +5511,7 @@ impl PbDraw {
         let (_, pitch, xfmt, _, _) = io.back.display_mode_get();
         let fb_layout = |o: &PbObj| -> bool {
             if pitch != 0 {
-                o.xfmt == xfmt && o.pitch == pitch
+                xfmt_alpha(o.xfmt) == xfmt_alpha(xfmt) && o.pitch == pitch
             } else {
                 o.pitch != 0 && !o.depth && !is_dxt_xfmt(o.xfmt)
             }
@@ -4997,6 +5571,7 @@ impl PbDraw {
             value: val,
             swap_id,
             surf: obj.id,
+            pa: obj.pa,
             dump_off: HLE_SWAP_NO_DUMP,
             src_w,
             src_h,
@@ -5021,32 +5596,8 @@ impl PbDraw {
     }
 
     fn present_flipped(&mut self, io: &PbDrawIo<'_>) -> bool {
-        let mut tail = self.shared.pend_tail.load(Ordering::Acquire);
-        let swap_id = loop {
-            let head = self.shared.pend_head.load(Ordering::Acquire);
-            let mut take = head;
-            let mut i = tail;
-            while i != head {
-                if self.shared.pend_flipped[(i as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire)
-                {
-                    take = i;
-                }
-                i = i.wrapping_add(1);
-            }
-            if take == head {
-                return false;
-            }
-            let id =
-                self.shared.pend_swap[(take as usize) & (PEND_SLOTS - 1)].load(Ordering::Acquire);
-            match self.shared.pend_tail.compare_exchange(
-                tail,
-                take.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break id,
-                Err(cur) => tail = cur,
-            }
+        let Some(frame) = self.shared.fq.take_flipped() else {
+            return false;
         };
         let now = io.back.now_ns();
         self.shared.shown_ns.store(now as i64, Ordering::Relaxed);
@@ -5054,11 +5605,39 @@ impl PbDraw {
         io.back.frame_flipped();
         let due = io.back.flip_vblank_ns();
         if due != 0 {
-            io.back.disp_present_at(swap_id, due);
+            io.back.disp_present_at(frame.id, due);
         } else {
-            io.back.disp_present(swap_id);
+            io.back.disp_present(frame.id);
         }
         true
+    }
+
+    fn flip_owed(&self, pa: u32, io: &PbDrawIo<'_>) {
+        if self.shared.owed_ns.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let owed = self.shared.owed_ns.swap(0, Ordering::AcqRel);
+        let now = io.back.now_ns() as i64;
+        let due = self.shared.owed_due.load(Ordering::Relaxed);
+        if owed == 0
+            || now.saturating_sub(owed) > OWED_NS
+            || self.shared.owed_pa.load(Ordering::Relaxed) != pa
+        {
+            return;
+        }
+        let Some(frame) = self.shared.fq.take(pa, false, false) else {
+            return;
+        };
+        self.shared.flipped_ns.store(now, Ordering::Relaxed);
+        self.shared.shown_ns.store(now, Ordering::Relaxed);
+        self.shared.frames_taken.fetch_add(1, Ordering::AcqRel);
+        io.back.frame_shown(frame.at.wrapping_add(1), frame.ns);
+        io.back.frame_flipped();
+        if due > 0 {
+            io.back.disp_present_at(frame.id, due);
+        } else {
+            io.back.disp_present(frame.id);
+        }
     }
 
     fn kick(&mut self, io: &mut PbDrawIo<'_>) {
@@ -5140,6 +5719,7 @@ impl PbDraw {
             value: val,
             swap_id,
             surf: obj.id,
+            pa: obj.pa,
             dump_off: HLE_SWAP_NO_DUMP,
             src_w,
             src_h,
@@ -5152,17 +5732,8 @@ impl PbDraw {
         io.fe.commit();
 
         let flipped = self.shared.flipped_pa.swap(0, Ordering::AcqRel);
-        let head = self.shared.pend_head.load(Ordering::Acquire);
-        let tail = self.shared.pend_tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) < PEND_SLOTS as u32 {
-            let slot = (head as usize) & (PEND_SLOTS - 1);
-            self.shared.pend_swap[slot].store(swap_id, Ordering::Release);
-            self.shared.pend_pa[slot].store(obj.pa, Ordering::Release);
-            self.shared.pend_flipped[slot]
-                .store(obj.pa != 0 && flipped == obj.pa, Ordering::Release);
-            self.shared.pend_ns[slot].store(now as i64, Ordering::Release);
-            self.shared.pend_head.store(head.wrapping_add(1), Ordering::Release);
-        }
+        self.shared.fq.put(swap_id, obj.pa, now as i64, obj.pa != 0 && flipped == obj.pa);
+        self.flip_owed(obj.pa, io);
         self.swap_wseq = self.wseq;
         self.shared.ahead_pa.store(0, Ordering::Release);
         self.shared.last_swap_val.store(val, Ordering::Release);
@@ -5230,19 +5801,7 @@ impl PbDraw {
             return;
         }
         // Drop any stale pending flips that this scanout supersedes.
-        let mut tail = self.shared.pend_tail.load(Ordering::Acquire);
-        let head = self.shared.pend_head.load(Ordering::Acquire);
-        while tail != head {
-            match self.shared.pend_tail.compare_exchange(
-                tail,
-                head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(cur) => tail = cur,
-            }
-        }
+        self.shared.fq.drop_all();
         self.present_at(obj_idx, 0, io);
         self.pcrtc_presents += 1;
         self.sync_shared_stats();
@@ -5253,6 +5812,9 @@ impl PbDraw {
     fn clear(&mut self, mask: u32, io: &mut PbDrawIo<'_>) {
         self.run_close(io);
         let (rt_id, ds_id) = self.bind_targets(io);
+        if self.clip_empty {
+            return;
+        }
         let rect_h = self.reg(0x1D98);
         let rect_v = self.reg(0x1D9C);
         let ax = self.aa_x.max(1) as i32;
@@ -5436,10 +5998,10 @@ impl PbDraw {
         let Some(ri) = res_info(&desc) else {
             return;
         };
-        let h5 = [ri.common, pa, 0, ri.format, ri.size];
+        let hdr = [ri.common, pa, 0, ri.format, ri.size, pitch];
         let res_host = BackResHost { back: io.back };
         let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
-        let Some((arena_off, ow, oh)) = self.pbres.overlay_upload(h5, &mut res_io) else {
+        let Some((arena_off, ow, oh)) = self.pbres.overlay_upload_hdr(hdr, &mut res_io) else {
             return;
         };
 
@@ -5479,10 +6041,12 @@ impl PbDraw {
             let val = io.fe.next_value();
             self.swap_id = self.swap_id.wrapping_add(1);
             let swap_id = self.swap_id;
+            let surf_pa = self.objs.iter().find(|o| o.id == surf_id).map_or(0, |o| o.pa);
             let _ = io.fe.reserve(HleCmd::Swap(HleCmdSwap {
                 value: val,
                 swap_id,
                 surf: surf_id,
+                pa: surf_pa,
                 dump_off: HLE_SWAP_NO_DUMP,
                 src_w,
                 src_h,
@@ -5660,12 +6224,85 @@ impl PbDraw {
         };
 
         let src_id = src_idx.map_or(0, |i| self.objs[i].id);
+        let ix = desc.src_x.max(0) as u32;
+        let iy = desc.src_y.max(0) as u32;
         let ox = desc.dst_x.max(0) as u32;
         let oy = desc.dst_y.max(0) as u32;
+
+        // Whole-block copy of a swizzled target's bytes into a destination of
+        // matching size stays on the GPU even when `desc.bpp` differs.
+        if let Some(si) = src_idx {
+            let so = self.objs[si];
+            let slen = if so.pitch == 0 {
+                so.w.saturating_mul(so.h).saturating_mul(surf_bpp(so.xfmt))
+            } else {
+                0
+            };
+            let dst_ok = dst_idx.is_none_or(|di| {
+                let d = self.objs[di];
+                d.pitch == 0 && d.xfmt == so.xfmt && d.w == so.w && d.h == so.h
+            });
+            if slen != 0
+                && ix == 0
+                && iy == 0
+                && ox == 0
+                && oy == 0
+                && u64::from(desc.w) * u64::from(desc.bpp) * u64::from(desc.h) == u64::from(slen)
+                && (desc.h == 1
+                    || (desc.src_pitch == desc.w * desc.bpp && desc.dst_pitch == desc.w * desc.bpp))
+                && spa == so.pa
+                && u64::from(dpa) + u64::from(slen) <= self.ram_bytes(io)
+                && dst_ok
+            {
+                let did = if let Some(di) = dst_idx {
+                    self.objs[di].id
+                } else {
+                    let ni = self.obj_ensure(dpa, so.xfmt, so.w, so.h, 0, io);
+                    self.objs[ni].id
+                };
+                if let (Some(si_now), Some(_di_now)) =
+                    (self.obj_index_by_id(src_id), self.obj_index_by_id(did))
+                    && did != src_id
+                {
+                    let so_now = self.objs[si_now];
+                    let mut rect = [HleRect::default(); HLE_CMD_MAX_RECTS];
+                    rect[0] = HleRect { x1: 0, y1: 0, x2: so_now.w as i32, y2: so_now.h as i32 };
+                    let _ = io.fe.reserve(HleCmd::Copy(HleCmdCopy {
+                        src: src_id,
+                        dst: did,
+                        resolve: 0,
+                        dst_level: 0,
+                        nrects: 1,
+                        rect,
+                        x: [0; HLE_CMD_MAX_RECTS],
+                        y: [0; HLE_CMD_MAX_RECTS],
+                    }));
+                    io.fe.commit();
+                    let val = io.fe.last_value() + 1;
+                    self.mark_target_written(did, val, io);
+                    if let Some(di_cur) = self.obj_index_by_id(did) {
+                        self.objs[di_cur].mem_pitch = 0;
+                        self.obj_gpu_rows(di_cur, u64::from(self.objs[di_cur].h));
+                    }
+                    self.coh_copies += 1;
+                    self.sync_shared_stats();
+                    return true;
+                }
+            }
+        }
+
+        // Verify the blit's pixel units and row pitch match the source surface
+        // so byte-mode copies over a wider-bpp target fall back to guest RAM.
+        let units = src_idx.is_some_and(|si| {
+            let s = self.objs[si];
+            surf_bpp(s.xfmt) == desc.bpp
+                && (desc.h <= 1 || desc.src_pitch == 0 || s.pitch == desc.src_pitch)
+        });
         let nw =
             if ox + desc.w <= desc.dst_pitch / desc.bpp { desc.dst_pitch / desc.bpp } else { 0 };
         let nh = oy + desc.h;
-        if let Some(si) = src_idx
+        if units
+            && let Some(si) = src_idx
             && self.objs[si].pitch != 0
             && dst_idx.is_none()
             && desc.dst_pitch != 0
@@ -5693,9 +6330,19 @@ impl PbDraw {
         };
         let src = self.objs[si];
         let dst = self.objs[di];
-        if src.pitch == 0 || dst.pitch == 0 || src.id == dst.id {
+        if !units || src.pitch == 0 || dst.pitch == 0 || src.id == dst.id {
             let _ = self.maybe_upload_cpu_target(si, io);
             let _ = self.maybe_upload_cpu_target(di, io);
+            return false;
+        }
+        // If guest RAM already holds these source rows from an earlier memory
+        // blit, prefer the RAM copy path when the destination is not already GPU-live.
+        if src.rows_mem != 0
+            && src.rows_mem == src.write_gen
+            && ix + desc.w <= src.rows_mem_w
+            && iy + desc.h <= src.rows_mem_h
+            && !dst.has_gpu
+        {
             return false;
         }
         let _ = self.maybe_upload_cpu_target(si, io);
@@ -5737,8 +6384,7 @@ impl PbDraw {
 
         let now = io.back.now_ns() as i64;
         let swap_ns = self.shared.swap_ns.load(Ordering::Relaxed);
-        let pend_empty = self.shared.pend_tail.load(Ordering::Acquire)
-            == self.shared.pend_head.load(Ordering::Acquire);
+        let pend_empty = self.shared.fq.empty();
         if dst.id == self.on_screen(io)
             && ox == 0
             && oy == 0
@@ -5810,6 +6456,14 @@ impl PbDraw {
         self.objs[dst_idx].cpu_dirty = false;
         self.objs[dst_idx].write_gen = wseq;
         self.objs[dst_idx].synced = wseq;
+        if x1 == 0 && y1 == 0 {
+            self.objs[dst_idx].rows_mem = wseq;
+            self.objs[dst_idx].rows_mem_w = x2;
+            self.objs[dst_idx].rows_mem_h = y2;
+            if x2 >= dst.w && y2 >= dst.h {
+                self.objs[dst_idx].mem_whole = wseq;
+            }
+        }
         self.rt_uploads += 1;
     }
 
@@ -5951,7 +6605,7 @@ struct StageTex {
 }
 
 impl PbDraw {
-    fn tex_key_slot(key: &[u32; 5]) -> usize {
+    fn tex_key_slot(key: &[u32; 6]) -> usize {
         (hash_u32_words(key) as usize) & (TEX_SLOTS - 1)
     }
 
@@ -6187,9 +6841,16 @@ impl PbDraw {
                 w,
                 h,
                 edge_hash: [0; 2],
+                used: 0,
             };
             let idx = if self.zr.len() >= MAX_ZREADS {
-                let rep = (self.binds as usize) % MAX_ZREADS;
+                // Evict the least-recently-used zread entry.
+                let mut rep = 0usize;
+                for k in 1..self.zr.len() {
+                    if self.zr[k].used < self.zr[rep].used {
+                        rep = k;
+                    }
+                }
                 let old_id = self.zr[rep].dst_id;
                 let _ =
                     io.fe.reserve(HleCmd::ObjDestroy(HleCmdObjDestroy { after: 0, id: old_id }));
@@ -6236,9 +6897,39 @@ impl PbDraw {
 
         self.zr[zi].src_id = src.id;
         self.zr[zi].src_gen = src.write_gen;
+        self.zr_clock = self.zr_clock.wrapping_add(1);
+        self.zr[zi].used = self.zr_clock;
         let _ = io.fe.reserve(HleCmd::ZRead(HleCmdZRead { dst: dst_id, src: src.id, map }));
         io.fe.commit();
         Some(dst_id)
+    }
+
+    /// Returns `true` when linear target `idx` has been superseded or landed in
+    /// guest RAM so a texture sampling the same PA with a different layout/pitch
+    /// should read from guest memory instead of aliasing the target's image.
+    fn rows_of_mem(&mut self, idx: usize, io: &mut PbDrawIo<'_>) -> bool {
+        let o = self.objs[idx];
+        if o.pitch == 0 || o.depth || o.owner {
+            return false;
+        }
+        if Self::obj_superseded(&o) || Self::obj_freed(&o, io) || o.mem_whole == o.write_gen {
+            return true;
+        }
+        let span = o.pitch.saturating_mul(o.h);
+        if span != 0 && Self::span_written(o.pa, span, o.edge_hash, io) {
+            return true;
+        }
+        if o.id != self.bound_rt && o.has_gpu && o.write_gen > o.synced {
+            let v = self.writeback_surf(idx, io);
+            if v != 0 {
+                io.back.back_urgent();
+                let _ = io.back.timeline_wait(v, u64::MAX);
+                self.coh_waits += 1;
+                self.coh_drain(io);
+                return true;
+            }
+        }
+        false
     }
 
     /// Resolves texture stage `s` (`0..4`) from the Kelvin texture registers
@@ -6382,7 +7073,16 @@ impl PbDraw {
             None
         };
 
-        if linear && !want_depth && !dxt {
+        let mut passed_target = false;
+        if let Some(bi) = best_idx {
+            let b = self.objs[bi];
+            if !want_depth && (!linear || b.pitch != pitch) && self.rows_of_mem(bi, io) {
+                passed_target = true;
+                best_idx = None;
+            }
+        }
+
+        if linear && !want_depth && !dxt && !passed_target {
             let mut fit = self.rows_at(pa, pitch, rw, rh);
             if fit.is_none()
                 && let Some(bi) = best_idx
@@ -6417,7 +7117,12 @@ impl PbDraw {
             let _ = self.maybe_upload_cpu_target(bi, io);
         }
 
-        if linear && !want_depth && !dxt && best_idx.is_none_or(|bi| self.objs[bi].pitch != 0) {
+        if linear
+            && !want_depth
+            && !dxt
+            && !passed_target
+            && best_idx.is_none_or(|bi| self.objs[bi].pitch != 0)
+        {
             let best_id = best_idx.map(|bi| self.objs[bi].id);
             if let Some(part_id) = self.target_part(pa, (rw, rh), pitch, code, best_id, io) {
                 let ord = self
@@ -6447,11 +7152,12 @@ impl PbDraw {
             };
         }
 
-        // 4. Cached guest RAM texture (5-word key with full open-addressing probe).
+        // 4. Cached guest RAM texture (6-word key with exact linear pitch).
         let pal_reg = if code == XFMT_P8 { self.reg(base + 0x20) } else { 0 };
         let signs = (filt >> 28) & 0xF;
         let (sx, _) = tex_sign_xor(code, signs);
-        let key = [off, fmt, size_word, pal_reg, sx];
+        let lin_pitch = if linear { pitch } else { 0 };
+        let key = [off, fmt, size_word, pal_reg, sx, lin_pitch];
 
         let mut slot = Self::tex_key_slot(&key);
         while self.tex[slot].id != 0 && self.tex[slot].key != key {
@@ -6481,11 +7187,22 @@ impl PbDraw {
         }
 
         if redefine {
-            let h5 = [0x0004_0001u32, off, sx, fmt, size_word];
+            let hdr = [0x0004_0001u32, off, sx, fmt, size_word, lin_pitch];
             let id = self.tex[slot].id;
+            let want = tex_bytes_hdr(hdr);
+            // Wait for any in-flight writebacks overlapping the texture, then
+            // snapshot edge hashes and clean dirty bits BEFORE reading guest
+            // RAM so concurrent CPU writes during upload are never lost.
+            if want != 0 {
+                self.wb_wait(pa, want, io);
+                self.tex[slot].pa = pa;
+                self.tex[slot].bytes = want;
+                self.tex_edges_set(slot, io);
+                let _ = io.barrier.mem_written(io.barrier_host, pa, want);
+            }
             let res_host = BackResHost { back: io.back };
             let mut res_io = PbResIo { arena: io.arena, fe: io.fe, mem: io.mem, host: &res_host };
-            let defined = self.pbres.tex_define(id, h5, &pal, &mut res_io);
+            let defined = self.pbres.tex_define_hdr(id, hdr, &pal, &mut res_io);
             let bytes = defined.unwrap_or(0);
             self.tex[slot].ok = defined.is_some();
             self.tex[slot].pa = pa;
@@ -6493,8 +7210,10 @@ impl PbDraw {
             self.tex[slot].pal_pa = pal_pa;
             self.tex[slot].pal_hash = pal_hash;
             if self.tex[slot].ok {
-                let _ = io.barrier.mem_written(io.barrier_host, pa, bytes);
-                self.tex_edges_set(slot, io);
+                if bytes != want {
+                    let _ = io.barrier.mem_written(io.barrier_host, pa, bytes);
+                    self.tex_edges_set(slot, io);
+                }
                 self.mem_supersedes(pa, bytes);
                 self.tex_defs += 1;
             }
@@ -7066,10 +7785,12 @@ impl PbDraw {
             let rx = ((x >> 16) & 0xFFF) as i32 + 1;
             let ty = (y & 0xFFF) as i32;
             let by = ((y >> 16) & 0xFFF) as i32 + 1;
-            if (x == 0 && y == 0)
-                || (lx == 0 && ty == 0 && rx >= surf_w as i32 && by >= surf_h as i32)
-            {
+            if x == 0 && y == 0 {
                 continue;
+            }
+            if lx == 0 && ty == 0 && rx >= surf_w as i32 && by >= surf_h as i32 {
+                // Any slot covering the full surface leaves the union unclipped.
+                return None;
             }
             x1 = x1.min(lx);
             y1 = y1.min(ty);
@@ -7187,7 +7908,6 @@ impl PbDraw {
             vsh_fog_table,
             res_data_pa,
             res_from_header,
-            tex_bytes,
             is_byte_twin_fmt,
             XFMT_A1R5G5B5,
             XFMT_L16,
@@ -7741,7 +8461,7 @@ impl PbDraw {
     ) -> Option<(bool, bool, usize, usize)> {
         self.carry_apply(!arrays_mask);
         let (rt_id, ds_id) = self.bind_targets(io);
-        if rt_id == 0 && ds_id == 0 {
+        if self.clip_empty || (rt_id == 0 && ds_id == 0) {
             self.skipped += 1;
             self.skip_reasons[7] += 1;
             return None;
@@ -7804,27 +8524,28 @@ impl PbDraw {
             self.vuse_cur_ok = false;
             let raw_start = self.reg(0x1EA0) as usize;
             if raw_start >= VSH_MAX_SLOTS || p_end <= p_start {
-                (0u64, VshUse::default(), true)
-            } else {
-                let hash = if self.vh_prog_gen == self.pgen && self.vh_prog != 0 {
-                    if !self.vsh_sent(self.vh_prog) {
-                        let slots = self.pmem[p_start..p_end].to_vec();
-                        let _ = io.fe.reserve(HleCmd::Vsh(HleCmdVsh {
-                            hash: self.vh_prog,
-                            slots: slots.into_boxed_slice(),
-                        }));
-                        io.fe.commit();
-                    }
-                    self.vh_prog
-                } else {
-                    let h = self.send_pmem_vsh(p_start, p_end, io);
-                    self.vh_prog = h;
-                    self.vh_prog_gen = self.pgen;
-                    h
-                };
-                let (vu, wf) = self.vsh_use_cached_pmem(hash, p_start, p_end);
-                (hash, vu, wf)
+                self.skipped += 1;
+                self.skip_reasons[7] += 1;
+                return None;
             }
+            let hash = if self.vh_prog_gen == self.pgen && self.vh_prog != 0 {
+                if !self.vsh_sent(self.vh_prog) {
+                    let slots = self.pmem[p_start..p_end].to_vec();
+                    let _ = io.fe.reserve(HleCmd::Vsh(HleCmdVsh {
+                        hash: self.vh_prog,
+                        slots: slots.into_boxed_slice(),
+                    }));
+                    io.fe.commit();
+                }
+                self.vh_prog
+            } else {
+                let h = self.send_pmem_vsh(p_start, p_end, io);
+                self.vh_prog = h;
+                self.vh_prog_gen = self.pgen;
+                h
+            };
+            let (vu, wf) = self.vsh_use_cached_pmem(hash, p_start, p_end);
+            (hash, vu, wf)
         } else {
             let key = self.build_ffhw_key();
             let hash = if self.vh_ff != 0 && self.vh_ff_key == key {
@@ -7878,6 +8599,7 @@ impl PbDraw {
         cmd.consts_off = consts_off;
         cmd.zscale = zscale;
         cmd.zconst = self.compute_zconst(is_prog, vuse, zscale);
+        cmd.rt_xa = u32::from(self.rt_xa);
         cmd.ff_ubo = HLE_DRAW_NO_UBO;
         cmd.dbg = 1;
         cmd.flat2d = if is_prog
@@ -8910,6 +9632,9 @@ impl PbDraw {
                         self.in_draw = false;
                         self.emit_accumulated(io);
                     }
+                } else if self.in_draw && v == self.prim {
+                    // Repeated begin of the same primitive without an end keeps
+                    // accumulating vertices/indices into the active draw.
                 } else {
                     if self.in_draw
                         && (!self.idx.is_empty() || !self.imm.is_empty() || !self.inl.is_empty())
@@ -9488,14 +10213,17 @@ mod tests {
         assert!(pbd.blit_images(&blit, &mut io));
         assert_eq!(pbd.coh_counts().copies, 1);
 
-        // Begin-without-end draws first triangle before starting second batch.
+        // Repeated begin of the same primitive keeps accumulating; switching to
+        // a different non-zero primitive implicitly emits the first batch.
         pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
         for k in 0..3 {
             pbd.method(0x1500, (k as f32).to_bits(), &mut io);
             pbd.method(0x1504, 0.0f32.to_bits(), &mut io);
             pbd.method(0x1508, 0.5f32.to_bits(), &mut io);
         }
-        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io); // implicit draw of first batch
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io); // same primitive: keeps accumulating
+        assert_eq!(pbd.counts().draws, 0);
+        pbd.method(0x17FC, PT_TRIANGLESTRIP, &mut io); // different primitive: implicit draw
         assert_eq!(pbd.counts().draws, 1);
         pbd.method(0x17FC, 0, &mut io);
 
@@ -9641,5 +10369,131 @@ mod tests {
         pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
         assert_eq!(pbd.cgen, c1);
         assert_eq!(pbd.carry.mask, 1);
+    }
+
+    #[test]
+    fn flipq_picks_matching_pa_and_handles_owed_flips() {
+        // Pure selection rules.
+        assert_eq!(flipq_pick(&[0x1000, 0x2000, 0x3000], 0x2000, false, false), 1);
+        assert_eq!(flipq_pick(&[0x1000, 0x2000, 0x1000], 0x1000, false, false), 2);
+        assert_eq!(flipq_pick(&[0x1000, 0x2000, 0x3000], 0x2000, false, true), 0);
+        assert_eq!(flipq_pick(&[0x1000, 0x2000, 0x3000], 0x9999, false, false), 1);
+        assert_eq!(flipq_pick(&[0x1000, 0x2000, 0x3000], 0x1000, true, false), 2);
+
+        // Queue drops skipped frames before the matched PA.
+        let fq = Flipq::new();
+        fq.put(10, 0x1000, 100, false);
+        fq.put(11, 0x2000, 200, false);
+        fq.put(12, 0x3000, 300, true);
+        let f = fq.take(0x2000, false, false).expect("matching PA");
+        assert_eq!(f.id, 11);
+        assert_eq!(f.left_out, 1);
+        let f2 = fq.take_flipped().expect("pre-flipped entry");
+        assert_eq!(f2.id, 12);
+        assert!(fq.empty());
+    }
+
+    #[test]
+    fn wave3_clip_vsh_bounds_rt_xa_and_blit_guards() {
+        let mem = GuestMem::empty();
+        let (mut arena, _reader) = Arena::new(1 << 20);
+        let (mut prod, mut cons) = cmd_ring(256);
+        let barrier = Barrier::new(4 << 20, 0, true);
+        let bhost = MockBarrierHost::new();
+        let back = MockBack::new(false);
+
+        let mut pbd = PbDraw::new();
+        let mut io = PbDrawIo {
+            arena: &mut arena,
+            landing: None,
+            fe: &mut prod,
+            mem: &mem,
+            barrier: &barrier,
+            barrier_host: &bhost,
+            back: &back,
+        };
+        assert!(pbd.start(&mut io));
+        setup_surface(&mut pbd, &mut io, 0x0010_0000, 0x0024_0000);
+
+        // 1. window_clip returns None immediately when an earlier slot covers the full surface.
+        pbd.method(0x02C0, 639 << 16, &mut io); // slot 0: [0, 640)
+        pbd.method(0x02E0, 479 << 16, &mut io); // slot 0: [0, 480)
+        pbd.method(0x02C4, (10) | (50 << 16), &mut io); // slot 1: smaller rect
+        pbd.method(0x02E4, (10) | (50 << 16), &mut io);
+        assert_eq!(pbd.window_clip(640, 480), None);
+        // Clear slot 0 so only slot 1 remains active.
+        pbd.method(0x02C0, 0, &mut io);
+        pbd.method(0x02E0, 0, &mut io);
+        assert_eq!(pbd.window_clip(640, 480), Some([10, 10, 51, 51]));
+
+        // 2. Empty surface clip (width == 0) skips clears and draws.
+        pbd.method(0x0200, 16, &mut io); // x=16, w=0
+        let clears0 = pbd.counts().clears;
+        pbd.method(0x1D94, 0xF0, &mut io);
+        assert_eq!(pbd.counts().clears, clears0);
+        // Restore clip.
+        pbd.method(0x0200, 640 << 16, &mut io);
+
+        // 3. Out-of-bounds VSH program start skips programmable draw.
+        pbd.method(0x1E94, 2, &mut io); // programmable vertex shader mode
+        pbd.method(0x1EA0, VSH_MAX_SLOTS as u32 + 5, &mut io);
+        let draws0 = pbd.counts().draws;
+        pbd.method(0x17FC, PT_TRIANGLELIST, &mut io);
+        for k in 0..3 {
+            pbd.method(0x1500, (k as f32).to_bits(), &mut io);
+            pbd.method(0x1504, 0.0f32.to_bits(), &mut io);
+            pbd.method(0x1508, 0.5f32.to_bits(), &mut io);
+        }
+        pbd.method(0x17FC, 0, &mut io);
+        assert_eq!(pbd.counts().draws, draws0);
+        pbd.method(0x1E94, 0, &mut io);
+
+        // 4. X8R8G8B8 / A8R8G8B8 RT aliasing: promoting X8 -> A8 reuses the
+        // same object ID, and binding X8 over an A8 object sets `rt_xa`.
+        let id_x8 = {
+            let idx = pbd.obj_ensure(0x0018_0000, XFMT_LIN_X8R8G8B8, 64, 64, 256, &mut io);
+            pbd.objs[idx].id
+        };
+        let id_a8 = {
+            let idx = pbd.obj_ensure(0x0018_0000, XFMT_LIN_A8R8G8B8, 64, 64, 256, &mut io);
+            assert_eq!(pbd.objs[idx].xfmt, XFMT_LIN_A8R8G8B8);
+            pbd.objs[idx].id
+        };
+        assert_eq!(id_x8, id_a8);
+        pbd.method(0x0200, 64 << 16, &mut io);
+        pbd.method(0x0204, 64 << 16, &mut io);
+        pbd.method(0x0208, 0x0000_0105, &mut io); // cf=5 (X8R8G8B8), linear
+        pbd.method(0x020C, 256, &mut io);
+        pbd.method(0x0210, 0x0018_0000, &mut io);
+        let (bound_id, _) = pbd.bind_targets(&mut io);
+        assert_eq!(bound_id, id_a8);
+        assert!(pbd.rt_xa);
+
+        // 5. Blit with mismatched bpp or src_pitch falls back to RAM (returns false).
+        let bad_bpp = PbBlitDesc {
+            src_pa: 0x0018_0000,
+            src_pitch: 256,
+            src_x: 0,
+            src_y: 0,
+            dst_pa: 0x0019_0000,
+            dst_pitch: 256,
+            dst_x: 0,
+            dst_y: 0,
+            dst_w: 64,
+            dst_h: 64,
+            w: 64,
+            h: 64,
+            bpp: 1, // source surface is 4 bpp!
+            resolve: false,
+        };
+        assert!(!pbd.blit_images(&bad_bpp, &mut io));
+        let bad_pitch = PbBlitDesc { bpp: 4, src_pitch: 512, ..bad_bpp };
+        assert!(!pbd.blit_images(&bad_pitch, &mut io));
+
+        // 6. Small targets have their own budget separate from MAX_OBJS.
+        assert!(pbd.obj_room(true));
+        assert!(pbd.obj_room(false));
+
+        while cons.pop().is_some() {}
     }
 }

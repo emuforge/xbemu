@@ -1549,21 +1549,28 @@ impl<D: PbDrawOps> DecoderBody<D> {
         }
     }
 
+    fn sub_set(&mut self, p: &mut Pusher, v: u32) {
+        p.sub_active = (v & 1) != 0;
+        p.sub_return = v & !3u32;
+        self.cur_sub_active = p.sub_active;
+        self.cur_sub_return = p.sub_return;
+    }
+
     fn sub_take(&mut self, p: &mut Pusher) {
         if !self.shared.sub_req.swap(false, Ordering::AcqRel) {
             return;
         }
         let v = self.shared.sub_mail.load(Ordering::Relaxed);
-        p.sub_active = (v & 1) != 0;
-        p.sub_return = v & !3u32;
-        self.cur_sub_active = p.sub_active;
-        self.cur_sub_return = p.sub_return;
+        self.sub_set(p, v);
         self.last_sub = v;
         self.sub_writes = self.sub_writes.wrapping_add(1);
     }
 
     fn publish_get_at(&mut self, get: u32, sub_active: bool, sub_return: u32) {
-        self.last_sub = if sub_active { sub_return | 1 } else { 0 };
+        // Preserve the return address even when `sub_active` is false, as the
+        // console register does: D3D enters recorded push buffers via JUMP with
+        // bit 0 clear and reads this register to measure GPU progress.
+        self.last_sub = sub_return | u32::from(sub_active);
         self.shared.host.gpu_reg_set(NV_PFIFO_CACHE1_DMA_SUBROUTINE, self.last_sub);
         self.shared.host.gpu_reg_set(NV_PFIFO_CACHE1_DMA_GET, get);
         self.shared.cur_get.store(get, Ordering::Release);
@@ -2034,6 +2041,8 @@ impl<D: PbDrawOps> DecoderBody<D> {
         {
             p.reset(base, limit);
             p.get = reg_get;
+            let reg_sub = self.shared.host.gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE);
+            self.sub_set(p, reg_sub);
             self.inst = inst;
             self.synced = true;
         } else {
@@ -3768,6 +3777,37 @@ mod tests {
             assert_eq!(l.overlays, vec![true]);
             assert_eq!(l.gammas, 1);
         }
+
+        mode.stop();
+    }
+
+    #[test]
+    fn dma_subroutine_preserves_return_when_inactive_and_seeds_on_resync() {
+        let host = Arc::new(MockHost::default());
+        let ram = Arc::new(MockRam::new(0x10_000));
+        let (draw, _log) = MockDraw::new();
+
+        host.setup_channel(0x2000, 0x1000, 0xFFF);
+        // Seed DMA_SUBROUTINE with a return address and bit 0 clear (JUMP entry).
+        host.gpu_reg_set(NV_PFIFO_CACHE1_DMA_SUBROUTINE, 0x0000_0240);
+
+        // Two NOP words at offset 0 so the decoder advances GET to 8 and publishes.
+        ram.write_word(0x1000, hdr_inc(0, NV_NO_OPERATION, 1));
+        ram.write_word(0x1004, 0);
+        host.gpu_reg_set(NV_PFIFO_CACHE1_DMA_GET, 0);
+        host.gpu_reg_set(NV_PFIFO_CACHE1_DMA_PUT, 8);
+
+        let mode = PbMode::start(
+            Arc::clone(&host) as Arc<dyn PbModeHost>,
+            Arc::clone(&ram) as Arc<dyn PbGuestMem>,
+            draw,
+            PbModeConfig::default(),
+        );
+        mode.kick();
+        wait_until(|| mode.debug_pos().0 == 8);
+
+        // Return address must stay preserved in DMA_SUBROUTINE even with bit 0 clear.
+        assert_eq!(host.gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE), 0x0000_0240);
 
         mode.stop();
     }

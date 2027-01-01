@@ -302,6 +302,7 @@ impl GpuCaps {
             zw_nudge: quirks.contains(GpuQuirks::Z_EQ_W),
             zclamp: !self.depth_clamp,
             fixed_slots: !self.bindless,
+            mulz_min: quirks.contains(GpuQuirks::MULZ_MIN),
         }
     }
 }
@@ -353,6 +354,24 @@ impl GpuQuirks {
     /// Convert triangle fans and polygons into triangle lists (MoltenVK / Apple
     /// Metal).
     pub const TRIANGLE_FANS_AS_LISTS: Self = Self(1 << 15);
+    /// Build monolithic pipelines instead of linking `VK_EXT_graphics_pipeline_library`
+    /// sub-libraries (AMD proprietary and AMDVLK).
+    pub const NO_GPL: Self = Self(1 << 16);
+    /// Disable uber-shader interpreter stand-ins where compiling their large
+    /// SPIR-V blocks gameplay shaders (Arm proprietary Mali).
+    pub const NO_INTERP: Self = Self(1 << 17);
+    /// Use the smaller-factor threshold `mulz`/`madz` helper to avoid compiler
+    /// crashes lowering `fmadz` (Mesa Turnip).
+    pub const MULZ_MIN: Self = Self(1 << 18);
+    /// Re-record depth and stencil dynamic state at the start of every render
+    /// pass so low-resolution depth sees current tests (Qualcomm proprietary).
+    pub const DEPTH_AFTER_PASS: Self = Self(1 << 19);
+    /// Name concrete memory access flags alongside `MEMORY_READ`/`MEMORY_WRITE`
+    /// on full pipeline barriers (Qualcomm proprietary).
+    pub const NAME_ACCESSES: Self = Self(1 << 20);
+    /// Emit a zero-pixel depth-write draw at the start of passes loading an
+    /// outdated depth buffer to disable stale LRZ (Qualcomm proprietary).
+    pub const LRZ_OLD: Self = Self(1 << 21);
 
     /// Creates a quirk mask from raw bits.
     #[inline]
@@ -437,7 +456,7 @@ impl GpuQuirks {
     }
 }
 
-const QUIRK_NAMES: [(&str, GpuQuirks); 16] = [
+const QUIRK_NAMES: [(&str, GpuQuirks); 22] = [
     ("vi_after_pipeline", GpuQuirks::VI_AFTER_PIPELINE),
     ("state_after_pipeline", GpuQuirks::STATE_AFTER_PIPELINE),
     ("eq_depth_step", GpuQuirks::EQ_DEPTH_STEP),
@@ -454,9 +473,60 @@ const QUIRK_NAMES: [(&str, GpuQuirks); 16] = [
     ("no_wbuf", GpuQuirks::NO_WBUF),
     ("no_sem_wait", GpuQuirks::NO_SEM_WAIT),
     ("triangle_fans_as_lists", GpuQuirks::TRIANGLE_FANS_AS_LISTS),
+    ("no_gpl", GpuQuirks::NO_GPL),
+    ("no_interp", GpuQuirks::NO_INTERP),
+    ("mulz_min", GpuQuirks::MULZ_MIN),
+    ("depth_after_pass", GpuQuirks::DEPTH_AFTER_PASS),
+    ("name_accesses", GpuQuirks::NAME_ACCESSES),
+    ("lrz_old", GpuQuirks::LRZ_OLD),
 ];
 
-const ALL_QUIRK_BITS: u32 = (1 << 16) - 1;
+const ALL_QUIRK_BITS: u32 = (1 << 22) - 1;
+
+/// Returns the `srcAccessMask` / write access flags for a general pipeline
+/// barrier, naming concrete write accesses when [`GpuQuirks::NAME_ACCESSES`]
+/// is active.
+#[inline]
+#[must_use]
+pub const fn any_write_access(quirks: GpuQuirks) -> vk::AccessFlags2 {
+    let base = vk::AccessFlags2::MEMORY_WRITE;
+    if quirks.contains(GpuQuirks::NAME_ACCESSES) {
+        vk::AccessFlags2::from_raw(
+            base.as_raw()
+                | vk::AccessFlags2::SHADER_WRITE.as_raw()
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+                | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+        )
+    } else {
+        base
+    }
+}
+
+/// Returns the `dstAccessMask` / read access flags for a general pipeline
+/// barrier, naming concrete read accesses when [`GpuQuirks::NAME_ACCESSES`] is
+/// active.
+#[inline]
+#[must_use]
+pub const fn any_read_access(quirks: GpuQuirks) -> vk::AccessFlags2 {
+    let base = vk::AccessFlags2::MEMORY_READ;
+    if quirks.contains(GpuQuirks::NAME_ACCESSES) {
+        vk::AccessFlags2::from_raw(
+            base.as_raw()
+                | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw()
+                | vk::AccessFlags2::INDEX_READ.as_raw()
+                | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ.as_raw()
+                | vk::AccessFlags2::UNIFORM_READ.as_raw()
+                | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::SHADER_READ.as_raw()
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::TRANSFER_READ.as_raw(),
+        )
+    } else {
+        base
+    }
+}
 
 fn device_name_str(props: &vk::PhysicalDeviceProperties) -> String {
     props
@@ -498,11 +568,13 @@ fn parse_arm_release(info: &str) -> Option<u32> {
 }
 
 /// Determines the default driver quirks from physical device properties and
-/// driver properties.
+/// driver properties, taking `legacy_vattr` (`VK_EXT_legacy_vertex_attributes`)
+/// into account.
 #[must_use]
-pub fn detect_quirks(
+pub fn detect_quirks_for(
     props: &vk::PhysicalDeviceProperties,
     drv: &vk::PhysicalDeviceDriverProperties<'_>,
+    legacy_vattr: bool,
 ) -> GpuQuirks {
     let dev_name = device_name_str(props);
     let drv_info = driver_info_str(drv);
@@ -511,9 +583,12 @@ pub fn detect_quirks(
     let turnip = drv.driver_id == vk::DriverId::MESA_TURNIP;
     let arm_prop = drv.driver_id == vk::DriverId::ARM_PROPRIETARY;
     let moltenvk = drv.driver_id == vk::DriverId::MOLTENVK;
+    let amd_own = drv.driver_id == vk::DriverId::AMD_PROPRIETARY
+        || drv.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
+    let radv = drv.driver_id == vk::DriverId::MESA_RADV;
 
     let mali = props.vendor_id == 0x13B5;
-    let amd = props.vendor_id == 0x1002;
+    let amd_or_xclipse = props.vendor_id == 0x1002 || props.vendor_id == 0x144D;
     let powervr_old = props.vendor_id == 0x1010 && props.driver_version < 0x0058_2558;
     let not_adreno = !qualcomm && !turnip;
 
@@ -526,19 +601,30 @@ pub fn detect_quirks(
 
     let mut q = GpuQuirks::NONE;
     if qualcomm {
-        q = q.union(GpuQuirks::VI_AFTER_PIPELINE);
+        q = q
+            .union(GpuQuirks::VI_AFTER_PIPELINE)
+            .union(GpuQuirks::DEPTH_AFTER_PASS)
+            .union(GpuQuirks::NAME_ACCESSES)
+            .union(GpuQuirks::LRZ_OLD);
     }
     if turnip {
         q = q
             .union(GpuQuirks::EQ_DEPTH_STEP)
             .union(GpuQuirks::LRZ_CLEAR)
-            .union(GpuQuirks::BLEND_CONST_RESET);
+            .union(GpuQuirks::BLEND_CONST_RESET)
+            .union(GpuQuirks::MULZ_MIN);
     }
     if arm_blob {
         q = q.union(GpuQuirks::NO_PUSH_DESC);
     }
+    if arm_prop {
+        q = q.union(GpuQuirks::NO_INTERP);
+    }
+    if mali || qualcomm {
+        q = q.union(GpuQuirks::DS_SAME_LOAD);
+    }
     if mali {
-        q = q.union(GpuQuirks::DS_SAME_LOAD).union(GpuQuirks::Z_EQ_W);
+        q = q.union(GpuQuirks::Z_EQ_W);
     }
     if not_adreno {
         q = q.union(GpuQuirks::FRESH_CLEAR);
@@ -549,10 +635,12 @@ pub fn detect_quirks(
     if (mali_g615 && !malisx2) || mali_g52_arm {
         q = q.union(GpuQuirks::NO_TIMESTAMPS);
     }
-    if !turnip && !mali_g52_arm {
+    let present_cpu_wait =
+        if cfg!(target_os = "android") { !turnip && !mali_g52_arm } else { qualcomm || moltenvk };
+    if present_cpu_wait {
         q = q.union(GpuQuirks::PRESENT_CPU_WAIT);
     }
-    if mali_g57 || amd {
+    if mali || (amd_or_xclipse && !(radv && legacy_vattr)) {
         q = q.union(GpuQuirks::VB_ALIGN);
     }
     if mali_g57 {
@@ -564,7 +652,38 @@ pub fn detect_quirks(
     if moltenvk || cfg!(any(target_os = "macos", target_os = "ios")) {
         q = q.union(GpuQuirks::TRIANGLE_FANS_AS_LISTS);
     }
+    if amd_own {
+        q = q.union(GpuQuirks::NO_GPL);
+    }
     q
+}
+
+/// Determines the default driver quirks from physical device properties and
+/// driver properties.
+#[must_use]
+pub fn detect_quirks(
+    props: &vk::PhysicalDeviceProperties,
+    drv: &vk::PhysicalDeviceDriverProperties<'_>,
+) -> GpuQuirks {
+    detect_quirks_for(props, drv, false)
+}
+
+/// Detects default driver quirks with `legacy_vattr` awareness and applies an
+/// optional override spec (such as `XBASED_HLE_QUIRKS`), returning
+/// `(effective_quirks, default_quirks)`.
+#[must_use]
+pub fn detect_quirks_with_override_for(
+    props: &vk::PhysicalDeviceProperties,
+    drv: &vk::PhysicalDeviceDriverProperties<'_>,
+    legacy_vattr: bool,
+    override_spec: Option<&str>,
+) -> (GpuQuirks, GpuQuirks) {
+    let defaults = detect_quirks_for(props, drv, legacy_vattr);
+    let effective = match override_spec {
+        Some(spec) if !spec.is_empty() => defaults.apply_spec(spec),
+        _ => defaults,
+    };
+    (effective, defaults)
 }
 
 /// Detects default driver quirks and applies an optional override spec (such as
@@ -575,12 +694,7 @@ pub fn detect_quirks_with_override(
     drv: &vk::PhysicalDeviceDriverProperties<'_>,
     override_spec: Option<&str>,
 ) -> (GpuQuirks, GpuQuirks) {
-    let defaults = detect_quirks(props, drv);
-    let effective = match override_spec {
-        Some(spec) if !spec.is_empty() => defaults.apply_spec(spec),
-        _ => defaults,
-    };
-    (effective, defaults)
+    detect_quirks_with_override_for(props, drv, false, override_spec)
 }
 
 #[cfg(test)]
@@ -702,5 +816,65 @@ mod tests {
         assert!(opts.zw_nudge);
         assert!(opts.zclamp);
         assert!(opts.fixed_slots);
+        assert!(!opts.mulz_min);
+
+        let opts_turnip = caps.shader_gen_opts(GpuQuirks::MULZ_MIN);
+        assert!(opts_turnip.mulz_min);
+    }
+
+    #[test]
+    fn detects_wave3_quirks_for_amd_mali_xclipse_turnip_and_qualcomm() {
+        // AMD proprietary and AMDVLK set NO_GPL.
+        let amd = make_props(0x1002, 1, "Radeon RX 7900");
+        let q_amd_prop =
+            detect_quirks_for(&amd, &make_drv(vk::DriverId::AMD_PROPRIETARY, ""), false);
+        assert!(q_amd_prop.contains(GpuQuirks::NO_GPL));
+        assert!(q_amd_prop.contains(GpuQuirks::VB_ALIGN));
+        let q_amdvlk = detect_quirks_for(&amd, &make_drv(vk::DriverId::AMD_OPEN_SOURCE, ""), false);
+        assert!(q_amdvlk.contains(GpuQuirks::NO_GPL));
+
+        // RADV with legacy_vattr clears VB_ALIGN; without it keeps VB_ALIGN.
+        let q_radv_lva = detect_quirks_for(&amd, &make_drv(vk::DriverId::MESA_RADV, "Mesa"), true);
+        assert!(!q_radv_lva.contains(GpuQuirks::NO_GPL));
+        assert!(!q_radv_lva.contains(GpuQuirks::VB_ALIGN));
+        let q_radv_nolva =
+            detect_quirks_for(&amd, &make_drv(vk::DriverId::MESA_RADV, "Mesa"), false);
+        assert!(q_radv_nolva.contains(GpuQuirks::VB_ALIGN));
+
+        // Samsung Xclipse (0x144D) sets VB_ALIGN.
+        let xclipse = make_props(0x144D, 1, "Xclipse 940");
+        let q_xcl =
+            detect_quirks_for(&xclipse, &make_drv(vk::DriverId::SAMSUNG_PROPRIETARY, ""), false);
+        assert!(q_xcl.contains(GpuQuirks::VB_ALIGN));
+
+        // Arm proprietary Mali sets NO_INTERP and VB_ALIGN on all Mali devices.
+        let mali = make_props(0x13B5, 1, "Mali-G715");
+        let q_mali =
+            detect_quirks_for(&mali, &make_drv(vk::DriverId::ARM_PROPRIETARY, "v1.r47p0"), false);
+        assert!(q_mali.contains(GpuQuirks::NO_INTERP));
+        assert!(q_mali.contains(GpuQuirks::VB_ALIGN));
+        assert!(q_mali.contains(GpuQuirks::DS_SAME_LOAD));
+
+        // Turnip sets MULZ_MIN; Qualcomm proprietary sets DEPTH_AFTER_PASS,
+        // NAME_ACCESSES, LRZ_OLD, and DS_SAME_LOAD.
+        let adreno = make_props(0x5143, 1, "Adreno 750");
+        let q_turnip = detect_quirks_for(&adreno, &make_drv(vk::DriverId::MESA_TURNIP, ""), false);
+        assert!(q_turnip.contains(GpuQuirks::MULZ_MIN));
+        assert!(!q_turnip.contains(GpuQuirks::LRZ_OLD));
+
+        let q_qcom =
+            detect_quirks_for(&adreno, &make_drv(vk::DriverId::QUALCOMM_PROPRIETARY, ""), false);
+        assert!(q_qcom.contains(GpuQuirks::DEPTH_AFTER_PASS));
+        assert!(q_qcom.contains(GpuQuirks::NAME_ACCESSES));
+        assert!(q_qcom.contains(GpuQuirks::LRZ_OLD));
+        assert!(q_qcom.contains(GpuQuirks::DS_SAME_LOAD));
+
+        // NAME_ACCESSES expands generic MEMORY_READ/WRITE access flags.
+        assert_eq!(any_write_access(GpuQuirks::NONE), vk::AccessFlags2::MEMORY_WRITE);
+        assert!(
+            any_write_access(GpuQuirks::NAME_ACCESSES)
+                .contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        );
+        assert!(any_read_access(GpuQuirks::NAME_ACCESSES).contains(vk::AccessFlags2::SHADER_READ));
     }
 }

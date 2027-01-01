@@ -42,7 +42,7 @@ use crate::vk::gpl::GplCache;
 use crate::vk::guest_ram::{GuestRamVk, MappedBuffer};
 use crate::vk::pcache::{GlslCompiler, PipelineCache, PipelineCacheConfig};
 use crate::vk::pipeasync::{PipeAsync, PipeOptions};
-use crate::vk::quirks::{FRAMES_IN_FLIGHT, GpuQuirks};
+use crate::vk::quirks::{FRAMES_IN_FLIGHT, GpuQuirks, any_read_access, any_write_access};
 use crate::vk::retire::{RETIRE_PARKED, RetireQueue, RetiredResource};
 use crate::vk::surf::{
     DownsampleReq, SurfDesc, SurfPool, TexDesc, cmd_transition_image, vk_format_for_xfmt,
@@ -160,6 +160,9 @@ pub struct VkBackConfig {
     /// Callback invoked when a visibility report is written to guest RAM at
     /// physical address `pa`, waking any blocked guest barrier read.
     pub on_vis_report: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    /// Optional predicate returning `true` when the 4 KiB page containing `pa`
+    /// is hot beside a target guard.
+    pub on_page_hot: Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
 }
 
 impl Default for VkBackConfig {
@@ -182,6 +185,7 @@ impl Default for VkBackConfig {
             on_land_swizzled: None,
             on_land_guest_copy: None,
             on_vis_report: None,
+            on_page_hot: None,
         }
     }
 }
@@ -323,7 +327,7 @@ struct MaskedClearPass {
     layout: vk::PipelineLayout,
     vs: vk::ShaderModule,
     fs: vk::ShaderModule,
-    pipes: FastHashMap<(vk::Format, vk::Format, bool, u8), vk::Pipeline>,
+    pipes: FastHashMap<(vk::Format, vk::Format, bool, u8, bool), vk::Pipeline>,
     failed: bool,
 }
 
@@ -343,10 +347,10 @@ impl MaskedClearPass {
         dev: &VkDevice,
         compat: &CompatRender,
         compiler: &SpvCompiler,
-        key: (vk::Format, vk::Format, bool, u8),
+        key: (vk::Format, vk::Format, bool, u8, bool),
     ) -> vk::Pipeline {
-        let (color_fmt, depth_fmt, has_stencil, mask) = key;
-        if self.failed || mask == 0 {
+        let (color_fmt, depth_fmt, has_stencil, mask, depth_write) = key;
+        if self.failed || (mask == 0 && !depth_write) {
             return vk::Pipeline::null();
         }
         if let Some(&p) = self.pipes.get(&key) {
@@ -362,8 +366,6 @@ impl MaskedClearPass {
                 self.failed = true;
                 return vk::Pipeline::null();
             };
-            let vs_ci = vk::ShaderModuleCreateInfo::default().code(&vs_spv);
-            let fs_ci = vk::ShaderModuleCreateInfo::default().code(&fs_spv);
             let pr = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::FRAGMENT,
                 offset: 0,
@@ -372,8 +374,8 @@ impl MaskedClearPass {
             let pli = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr);
             // SAFETY: Valid SPIR-V modules and push-constant layout on `dev`.
             let created = unsafe {
-                let vs = d.create_shader_module(&vs_ci, None);
-                let fs = d.create_shader_module(&fs_ci, None);
+                let vs = dev.create_shader_module(&vs_spv);
+                let fs = dev.create_shader_module(&fs_spv);
                 let pl = d.create_pipeline_layout(&pli, None);
                 (vs, fs, pl)
             };
@@ -423,16 +425,24 @@ impl MaskedClearPass {
             .line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+        let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(depth_write)
+            .depth_write_enable(depth_write)
+            .depth_compare_op(vk::CompareOp::ALWAYS);
         let cba = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(mask)))];
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+        let has_color = color_fmt != vk::Format::UNDEFINED;
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(if has_color {
+            &cba
+        } else {
+            &[]
+        });
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
         let color_fmts = [color_fmt];
         let mut ri = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&color_fmts)
+            .color_attachment_formats(if has_color { &color_fmts } else { &[] })
             .depth_attachment_format(depth_fmt)
             .stencil_attachment_format(if has_stencil { depth_fmt } else { vk::Format::UNDEFINED });
         let mut gci = vk::GraphicsPipelineCreateInfo::default()
@@ -849,11 +859,12 @@ impl RenderWorker {
             }
             // Make earlier submissions' writes visible to this command buffer's
             // loads and reads (submission order orders execution, not memory).
+            let quirks = self.shared.dev.quirks();
             let mb = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .src_access_mask(any_write_access(quirks))
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                .dst_access_mask(any_read_access(quirks) | any_write_access(quirks))];
             let dep = vk::DependencyInfo::default().memory_barriers(&mb);
             self.shared.compat.pipeline_barrier2(&self.shared.dev, cb, &dep);
         }
@@ -931,7 +942,7 @@ impl RenderWorker {
                 .surf_pool
                 .get_surf(self.rt_id)
                 .map_or((false, false), |s| (s.layout == vk::ImageLayout::UNDEFINED, s.local_read));
-            let cfresh = rt_fresh && !pc.color && quirks.contains(GpuQuirks::FRESH_CLEAR);
+            let cfresh = rt_fresh && !pc.color;
             let rt_transition_to = if rt_local_read {
                 vk::ImageLayout::RENDERING_LOCAL_READ_KHR
             } else {
@@ -1138,6 +1149,22 @@ impl RenderWorker {
         if unsafe { self.shared.compat.begin_rendering(&self.shared.dev, cb, &ri) }.is_err() {
             return false;
         }
+        if quirks.contains(GpuQuirks::DEPTH_AFTER_PASS) {
+            self.draw_engine.depth_lost();
+        }
+        if has_ds {
+            let depth_cleared =
+                depth_info.as_ref().is_some_and(|d| d.load_op == vk::AttachmentLoadOp::CLEAR);
+            if depth_cleared {
+                if let Some(ds) = self.surf_pool.get_surf_mut(self.ds_id) {
+                    ds.lrz_old = area_w < ds.scaled_w || area_h < ds.scaled_h;
+                }
+            } else if quirks.contains(GpuQuirks::LRZ_OLD)
+                && self.surf_pool.get_surf(self.ds_id).is_some_and(|ds| ds.lrz_old)
+            {
+                self.lrz_off_draw(cb);
+            }
+        }
         if !in_pass_clear.is_empty() {
             let za = vk::ClearAttachment {
                 aspect_mask: in_pass_clear,
@@ -1151,11 +1178,73 @@ impl RenderWorker {
             unsafe {
                 self.shared.dev.device().cmd_clear_attachments(cb, &[za], &[zr]);
             }
+            self.draw_engine.set0_lost();
+            if has_ds
+                && in_pass_clear.contains(vk::ImageAspectFlags::DEPTH)
+                && let Some(ds) = self.surf_pool.get_surf_mut(self.ds_id)
+            {
+                ds.lrz_old = true;
+            }
         }
         self.pass_open = true;
         self.zeq_wgen = 0;
         self.stats.passes += 1;
         true
+    }
+
+    fn lrz_off_draw(&mut self, cb: vk::CommandBuffer) {
+        let Some((ds_fmt, has_stencil, ds_w, ds_h)) =
+            self.surf_pool.get_surf(self.ds_id).map(|ds| {
+                (
+                    ds.vk_fmt,
+                    ds.aspect.contains(vk::ImageAspectFlags::STENCIL),
+                    ds.scaled_w.max(1),
+                    ds.scaled_h.max(1),
+                )
+            })
+        else {
+            return;
+        };
+        let rt_fmt =
+            self.surf_pool.get_surf(self.rt_id).map_or(vk::Format::UNDEFINED, |rt| rt.vk_fmt);
+        let pipe = self.masked_clear.get_or_create(
+            &self.shared.dev,
+            &self.shared.compat,
+            self.shared.compiler.as_ref(),
+            (rt_fmt, ds_fmt, has_stencil, 0, true),
+        );
+        if pipe == vk::Pipeline::null() {
+            return;
+        }
+        let d = self.shared.dev.device();
+        let black = [0u8; 16];
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: ds_w as f32,
+            height: ds_h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let none = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: 0, height: 0 },
+        }];
+        // SAFETY: Render pass is open on `cb` with matching attachments.
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            d.cmd_push_constants(
+                cb,
+                self.masked_clear.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &black,
+            );
+            d.cmd_set_viewport(cb, 0, &vp);
+            d.cmd_set_scissor(cb, 0, &none);
+            d.cmd_draw(cb, 3, 1, 0, 0);
+        }
+        self.draw_engine.state_lost();
     }
 
     fn submit_current(&mut self, explicit_value: u64) -> u64 {
@@ -1477,7 +1566,7 @@ impl RenderWorker {
                 for &part in p.parts.iter().take(p.nparts) {
                     let mut n = [0u64; 1];
                     // SAFETY: Query slot's submission completed (`p.after <= completed`).
-                    let res = unsafe {
+                    let mut res = unsafe {
                         self.shared.dev.device().get_query_pool_results(
                             self.vis.pool,
                             part,
@@ -1485,6 +1574,20 @@ impl RenderWorker {
                             vk::QueryResultFlags::TYPE_64,
                         )
                     };
+                    if res == Err(vk::Result::NOT_READY) {
+                        n[0] = 0;
+                        // SAFETY: Submission already completed; wait briefly for
+                        // drivers (such as MoltenVK) whose query results settle
+                        // slightly after timeline completion.
+                        res = unsafe {
+                            self.shared.dev.device().get_query_pool_results(
+                                self.vis.pool,
+                                part,
+                                &mut n,
+                                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                            )
+                        };
+                    }
                     if res.is_ok() {
                         sum = sum.saturating_add(n[0]);
                     }
@@ -1565,6 +1668,9 @@ impl RenderWorker {
                 .is_ok()
             {
                 let _ = self.surf_pool.mark_written(zw.dst);
+                if let Some(ds) = self.surf_pool.get_surf_mut(zw.dst) {
+                    ds.lrz_old = true;
+                }
             }
         }
         self.draw_engine.state_lost();
@@ -1761,7 +1867,7 @@ impl RenderWorker {
             &self.shared.dev,
             &self.shared.compat,
             self.shared.compiler.as_ref(),
-            (rt_fmt, ds_fmt, has_stencil, mask),
+            (rt_fmt, ds_fmt, has_stencil, mask, false),
         );
         if pipe == vk::Pipeline::null() {
             return false;
@@ -1956,8 +2062,12 @@ impl RenderWorker {
             unsafe {
                 self.shared.dev.device().cmd_clear_attachments(cb, &atts, &rects);
             }
+            self.draw_engine.set0_lost();
             if self.ds_id != 0 && (want_depth || want_stencil) {
                 let _ = self.surf_pool.mark_written(self.ds_id);
+                if want_depth && let Some(ds) = self.surf_pool.get_surf_mut(self.ds_id) {
+                    ds.lrz_old = true;
+                }
             }
         }
     }
@@ -1996,6 +2106,9 @@ impl RenderWorker {
             unsafe {
                 let _ = self.surf_pool.cmd_copy_surf(&self.shared.dev, &self.shared.compat, cb, c);
             }
+        }
+        if let Some(dst) = self.surf_pool.get_surf_mut(c.dst) {
+            dst.lrz_old = true;
         }
     }
 
@@ -2364,6 +2477,23 @@ impl RenderWorker {
             self.close_pass();
         }
 
+        let zsnap = self.draw_engine.zsnap_needed(&self.surf_pool, c, self.ds_id);
+        if zsnap == 2 {
+            self.close_pass();
+            let cb = self.ensure_recording();
+            // SAFETY: Recording outside any render pass on `self.shared.dev`.
+            unsafe {
+                let _ = self.draw_engine.snap_z(
+                    cb,
+                    &self.shared.compat,
+                    &mut self.surf_pool,
+                    self.ds_id,
+                );
+            }
+        } else if zsnap == 1 {
+            self.draw_engine.reuse_zsnap(self.ds_id);
+        }
+
         // Ensure sampled render-target surfaces exist and check if any sampled
         // surface needs layout transition or multi-tap downsampling, in one pass.
         let mut any_surf_tex = false;
@@ -2456,6 +2586,9 @@ impl RenderWorker {
             if need_snap {
                 self.draw_engine.end_snap();
             }
+            if zsnap != 0 {
+                self.draw_engine.end_zsnap();
+            }
             self.stats.nopass += 1;
             return;
         }
@@ -2529,6 +2662,9 @@ impl RenderWorker {
         self.draw_engine.set_active_zeq(0);
         if need_snap {
             self.draw_engine.end_snap();
+        }
+        if zsnap != 0 {
+            self.draw_engine.end_zsnap();
         }
         self.stats.draws += 1;
         if self.rt_id != 0 {
@@ -2653,10 +2789,12 @@ impl RenderWorker {
         } else {
             shown_h
         };
-        let slot_info = match self.shared.display.acquire_write_slot(
+        let slot_info = match self.shared.display.acquire_write_slot_for(
             Some(&self.shared.dev),
             disp_w,
             disp_h,
+            c.swap_id,
+            c.pa,
             now,
             Some(&mut self.retire),
         ) {
@@ -3050,14 +3188,19 @@ impl RenderWorker {
             };
             let val = self.shared.timeline.next_signal(c.value);
             if let Some(land_off) = copied {
-                let _ = self.shared.timeline.land_swizzled(SwizzledLand {
-                    value: val,
-                    src_offset: land_off,
-                    guest_addr: c.pa,
-                    width: c.w,
-                    height: c.h,
-                    bpp,
-                });
+                let _ = self.shared.timeline.land_swizzled_opts(
+                    SwizzledLand {
+                        value: val,
+                        src_offset: land_off,
+                        guest_addr: c.pa,
+                        width: c.w,
+                        height: c.h,
+                        bpp,
+                    },
+                    c.keep_hot != 0,
+                    c.need_pa,
+                    c.need_len,
+                );
             }
             let _ = self.submit_current_with_value(val);
             self.poll_completions();
@@ -3101,14 +3244,15 @@ impl RenderWorker {
         let row_bytes = u64::from(w) * u64::from(bpp);
         let span_bytes =
             if rows > 0 { u64::from(c.pitch) * u64::from(rows - 1) + row_bytes } else { 0 };
-        let zero_copy = self.shared.guest_ram_vk.is_some();
+        let zero_copy = self.shared.guest_ram_vk.is_some() && c.keep_hot == 0;
         let in_ram = match self.shared.guest_ram_vk {
             Some(ref gram) => {
                 bpp > 0 && rows > 0 && u64::from(c.pa).saturating_add(span_bytes) <= gram.size()
             }
             None => true,
         };
-        let fits_fb = c.fb != 0 && bpp > 0 && rows > 0 && span_bytes <= u64::from(c.fb_len);
+        let fits_fb = (c.fb != 0 && bpp > 0 && rows > 0 && span_bytes <= u64::from(c.fb_len))
+            || (c.keep_hot != 0 && self.land_buf.is_some() && bpp > 0 && rows > 0);
 
         if linear
             && written
@@ -3151,7 +3295,9 @@ impl RenderWorker {
                 il = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             }
             if img != vk::Image::null() {
-                if let Some(ref gram_vk) = self.shared.guest_ram_vk {
+                if c.keep_hot == 0
+                    && let Some(ref gram_vk) = self.shared.guest_ram_vk
+                {
                     let region = vk::BufferImageCopy {
                         buffer_offset: u64::from(c.pa),
                         buffer_row_length: c.pitch / bpp,
@@ -3218,15 +3364,20 @@ impl RenderWorker {
                     } else {
                         self.shared.timeline.submitted().saturating_add(1)
                     };
-                    let _ = self.shared.timeline.land_linear(LinearLand {
-                        value: val,
-                        src_offset: land_off,
-                        guest_addr: c.pa,
-                        width: w,
-                        height: rows,
-                        bpp,
-                        pitch: c.pitch,
-                    });
+                    let _ = self.shared.timeline.land_linear_opts(
+                        LinearLand {
+                            value: val,
+                            src_offset: land_off,
+                            guest_addr: c.pa,
+                            width: w,
+                            height: rows,
+                            bpp,
+                            pitch: c.pitch,
+                        },
+                        c.keep_hot != 0,
+                        c.need_pa,
+                        c.need_len,
+                    );
                     if c.value != 0 {
                         let _ = self.submit_current_with_value(val);
                         self.poll_completions();
@@ -3433,39 +3584,14 @@ impl RenderWorker {
         let Ok(image) = (unsafe { d.create_image(&ici, None) }) else {
             return;
         };
-        // SAFETY: `image` belongs to `d`.
-        let req = unsafe { d.get_image_memory_requirements(image) };
-        let Some(mem_type) = self
-            .shared
-            .dev
-            .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| {
-                self.shared
-                    .dev
-                    .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
-            })
+        // SAFETY: `image` is a valid unbound image on `self.shared.dev`.
+        let Ok(memory) =
+            (unsafe { self.shared.dev.allocate_image_memory(image, "memory (overlay)") })
         else {
             // SAFETY: Cleaning up unbound image.
             unsafe { d.destroy_image(image, None) };
             return;
         };
-        let ai =
-            vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
-        // SAFETY: Valid allocation for `image`.
-        let Ok(memory) = (unsafe { d.allocate_memory(&ai, None) }) else {
-            // SAFETY: Cleaning up unbound image.
-            unsafe { d.destroy_image(image, None) };
-            return;
-        };
-        // SAFETY: `image` and `memory` match requirements.
-        if unsafe { d.bind_image_memory(image, memory, 0) }.is_err() {
-            // SAFETY: Cleaning up failed bind.
-            unsafe {
-                d.destroy_image(image, None);
-                d.free_memory(memory, None);
-            }
-            return;
-        }
         let vci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -3579,9 +3705,17 @@ impl RenderWorker {
             let _ = h.join();
         }
         self.pipe_async.shutdown();
+        let d = self.shared.dev.device();
+        for done in self.pipe_async.drain_done() {
+            if done.pipeline != vk::Pipeline::null() {
+                // SAFETY: Worker threads have joined and device is idle.
+                unsafe {
+                    d.destroy_pipeline(done.pipeline, None);
+                }
+            }
+        }
         self.shared.pcache.save(&self.shared.dev, true);
 
-        let d = self.shared.dev.device();
         // SAFETY: Device is idle and worker threads have exited.
         unsafe {
             self.draw_engine.destroy();
@@ -3785,6 +3919,17 @@ impl VkBack {
         });
         let interpreters_ok = draw_engine.interpreters_available(&gpl);
         let pipe_async = PipeAsync::new(config.pipe_opts, interpreters_ok, build_fn);
+        {
+            let destroy_dev = Arc::clone(&dev);
+            pipe_async.set_destroy_pipe(Some(Arc::new(move |pipe| {
+                if pipe != vk::Pipeline::null() {
+                    // SAFETY: Pipeline was never bound to any command buffer.
+                    unsafe {
+                        destroy_dev.device().destroy_pipeline(pipe, None);
+                    }
+                }
+            })));
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let uber_warm = if pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid {
@@ -3825,16 +3970,32 @@ impl VkBack {
         }
 
         let stage_bytes = if dev.caps().bc { STAGE_BUF_BYTES_BC } else { STAGE_BUF_BYTES_NOBC };
-        let stage_buf = MappedBuffer::new_arena(
+        let stage_buf = match MappedBuffer::new_arena(
             Arc::clone(&dev),
             stage_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-        )
-        .map_err(|e| VkInitError::DeviceCreateFailed(e, "staging buffer init".to_owned()))?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                if let Some(h) = uber_warm {
+                    let _ = h.join();
+                }
+                return Err(VkInitError::DeviceCreateFailed(e, "staging buffer init".to_owned()));
+            }
+        };
         let land_buf = MappedBuffer::new_landing(Arc::clone(&dev), LAND_BUF_BYTES).map(Arc::new);
 
-        let frames = create_frame_slots(&dev)
-            .map_err(|e| VkInitError::DeviceCreateFailed(e, "command pool init".to_owned()))?;
+        let frames = match create_frame_slots(&dev) {
+            Ok(f) => f,
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                if let Some(h) = uber_warm {
+                    let _ = h.join();
+                }
+                return Err(VkInitError::DeviceCreateFailed(e, "command pool init".to_owned()));
+            }
+        };
 
         let query_pool = if dev.caps().host_query_reset {
             let qci = vk::QueryPoolCreateInfo::default()
@@ -3875,6 +4036,7 @@ impl VkBack {
                 on_land_note: config.on_land_note,
                 on_land_swizzled: config.on_land_swizzled,
                 on_land_guest_copy: config.on_land_guest_copy,
+                on_page_hot: config.on_page_hot,
                 on_complete: Some(Arc::new(move |completed: u64| {
                     disp.on_complete(completed, crate::os::monotonic_ns());
                     if vis_pend.load(Ordering::Acquire) > 0 {
@@ -4305,13 +4467,7 @@ impl VkBack {
                 self.compat.destroy(&self.dev);
                 self.display.destroy(&self.dev);
                 self.timeline.destroy(&self.dev);
-            }
-            let vk_cache = self.pcache.vk_cache();
-            if vk_cache != vk::PipelineCache::null() {
-                // SAFETY: Render thread exited and no pipelines are being built.
-                unsafe {
-                    self.dev.device().destroy_pipeline_cache(vk_cache, None);
-                }
+                self.pcache.destroy_shared(&self.dev);
             }
         }
     }

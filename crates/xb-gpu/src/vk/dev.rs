@@ -7,6 +7,7 @@
 //! portability enumeration and MoltenVK workarounds, optional Unix external FD
 //! export with automatic fallback, and clean `Drop` teardown.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
@@ -17,8 +18,10 @@ use std::time::Instant;
 
 use ash::vk;
 
+use crate::shader::spv_mark;
+use crate::vk::pcache::xxh64;
 use crate::vk::quirks::{
-    GpuCaps, GpuQuirks, MAX_IMAGES, MAX_SAMPLERS, PUSH_BYTES, detect_quirks_with_override,
+    GpuCaps, GpuQuirks, MAX_IMAGES, MAX_SAMPLERS, PUSH_BYTES, detect_quirks_with_override_for,
 };
 
 /// `VK_EXT_legacy_vertex_attributes` extension name (not yet in ash 0.38).
@@ -160,6 +163,94 @@ impl DrvCrashStage {
     }
 }
 
+/// Maximum distinct crashing shader texts recorded in [`DrvCrashTracker`].
+const MAX_BAD_SHADERS: usize = 64;
+
+thread_local! {
+    static ACTIVE_SHADER_TEXT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Per-driver feature bans applied before logical device creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriverBans {
+    /// Disable `VK_EXT_vertex_input_dynamic_state`.
+    pub vids: bool,
+    /// Disable `VK_EXT_extended_dynamic_state` (EDS1).
+    pub eds1: bool,
+    /// Mark SPIR-V shader modules with an extension/feature hash so drivers
+    /// whose external cache omits device state do not reuse stale code.
+    pub vids_uncached: bool,
+    /// Disable in-pass target reads (`VK_KHR_dynamic_rendering_local_read` and
+    /// framebuffer fetch).
+    pub inpass: bool,
+    /// Disable 3-component 8- and 16-bit vertex formats (expand to 4-component).
+    pub vfmt3: bool,
+}
+
+/// Determines per-driver feature bans from vendor ID, Vulkan driver version,
+/// host OS flag, and an optional `XBASED_HLE_BANS` override string.
+#[must_use]
+pub fn detect_driver_bans(
+    vendor_id: u32,
+    driver_version: u32,
+    is_windows: bool,
+    override_spec: Option<&str>,
+) -> DriverBans {
+    let mut b = DriverBans::default();
+    if is_windows {
+        if vendor_id == 0x8086 {
+            let rel = driver_version >> 14;
+            let build = driver_version & 0x3FFF;
+            b.vids = true;
+            b.inpass = true;
+            b.vfmt3 = true;
+            b.eds1 = rel < 100 || (rel == 100 && build < 9684);
+        }
+        b.vids_uncached = vendor_id == 0x1002;
+    }
+    if let Some(spec) = override_spec
+        && !spec.is_empty()
+    {
+        b.vids = spec.contains("vids");
+        b.eds1 = spec.contains("eds1");
+        b.vids_uncached = spec.contains("uncached");
+        b.inpass = spec.contains("inpass");
+        b.vfmt3 = spec.contains("v3");
+    }
+    b
+}
+
+/// Computes a non-zero 32-bit SPIR-V mark hashing the enabled device extension
+/// names and core feature bits.
+fn compute_shader_mark(exts: &[*const c_char], features: &vk::PhysicalDeviceFeatures) -> u32 {
+    let mut names: Vec<&[u8]> = exts
+        .iter()
+        .map(|&p| {
+            // SAFETY: Every pointer in `exts` is a valid NUL-terminated static C string.
+            unsafe { CStr::from_ptr(p) }.to_bytes()
+        })
+        .collect();
+    names.sort_unstable();
+    let mut buf =
+        Vec::with_capacity(names.len() * 32 + std::mem::size_of::<vk::PhysicalDeviceFeatures>());
+    for name in names {
+        buf.extend_from_slice(name);
+        buf.push(0);
+    }
+    // SAFETY: `PhysicalDeviceFeatures` is a `#[repr(C)]` struct of `Bool32` (`u32`) fields
+    // with no padding bytes.
+    let feat_bytes = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(features).cast::<u8>(),
+            std::mem::size_of::<vk::PhysicalDeviceFeatures>(),
+        )
+    };
+    buf.extend_from_slice(feat_bytes);
+    let h = xxh64(&buf, 0x5350_564D);
+    let m = (h ^ (h >> 32)) as u32;
+    if m == 0 { 1 } else { m }
+}
+
 /// Per-driver pipeline crash verdict and blocklist tracker.
 ///
 /// Persists driver-versioned verdicts to `gpu_precision.txt` when a crash
@@ -177,6 +268,7 @@ pub struct DrvCrashTracker {
 struct DrvCrashState {
     verdict: DrvCrashVerdict,
     blocked_pipes: HashSet<u64>,
+    blocked_shaders: HashSet<u64>,
 }
 
 impl DrvCrashTracker {
@@ -227,6 +319,41 @@ impl DrvCrashTracker {
         self.state.lock().is_ok_and(|s| {
             s.verdict == DrvCrashVerdict::NoPipes || s.blocked_pipes.contains(&key_hash)
         })
+    }
+
+    /// Returns `true` when the given shader text hash has previously crashed
+    /// or failed compilation on this driver.
+    #[must_use]
+    pub fn is_text_blocked(&self, text_hash: u64) -> bool {
+        text_hash != 0 && self.state.lock().is_ok_and(|s| s.blocked_shaders.contains(&text_hash))
+    }
+
+    /// Sets the current thread's active shader text hash and returns the
+    /// previous value (restored on exit).
+    #[inline]
+    pub fn set_active_text(text_hash: u64) -> u64 {
+        ACTIVE_SHADER_TEXT.with(|c| c.replace(text_hash))
+    }
+
+    /// Returns the current thread's active shader text hash (`0` if none).
+    #[inline]
+    #[must_use]
+    pub fn active_text() -> u64 {
+        ACTIVE_SHADER_TEXT.with(Cell::get)
+    }
+
+    /// Records a failing or crashing shader text hash so subsequent draws fall
+    /// back to uber rendering instead of re-invoking the driver compiler.
+    pub fn record_text_crash(&self, text_hash: u64) {
+        if text_hash == 0 {
+            return;
+        }
+        if let Ok(mut s) = self.state.lock()
+            && s.blocked_shaders.len() < MAX_BAD_SHADERS
+            && s.blocked_shaders.insert(text_hash)
+        {
+            self.save_locked(&s);
+        }
     }
 
     /// Returns the active compilation stage and pipeline hash (if any).
@@ -313,6 +440,11 @@ impl DrvCrashTracker {
         for h in sorted {
             out.push_str(&format!("block={h:016x}\n"));
         }
+        let mut sorted_shaders: Vec<u64> = state.blocked_shaders.iter().copied().collect();
+        sorted_shaders.sort_unstable();
+        for h in sorted_shaders {
+            out.push_str(&format!("shader={h:016x}\n"));
+        }
         let _ = std::fs::write(path, out);
     }
 }
@@ -340,6 +472,11 @@ fn parse_crash_file(text: &str, expected_fp: &str) -> DrvCrashState {
             && let Ok(hash) = u64::from_str_radix(hex, 16)
         {
             state.blocked_pipes.insert(hash);
+        } else if let Some(hex) = line.strip_prefix("shader=")
+            && let Ok(hash) = u64::from_str_radix(hex, 16)
+            && state.blocked_shaders.len() < MAX_BAD_SHADERS
+        {
+            state.blocked_shaders.insert(hash);
         }
     }
     state
@@ -367,6 +504,8 @@ pub struct VkDevice {
     lost_reason: Mutex<Option<String>>,
     on_lose: Option<DeviceLostCallback>,
     drv_crash: DrvCrashTracker,
+    shader_mark: u32,
+    vram_oom_logged: AtomicBool,
     khr_dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
     khr_synchronization2: Option<ash::khr::synchronization2::Device>,
     khr_timeline_semaphore: Option<ash::khr::timeline_semaphore::Device>,
@@ -560,13 +699,118 @@ impl VkDevice {
     /// `required`.
     #[must_use]
     pub fn find_mem_type(&self, type_bits: u32, required: vk::MemoryPropertyFlags) -> Option<u32> {
+        self.find_mem_type_avoid(type_bits, required, vk::MemoryPropertyFlags::empty())
+    }
+
+    /// Finds the first memory type index matching `type_bits`, containing all
+    /// bits in `required`, and containing none of the bits in `avoid`.
+    #[must_use]
+    pub fn find_mem_type_avoid(
+        &self,
+        type_bits: u32,
+        required: vk::MemoryPropertyFlags,
+        avoid: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
         let count = self.mem_props.memory_type_count as usize;
         for (i, mt) in self.mem_props.memory_types[..count].iter().enumerate() {
-            if (type_bits & (1u32 << i)) != 0 && mt.property_flags.contains(required) {
+            if (type_bits & (1u32 << i)) != 0
+                && mt.property_flags.contains(required)
+                && !mt.property_flags.intersects(avoid)
+            {
                 return u32::try_from(i).ok();
             }
         }
         None
+    }
+
+    /// Returns the non-zero SPIR-V device-state mark stamped into shader
+    /// modules on drivers whose external cache omits extension/feature state
+    /// (`0` when disabled).
+    #[inline]
+    #[must_use]
+    pub const fn shader_mark(&self) -> u32 {
+        self.shader_mark
+    }
+
+    /// Creates a `VkShaderModule` from SPIR-V words, stamping [`Self::shader_mark`]
+    /// when active so driver caches distinguish device configurations.
+    ///
+    /// # Safety
+    ///
+    /// `spv` must contain valid SPIR-V bytecode accepted by this Vulkan device.
+    pub unsafe fn create_shader_module(&self, spv: &[u32]) -> Result<vk::ShaderModule, vk::Result> {
+        let marked = if self.shader_mark != 0 { spv_mark(spv, self.shader_mark) } else { None };
+        let words = marked.as_deref().unwrap_or(spv);
+        let ci = vk::ShaderModuleCreateInfo::default().code(words);
+        // SAFETY: `words` points to valid SPIR-V bytecode for the duration of the call.
+        unsafe { self.device.create_shader_module(&ci, None) }
+    }
+
+    /// Allocates and binds memory for `img`, preferring `DEVICE_LOCAL` VRAM
+    /// and falling back to non-`DEVICE_LOCAL` system memory on
+    /// `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
+    ///
+    /// # Safety
+    ///
+    /// `img` must be a valid unbound `VkImage` owned by `self`.
+    pub unsafe fn allocate_image_memory(
+        &self,
+        img: vk::Image,
+        what: &str,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        // SAFETY: `img` is valid per caller contract.
+        let req = unsafe { self.device.get_image_memory_requirements(img) };
+        let own = self.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let sys = self.find_mem_type_avoid(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+
+        let mut alloc_res = if let Some(mt) = own {
+            let ai =
+                vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
+            // SAFETY: Valid allocation info for `img`.
+            unsafe { self.device.allocate_memory(&ai, None) }
+        } else {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        };
+
+        if alloc_res == Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            && let Some(mt) = sys
+        {
+            if own.is_some() && !self.vram_oom_logged.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    target: "gpu",
+                    "GPU VRAM full: falling back to system memory for image allocations"
+                );
+            }
+            let ai =
+                vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
+            // SAFETY: Valid fallback system-memory allocation info for `img`.
+            alloc_res = unsafe { self.device.allocate_memory(&ai, None) };
+        }
+
+        match alloc_res {
+            Ok(mem) => {
+                // SAFETY: `mem` was allocated matching `img`'s requirements.
+                match unsafe { self.device.bind_image_memory(img, mem, 0) } {
+                    Ok(()) => Ok(mem),
+                    Err(e) => {
+                        // SAFETY: `mem` is unbound after failed bind.
+                        unsafe {
+                            self.device.free_memory(mem, None);
+                        }
+                        let _ = self.vk_check(e, what);
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = self.vk_check(e, what);
+                Err(e)
+            }
+        }
     }
 
     /// Latches fatal device loss once, logging `why` and invoking the
@@ -970,6 +1214,7 @@ struct ProbedDevice {
     feat_11_host_query_reset: bool,
     feat_11_timeline: bool,
     feat_12: vk::PhysicalDeviceVulkan12Features<'static>,
+    vids_uncached: bool,
 }
 
 fn format_supports(
@@ -1263,9 +1508,31 @@ fn probe_physical_device(
         ..Default::default()
     };
 
-    let vids_ok = has_vids_ext && feat_vids.vertex_input_dynamic_state == vk::TRUE;
-    let local_read_ok =
-        vk13 && has_local_read_ext && feat_local_read.dynamic_rendering_local_read == vk::TRUE;
+    let bans_env = std::env::var("XBASED_HLE_BANS").ok();
+    let bans = detect_driver_bans(
+        props.vendor_id,
+        props.driver_version,
+        cfg!(windows),
+        bans_env.as_deref(),
+    );
+    if bans.vids {
+        log::info!(target: "gpu", "vk: vertex_input_dynamic_state disabled by driver ban");
+    }
+    if bans.eds1 {
+        log::info!(target: "gpu", "vk: extended_dynamic_state disabled by driver ban");
+    }
+    if bans.inpass {
+        log::info!(target: "gpu", "vk: in-pass target reads disabled by driver ban");
+    }
+    if bans.vfmt3 {
+        log::info!(target: "gpu", "vk: 3-component 8/16-bit vertex formats disabled by driver ban");
+    }
+
+    let vids_ok = !bans.vids && has_vids_ext && feat_vids.vertex_input_dynamic_state == vk::TRUE;
+    let local_read_ok = !bans.inpass
+        && vk13
+        && has_local_read_ext
+        && feat_local_read.dynamic_rendering_local_read == vk::TRUE;
     let mut caps = GpuCaps {
         floor_ok: true,
         missing: String::new(),
@@ -1283,7 +1550,7 @@ fn probe_physical_device(
         bindless: bindless_ok,
         depth_clamp: core_f.depth_clamp == vk::TRUE,
         d24s8: d24s8_ok,
-        vfmt3: true,
+        vfmt3: !bans.vfmt3,
         bda: bda_ok,
         ahb: has_ahb_exts,
         host_ptr: host_ptr_ok,
@@ -1294,7 +1561,8 @@ fn probe_physical_device(
         vk13,
         dyn_render: dyn_render_ok,
         sync2: sync2_ok,
-        eds1: vk13 || (has_eds1_ext && feat_eds1.extended_dynamic_state == vk::TRUE),
+        eds1: !bans.eds1
+            && (vk13 || (has_eds1_ext && feat_eds1.extended_dynamic_state == vk::TRUE)),
         eds2: vk13 || (has_eds2_ext && feat_eds2.extended_dynamic_state2 == vk::TRUE),
         gpl: vk13 && has_gpl_ext && feat_gpl.graphics_pipeline_library == vk::TRUE,
         eds3: vk13
@@ -1307,7 +1575,8 @@ fn probe_physical_device(
         maint5: has_maint5_ext && feat_maint5.maintenance5 == vk::TRUE,
         sscaled: sscaled_ok,
         local_read: local_read_ok,
-        fbfetch: dyn_render_ok
+        fbfetch: !bans.inpass
+            && dyn_render_ok
             && local_read_ok
             && std::env::var_os("XBASED_HLE_NO_FBFETCH").is_none(),
         exec_props: has_exec_props_ext && feat_exec_props.pipeline_executable_info == vk::TRUE,
@@ -1399,6 +1668,7 @@ fn probe_physical_device(
         feat_11_host_query_reset: hqr_ok,
         feat_11_timeline: timeline_ok,
         feat_12,
+        vids_uncached: bans.vids_uncached,
     })
 }
 
@@ -1442,9 +1712,10 @@ fn init_device_on_instance(
 
     let quirks_spec =
         config.quirks_override.clone().or_else(|| std::env::var("XBASED_HLE_QUIRKS").ok());
-    let (quirks, default_quirks) = detect_quirks_with_override(
+    let (quirks, default_quirks) = detect_quirks_with_override_for(
         &probed.props,
         &probed.driver_props_raw,
+        probed.caps.legacy_vattr,
         quirks_spec.as_deref(),
     );
 
@@ -1564,29 +1835,29 @@ fn init_device_on_instance(
         push_ext(&mut dev_exts, ash::khr::external_semaphore_fd::NAME);
     }
 
+    let enabled_core = vk::PhysicalDeviceFeatures {
+        large_points: vk::TRUE,
+        independent_blend: probed.feat_core.independent_blend,
+        logic_op: probed.feat_core.logic_op,
+        depth_clamp: vk::Bool32::from(probed.caps.depth_clamp),
+        fill_mode_non_solid: vk::Bool32::from(probed.caps.fill_lines),
+        wide_lines: vk::Bool32::from(probed.caps.wide_lines),
+        sampler_anisotropy: vk::Bool32::from(probed.caps.aniso),
+        texture_compression_bc: probed.feat_core.texture_compression_bc,
+        occlusion_query_precise: vk::Bool32::from(probed.caps.occl_precise),
+        shader_sampled_image_array_dynamic_indexing: probed
+            .feat_core
+            .shader_sampled_image_array_dynamic_indexing,
+        fragment_stores_and_atomics: probed.feat_core.fragment_stores_and_atomics,
+        shader_clip_distance: probed.feat_core.shader_clip_distance,
+        ..Default::default()
+    };
+
     let create_logical = |exts: &[*const c_char]| -> Result<ash::Device, vk::Result> {
         let queue_prio = [1.0f32];
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_prio)];
-
-        let enabled_core = vk::PhysicalDeviceFeatures {
-            large_points: vk::TRUE,
-            independent_blend: probed.feat_core.independent_blend,
-            logic_op: probed.feat_core.logic_op,
-            depth_clamp: vk::Bool32::from(probed.caps.depth_clamp),
-            fill_mode_non_solid: vk::Bool32::from(probed.caps.fill_lines),
-            wide_lines: vk::Bool32::from(probed.caps.wide_lines),
-            sampler_anisotropy: vk::Bool32::from(probed.caps.aniso),
-            texture_compression_bc: probed.feat_core.texture_compression_bc,
-            occlusion_query_precise: vk::Bool32::from(probed.caps.occl_precise),
-            shader_sampled_image_array_dynamic_indexing: probed
-                .feat_core
-                .shader_sampled_image_array_dynamic_indexing,
-            fragment_stores_and_atomics: probed.feat_core.fragment_stores_and_atomics,
-            shader_clip_distance: probed.feat_core.shader_clip_distance,
-            ..Default::default()
-        };
 
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_sampled_image_array_non_uniform_indexing(probed.caps.bindless)
@@ -1715,6 +1986,7 @@ fn init_device_on_instance(
         unsafe { instance_ref.create_device(phys, &dci, None) }
     };
 
+    let mut final_exts_len = dev_exts.len();
     let device = match create_logical(&dev_exts) {
         Ok(d) => d,
         Err(err) if export_fd_appended || ahb_appended => {
@@ -1725,6 +1997,7 @@ fn init_device_on_instance(
             probed.caps.can_export_fd = false;
             probed.caps.can_export_dmabuf = false;
             probed.caps.ahb = false;
+            final_exts_len = base_ext_count;
             create_logical(&dev_exts[..base_ext_count]).map_err(|e2| {
                 VkInitError::DeviceCreateFailed(
                     e2,
@@ -1735,6 +2008,11 @@ fn init_device_on_instance(
         Err(err) => {
             return Err(VkInitError::DeviceCreateFailed(err, "vkCreateDevice".to_owned()));
         }
+    };
+    let shader_mark = if probed.vids_uncached {
+        compute_shader_mark(&dev_exts[..final_exts_len], &enabled_core)
+    } else {
+        0
     };
 
     // Device creation succeeded; transfer ownership of `instance` out of the
@@ -1811,6 +2089,8 @@ fn init_device_on_instance(
         lost_reason: Mutex::new(None),
         on_lose: config.on_lose,
         drv_crash,
+        shader_mark,
+        vram_oom_logged: AtomicBool::new(false),
         khr_dynamic_rendering,
         khr_synchronization2,
         khr_timeline_semaphore,
@@ -1862,5 +2142,59 @@ mod tests {
     fn result_text_formats_common_vulkan_codes() {
         assert_eq!(VkDevice::result_text(vk::Result::SUCCESS), "VK_SUCCESS");
         assert_eq!(VkDevice::result_text(vk::Result::ERROR_DEVICE_LOST), "VK_ERROR_DEVICE_LOST");
+    }
+
+    #[test]
+    fn detect_driver_bans_handles_windows_intel_amd_and_overrides() {
+        // Windows Intel driver < 100.9684 (encoded as (100 << 14) | 9600).
+        let old_ver = (100u32 << 14) | 9600;
+        let b_old = detect_driver_bans(0x8086, old_ver, true, None);
+        assert!(b_old.vids);
+        assert!(b_old.inpass);
+        assert!(b_old.vfmt3);
+        assert!(b_old.eds1);
+
+        // Windows Intel driver >= 100.9684 keeps eds1 enabled.
+        let new_ver = (100u32 << 14) | 9684;
+        let b_new = detect_driver_bans(0x8086, new_ver, true, None);
+        assert!(b_new.vids);
+        assert!(b_new.inpass);
+        assert!(b_new.vfmt3);
+        assert!(!b_new.eds1);
+
+        // Linux Intel has no Windows Intel bans.
+        let b_lin = detect_driver_bans(0x8086, old_ver, false, None);
+        assert!(!b_lin.vids && !b_lin.inpass && !b_lin.vfmt3 && !b_lin.eds1);
+
+        // Windows AMD sets vids_uncached.
+        let b_amd = detect_driver_bans(0x1002, 1, true, None);
+        assert!(b_amd.vids_uncached);
+        assert!(!b_amd.vids);
+
+        // Override spec can clear bans ("0").
+        let b_off = detect_driver_bans(0x8086, old_ver, true, Some("0"));
+        assert!(!b_off.vids && !b_off.inpass && !b_off.vfmt3 && !b_off.eds1);
+    }
+
+    #[test]
+    fn drv_crash_tracker_persists_shader_text_hashes_and_tls() {
+        let dir =
+            std::env::temp_dir().join(format!("xb_gpu_drvcrash_text_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t1 = DrvCrashTracker::new(Some(dir.clone()), "10de:2504:1:nvidia:580".to_owned());
+        assert!(!t1.is_text_blocked(0xCAFE_BABE_1234_5678));
+        DrvCrashTracker::set_active_text(0xCAFE_BABE_1234_5678);
+        assert_eq!(DrvCrashTracker::active_text(), 0xCAFE_BABE_1234_5678);
+        t1.record_text_crash(0xCAFE_BABE_1234_5678);
+        DrvCrashTracker::set_active_text(0);
+        assert!(t1.is_text_blocked(0xCAFE_BABE_1234_5678));
+
+        // Reloading under the same driver identity preserves the blocked shader hash.
+        let t2 = DrvCrashTracker::new(Some(dir.clone()), "10de:2504:1:nvidia:580".to_owned());
+        assert!(t2.is_text_blocked(0xCAFE_BABE_1234_5678));
+        assert!(!t2.is_text_blocked(0x1111_2222_3333_4444));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

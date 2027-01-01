@@ -20,11 +20,11 @@ use super::psh::{
     PSH_ZCUT, PST_BUMPENVMAP, PST_DOT_RFLCT_SPEC_CONST, PST_DOT_ST, PST_PROJECT2D, PST_PROJECT3D,
     PshKey,
 };
-use super::vsh::{VSH_LIB_GLSL, VSH_MAX_SLOTS, VshKey};
+use super::vsh::{VSH_LIB_BODY_GLSL, VSH_MAX_SLOTS, VshKey};
 use super::{
-    DITHER_GLSL, NVPROJ_GLSL, NVRECT_GLSL, SNAP_OUT_GLSL, ShaderGenOpts, UNSNAP_GLSL,
-    WBUF_CALC_GLSL, WBUF_IN_GLSL, WBUF_STORE_GLSL, ZW_NUDGE_GLSL, glsl_fixed_slots, push_glsl,
-    subpixel_glsl, texel_edge_glsl, znorm_glsl,
+    DITHER_GLSL, NVDOT_GLSL, NVPROJ_GLSL, NVRECT_GLSL, SNAP_OUT_GLSL, ShaderGenOpts, UNSNAP_GLSL,
+    WBUF_CALC_GLSL, WBUF_IN_GLSL, WBUF_STORE_GLSL, ZW_NUDGE_GLSL, glsl_fixed_slots, mulz_glsl,
+    push_glsl, subpixel_glsl, texel_edge_glsl, znorm_glsl,
 };
 
 /// Number of `u32` words packed per vertex-program step in `UberCfg`.
@@ -266,7 +266,7 @@ pub fn uber_pack_keys(vk: &VshKey, pk: Option<&PshKey>, nsteps: u32, cfg: &mut [
 
 // ---- Vertex stage interpreter GLSL ----
 
-fn write_vs_head(out: &mut String, set: u32) {
+fn write_vs_head(out: &mut String, set: u32, opts: ShaderGenOpts) {
     let u_vec4s = UBER_WORDS / 4;
     let _ = write!(
         out,
@@ -291,14 +291,18 @@ fn write_vs_head(out: &mut String, set: u32) {
     );
     out.push_str(SNAP_OUT_GLSL);
     out.push_str("uint cw(uint i) { return u[i >> 2][i & 3u]; }\n");
-    out.push_str(VSH_LIB_GLSL);
-    out.push_str(
+    out.push_str(mulz_glsl(opts.mulz_min));
+    out.push_str(NVDOT_GLSL);
+    out.push_str(VSH_LIB_BODY_GLSL);
+    let mad_expr = if opts.mulz_min { "madz(a, b, c3)" } else { "mulz(a, b) + c3" };
+    let _ = write!(
+        out,
         "vec4 R[12];\n\
          vec4 O[16];\n\
          vec4 V[16];\n\
          int A0;\n\
          bool fogw;\n\
-         vec4 rd(uint w) {\n\
+         vec4 rd(uint w) {{\n\
            uint ty = w & 7u, ix = (w >> 3) & 255u;\n\
            vec4 v = vec4(0.0);\n\
            if (ty == 1u) v = ix == 12u ? O[0] : R[min(ix, 11u)];\n\
@@ -307,16 +311,16 @@ fn write_vs_head(out: &mut String, set: u32) {
            uint sw = (w >> 11) & 255u;\n\
            v = vec4(v[sw & 3u], v[(sw >> 2) & 3u], v[(sw >> 4) & 3u], v[(sw >> 6) & 3u]);\n\
            return ((w >> 19) & 1u) != 0u ? -v : v;\n\
-         }\n\
-         vec4 op(uint o, vec4 a, vec4 b, vec4 c3) {\n\
-           switch (o) {\n\
+         }}\n\
+         vec4 op(uint o, vec4 a, vec4 b, vec4 c3) {{\n\
+           switch (o) {{\n\
            case 1u: return a;\n\
            case 2u: return mulz(a, b);\n\
            case 3u: return a + b;\n\
-           case 4u: return mulz(a, b) + c3;\n\
-           case 5u: return vec4(dot(a.xyz, b.xyz));\n\
-           case 6u: return vec4(dot(a.xyz, b.xyz) + b.w);\n\
-           case 7u: return vec4(dot(a, b));\n\
+           case 4u: return {mad_expr};\n\
+           case 5u: return vec4(nvdot(vec4(a.xyz, 0.0), vec4(b.xyz, 0.0)));\n\
+           case 6u: return vec4(nvdot(vec4(a.xyz, 1.0), b));\n\
+           case 7u: return vec4(nvdot(a, b));\n\
            case 8u: return dst4(a, b);\n\
            case 9u: return min(a, b);\n\
            case 10u: return max(a, b);\n\
@@ -329,21 +333,21 @@ fn write_vs_head(out: &mut String, set: u32) {
            case 17u: return exp4(a.x);\n\
            case 18u: return log4(a.x);\n\
            case 19u: return lit4(a);\n\
-           }\n\
+           }}\n\
            return vec4(0.0);\n\
-         }\n\
-         void wr(uint w, vec4 v) {\n\
+         }}\n\
+         void wr(uint w, vec4 v) {{\n\
            uint ty = w & 7u, ix = (w >> 3) & 255u, m = (w >> 11) & 15u;\n\
            bvec4 mk = bvec4((m & 8u) != 0u, (m & 4u) != 0u, (m & 2u) != 0u, (m & 1u) != 0u);\n\
-           if (ty == 1u && m != 0u) {\n\
-             if (ix == 12u) O[0] = mix(O[0], v, mk); else { uint r = ix % 12u; R[r] = mix(R[r], v, mk); }\n\
-           } else if (ty == 3u && m != 0u) {\n\
-             if ((ix & 15u) == 5u) { O[5].x = (m & 1u) != 0u ? v.w : (m & 2u) != 0u ? v.z : (m & 4u) != 0u ? v.y : v.x;\n\
-               fogw = true; } else { uint r = ix & 15u; O[r] = mix(O[r], v, mk); }\n\
-           } else if (ty == 5u) {\n\
+           if (ty == 1u && m != 0u) {{\n\
+             if (ix == 12u) O[0] = mix(O[0], v, mk); else {{ uint r = ix % 12u; R[r] = mix(R[r], v, mk); }}\n\
+           }} else if (ty == 3u && m != 0u) {{\n\
+             if ((ix & 15u) == 5u) {{ O[5].x = (m & 1u) != 0u ? v.w : (m & 2u) != 0u ? v.z : (m & 4u) != 0u ? v.y : v.x;\n\
+               fogw = true; }} else {{ uint r = ix & 15u; O[r] = mix(O[r], v, mk); }}\n\
+           }} else if (ty == 5u) {{\n\
              A0 = int(floor(v.x + 1.0 / 1024.0));\n\
-           }\n\
-         }\n",
+           }}\n\
+         }}\n"
     );
 }
 
@@ -527,7 +531,7 @@ pub fn uber_gen_ff_vs(set: u32, opts: ShaderGenOpts) -> String {
         "#version 450\n#extension GL_EXT_control_flow_attributes : enable\n{}",
         push_glsl(opts.push_ssbo)
     );
-    write_vs_head(&mut out, set);
+    write_vs_head(&mut out, set, opts);
     let _ = write!(
         out,
         "const int CC = {FFHW_C_COMPOSITE}, CMV = {FFHW_C_MODELVIEW}, CIMV = {FFHW_C_INVMODELVIEW}, \
@@ -557,7 +561,7 @@ pub fn uber_gen_vs(cfg: &UberVsCfg) -> String {
     }
     let mut out = String::with_capacity(8192);
     let _ = write!(out, "#version 450\n{}", push_glsl(cfg.opts.push_ssbo));
-    write_vs_head(&mut out, cfg.set);
+    write_vs_head(&mut out, cfg.set, cfg.opts);
     out.push_str(VS_MAIN_PROLOGUE);
     let _ = write!(
         out,

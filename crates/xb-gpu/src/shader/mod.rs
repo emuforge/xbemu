@@ -45,6 +45,9 @@ pub struct ShaderGenOpts {
     /// fixed-size per-draw descriptor arrays for devices without descriptor
     /// indexing.
     pub fixed_slots: bool,
+    /// Use smaller-factor threshold `mulz`/`madz` helpers to avoid compiler
+    /// crashes on drivers that cannot lower the equality-based `mulz` pattern.
+    pub mulz_min: bool,
 }
 
 // ---- NV2A vertex attribute formats ----
@@ -247,6 +250,89 @@ pub fn glsl_fixed_slots(src: &str) -> String {
         }
     }
     out
+}
+
+/// Returns the GLSL `mulz` (and `madz` when `mulz_min` is `true`) arithmetic
+/// helpers matching NV2A's zero-times-anything-is-zero rule.
+#[inline]
+#[must_use]
+pub const fn mulz_glsl(mulz_min: bool) -> &'static str {
+    if mulz_min {
+        "vec4 mulz(vec4 a, vec4 b) { return mix(a * b, vec4(0.0), lessThan(min(abs(a), abs(b)), vec4(uintBitsToFloat(0x00800000u)))); }\n\
+         vec4 madz(vec4 a, vec4 b, vec4 c) { return mix(a * b + c, c, lessThan(min(abs(a), abs(b)), vec4(uintBitsToFloat(0x00800000u)))); }\n"
+    } else {
+        "vec4 mulz(vec4 a, vec4 b) {\n\
+         \x20 vec4 r = a * b;\n\
+         \x20 vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n\
+         \x20 return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n\
+         }\n"
+    }
+}
+
+/// GLSL compensated 4-component dot product matching NV2A single-rounded DP4,
+/// falling back to zero-safe `mulz` summation when a product overflows or is
+/// `NaN` (must follow [`mulz_glsl`]).
+pub const NVDOT_GLSL: &str = "\
+float nvdot(vec4 a, vec4 b) {\n\
+  precise vec4 p = a * b;\n\
+  precise vec4 e = fma(a, b, -p);\n\
+  precise float s = p.x + p.y, t = s - p.x;\n\
+  precise float r = (p.x - (s - t)) + (p.y - t);\n\
+  precise float s2 = s + p.z;\n\
+  t = s2 - s;\n\
+  r += (s - (s2 - t)) + (p.z - t);\n\
+  precise float s3 = s2 + p.w;\n\
+  t = s3 - s2;\n\
+  r += (s2 - (s3 - t)) + (p.w - t);\n\
+  precise float o = s3 + (r + ((e.x + e.y) + (e.z + e.w)));\n\
+  return isnan(o) ? dot(mulz(a, b), vec4(1.0)) : o;\n\
+}\n";
+
+/// Number of 32-bit words inserted into a SPIR-V module by [`spv_mark`].
+pub const SPV_MARK_WORDS: usize = 4;
+
+/// Inserts an unused 32-bit `OpConstant` carrying `mark` into a valid SPIR-V
+/// binary so drivers with unkeyed external shader caches distinguish modules
+/// compiled under different device feature/extension sets.
+///
+/// Returns `None` if `spv` is not valid SPIR-V or declares no 32-bit integer
+/// or float type.
+#[must_use]
+pub fn spv_mark(spv: &[u32], mark: u32) -> Option<Vec<u32>> {
+    const HEAD: usize = 5;
+    const BOUND: usize = 3;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_CONSTANT: u32 = 43;
+
+    let nw = spv.len();
+    if nw < HEAD || spv[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut i = HEAD;
+    while i < nw {
+        let word0 = spv[i];
+        let op = word0 & 0xFFFF;
+        let wc = (word0 >> 16) as usize;
+        if wc == 0 || wc > nw - i {
+            return None;
+        }
+        let next = i + wc;
+        if (op == OP_TYPE_INT || op == OP_TYPE_FLOAT) && wc >= 3 && spv[i + 2] == 32 {
+            let mut out = Vec::with_capacity(nw + SPV_MARK_WORDS);
+            out.extend_from_slice(&spv[..next]);
+            let new_id = out[BOUND];
+            out[BOUND] = new_id.checked_add(1)?;
+            out.push(((SPV_MARK_WORDS as u32) << 16) | OP_CONSTANT);
+            out.push(spv[i + 1]);
+            out.push(new_id);
+            out.push(mark);
+            out.extend_from_slice(&spv[next..]);
+            return Some(out);
+        }
+        i = next;
+    }
+    None
 }
 
 // ---- Shared GLSL helpers & flags ----
@@ -478,5 +564,24 @@ vec4 x = texture(sampler2D(uTex2D[nonuniformEXT(0u)], uSmp[nonuniformEXT(1u)]), 
         assert!(rewritten.contains("uTexCube[4];"));
         assert!(rewritten.contains("uTex3D[4];"));
         assert!(rewritten.contains("uSmp[5];"));
+    }
+
+    #[test]
+    fn spv_mark_and_mulz_helpers_behave_as_expected() {
+        // Minimal valid 5-word SPIR-V header + OpTypeFloat %1 32.
+        let spv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0, (3 << 16) | 22, 1, 32];
+        let marked = spv_mark(&spv, 0xA5A5_5A5A).expect("valid SPIR-V should mark");
+        assert_eq!(marked.len(), spv.len() + SPV_MARK_WORDS);
+        assert_eq!(marked[0], 0x0723_0203);
+        assert_eq!(marked[3], 3); // bound incremented
+        assert_eq!(marked[marked.len() - 1], 0xA5A5_5A5A);
+        // Reject invalid magic or truncated stream.
+        assert!(spv_mark(&[0u32; 5], 1).is_none());
+        assert!(spv_mark(&[0x0723_0203u32; 4], 1).is_none());
+
+        assert!(mulz_glsl(false).contains("vec4 mulz("));
+        assert!(!mulz_glsl(false).contains("vec4 madz("));
+        assert!(mulz_glsl(true).contains("vec4 madz("));
+        assert!(NVDOT_GLSL.contains("isnan(o)"));
     }
 }

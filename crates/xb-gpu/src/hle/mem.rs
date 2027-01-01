@@ -11,7 +11,7 @@
 //!   tracking, write-sequence counters, and visibility-report gating with zero
 //!   global callbacks.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ pub const PAGE_MASK: u32 = !(PAGE_SIZE - 1);
 
 const WBLOCK_SHIFT: u32 = 6;
 const STALE_RANGES: usize = 4;
-const GUARD_RANGES: usize = 128;
+const GUARD_RANGES: usize = 512;
 const NBR_HOT: u16 = 256;
 const NBR_MS: u32 = 100;
 const RPT_PAGES: usize = 8;
@@ -718,6 +718,8 @@ pub struct Barrier {
     pf: PageFree,
     contended: Box<[AtomicU32]>,
     cspan: Box<[AtomicU32]>,
+    hot_atomic: Box<[AtomicU8]>,
+    inner_pages: Box<[AtomicU8]>,
     wseq: Option<Box<[AtomicU32]>>,
     cseq: Option<Box<[AtomicU32]>>,
     wepoch: AtomicU32,
@@ -751,6 +753,10 @@ impl Barrier {
 
         let mut cspan = Vec::with_capacity(npages);
         cspan.resize_with(npages, || AtomicU32::new(0));
+        let mut hot_atomic = Vec::with_capacity(npages);
+        hot_atomic.resize_with(npages, || AtomicU8::new(0));
+        let mut inner_pages = Vec::with_capacity(npages);
+        inner_pages.resize_with(npages, || AtomicU8::new(0));
 
         let (wseq, cseq) = if clean_enabled {
             let mut w = Vec::with_capacity(npages);
@@ -769,6 +775,8 @@ impl Barrier {
             pf: PageFree::new(ram_size),
             contended: contended.into_boxed_slice(),
             cspan: cspan.into_boxed_slice(),
+            hot_atomic: hot_atomic.into_boxed_slice(),
+            inner_pages: inner_pages.into_boxed_slice(),
             wseq,
             cseq,
             wepoch: AtomicU32::new(0),
@@ -985,6 +993,12 @@ impl Barrier {
             self.drop_na_entry(&mut table, host, last);
         }
         table.hot.fill(0);
+        for slot in &self.hot_atomic {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in &self.inner_pages {
+            slot.store(0, Ordering::Relaxed);
+        }
         self.stale_pack.store(0, Ordering::Release);
     }
 
@@ -1103,6 +1117,9 @@ impl Barrier {
             table.nbr_n[p] = table.nbr_n[p].saturating_add(1);
             if table.nbr_n[p] > NBR_HOT {
                 table.hot[p] = 1;
+                if let Some(slot) = self.hot_atomic.get(p) {
+                    slot.store(1, Ordering::Relaxed);
+                }
                 table.nbr_hot += 1;
                 host.mem_noaccess(page << PAGE_SHIFT, PAGE_SIZE, false);
                 return StaleNeighbourKind::Reopened;
@@ -1119,8 +1136,52 @@ impl Barrier {
         GuardStats { neighbours: table.nbr_served, hot: table.nbr_hot }
     }
 
+    /// Returns `true` when the 4 KiB page containing `pa` has been promoted
+    /// to hot beside a target guard (lock-free, callable from any thread).
+    #[inline]
+    #[must_use]
+    pub fn page_hot(&self, pa: u32) -> bool {
+        u64::from(pa) < self.ram_size
+            && self
+                .hot_atomic
+                .get((pa >> PAGE_SHIFT) as usize)
+                .is_some_and(|s| s.load(Ordering::Relaxed) != 0)
+    }
+
+    /// Marks or clears the interior 4 KiB pages of `[pa, pa + len)` (strictly
+    /// between its first and last page) for targets whose image may be newer
+    /// than guest RAM without an access guard. On hosts with page sizes larger
+    /// than 4 KiB, stores to neighbouring 4 KiB pages inside the same host
+    /// page must not dirty these interior pages.
+    pub fn set_inner_pages(&self, pa: u32, len: u32, on: bool) {
+        if !self.in_ram(pa, len) {
+            return;
+        }
+        let first = (u64::from(pa) >> PAGE_SHIFT) as usize;
+        let last = ((u64::from(pa) + u64::from(len) - 1) >> PAGE_SHIFT) as usize;
+        let val = u8::from(on);
+        for p in first.saturating_add(1)..last {
+            if let Some(slot) = self.inner_pages.get(p) {
+                slot.store(val, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Returns `true` when the 4 KiB page containing `pa` is marked as an
+    /// unguarded interior target page (lock-free, callable from any thread).
+    #[inline]
+    #[must_use]
+    pub fn is_inner_page(&self, pa: u32) -> bool {
+        u64::from(pa) < self.ram_size
+            && self
+                .inner_pages
+                .get((pa >> PAGE_SHIFT) as usize)
+                .is_some_and(|s| s.load(Ordering::Relaxed) != 0)
+    }
+
     /// Records that guest memory `[pa, pa + len)` was freed: increments free
-    /// counts, drops overlapping guards, and clears hot-page flags.
+    /// counts, drops overlapping guards, and clears hot-page and inner-page
+    /// flags.
     pub fn freed(&self, host: &dyn BarrierHost, pa: u32, len: u32) {
         self.pf.mark(pa, len);
         if !self.in_ram(pa, len) {
@@ -1133,6 +1194,12 @@ impl Barrier {
         for p in first..=last {
             table.hot[p] = 0;
             table.nbr_n[p] = 0;
+            if let Some(slot) = self.hot_atomic.get(p) {
+                slot.store(0, Ordering::Relaxed);
+            }
+            if let Some(slot) = self.inner_pages.get(p) {
+                slot.store(0, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1184,11 +1251,7 @@ impl Barrier {
             } else {
                 self.drop_na_entry(&mut table, host, i);
                 let pack = (u64::from(entry.pa) << 32) | u64::from(entry.len);
-                let shown = self.stale_pack.load(Ordering::Acquire) == pack;
-                if !shown && write {
-                    return;
-                }
-                if shown {
+                if self.stale_pack.load(Ordering::Acquire) == pack {
                     self.stale_pack.store(0, Ordering::Release);
                 }
                 StaleAction::Frame { lo: entry.pa, len: entry.len }
@@ -1842,15 +1905,16 @@ mod tests {
         assert_eq!(b.guard_state(0x10000, 0x2000), (GuardState::None, 0));
         assert_eq!(b.guard_drops(), drops0 + 1);
 
-        // Unshown frame: store only reopens, read fills the frame.
+        // Unshown frame: both reads and stores land its GPU image first so
+        // partial CPU writes see the frame the GPU rendered there.
         b.set_stale(&host, 0x20000, 0x4000);
         b.set_stale(&host, 0x30000, 0x4000); // 0x20000 is now unshown
         b.stale_access_rw(&host, 0x20000, false); // read -> must fill
         assert_eq!(*host.stale_fills.lock().expect("lock"), vec![(0x20000, 0x4000)]);
 
         b.set_stale(&host, 0x40000, 0x4000); // 0x30000 is now unshown
-        b.stale_access_rw(&host, 0x30000, true); // store -> no fill
-        assert_eq!(host.stale_fills.lock().expect("lock").len(), 1);
+        b.stale_access_rw(&host, 0x30000, true); // store -> also fills
+        assert_eq!(host.stale_fills.lock().expect("lock").len(), 2);
 
         // Host marks increment on both mark_written and mark_landed.
         assert_eq!(b.host_marks(), 0);
@@ -1879,11 +1943,21 @@ mod tests {
         }
         assert!(reopened);
         assert_eq!(b.guard_stats().hot, 1);
+        assert!(b.page_hot(0x10000));
+        assert!(!b.page_hot(0x11000));
 
-        // Freeing the range drops guards, clears hot flags, and increments free count.
-        b.freed(&host, 0x10000, 0x2000);
+        // Inner-page marking for large host pages clears on `freed`.
+        b.set_inner_pages(0x10000, 0x3000, true);
+        assert!(!b.is_inner_page(0x10000)); // first page is an edge
+        assert!(b.is_inner_page(0x11000)); // strictly inside
+        assert!(!b.is_inner_page(0x12000)); // last page is an edge
+
+        // Freeing the range drops guards, clears hot/inner flags, and increments free count.
+        b.freed(&host, 0x10000, 0x3000);
         assert_eq!(b.frees(0x10000, 0x2000), 2);
         assert_eq!(b.guard_state(0x10800, 0x800), (GuardState::None, 0));
+        assert!(!b.page_hot(0x10000));
+        assert!(!b.is_inner_page(0x11000));
 
         // Visibility report gate: push, decode, write, then access reopens page.
         *host.scout_frame.lock().expect("lock") = Some(2);

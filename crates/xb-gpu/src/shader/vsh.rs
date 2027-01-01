@@ -13,8 +13,8 @@ use crate::vsh_cpu::{
 };
 
 use super::{
-    SNAP_OUT_GLSL, ShaderGenOpts, ZCLAMP_GLSL, ZW_NUDGE_GLSL, push_glsl, subpixel_glsl,
-    texel_edge_glsl, znorm_glsl,
+    NVDOT_GLSL, SNAP_OUT_GLSL, ShaderGenOpts, ZCLAMP_GLSL, ZW_NUDGE_GLSL, mulz_glsl, push_glsl,
+    subpixel_glsl, texel_edge_glsl, znorm_glsl,
 };
 
 /// Maximum number of instruction slots in an NV2A vertex program.
@@ -85,6 +85,37 @@ pub struct VshUse {
     pub zvp: bool,
 }
 
+/// Shared NV2A vertex-program arithmetic helper library body in GLSL 4.50
+/// (must follow [`mulz_glsl`] and [`NVDOT_GLSL`]).
+pub const VSH_LIB_BODY_GLSL: &str = "\
+vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, mulz(a, b).y, a.z, b.w); }\n\
+vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n\
+vec4 rcc4(float x) {\n\
+  float r = 1.0 / x;\n\
+  float m = clamp(abs(r), uintBitsToFloat(0x1F800000u), uintBitsToFloat(0x5F800000u));\n\
+  return vec4((r < 0.0 || (r == 0.0 && floatBitsToUint(r) != 0u)) ? -m : m);\n\
+}\n\
+vec4 rsq4(float x) {\n\
+  float a = abs(x);\n\
+  return vec4(a == 0.0 ? uintBitsToFloat(0x7F800000u) : inversesqrt(a));\n\
+}\n\
+vec4 exp4(float x) {\n\
+  float f = floor(x);\n\
+  return vec4(exp2(f), x - f, exp2(x), 1.0);\n\
+}\n\
+vec4 log4(float x) {\n\
+  float a = abs(x);\n\
+  if (a == 0.0) return vec4(-uintBitsToFloat(0x7F800000u), 1.0,\n\
+                            -uintBitsToFloat(0x7F800000u), 1.0);\n\
+  float e = floor(log2(a));\n\
+  return vec4(e, a / exp2(e), log2(a), 1.0);\n\
+}\n\
+vec4 lit4(vec4 s) {\n\
+  float x = max(s.x, 0.0), y = max(s.y, 0.0);\n\
+  float w = clamp(s.w, -127.9961, 127.9961);\n\
+  return vec4(1.0, x, x > 0.0 ? exp2(w * log2(y)) : 0.0, 1.0);\n\
+}\n";
+
 /// Shared NV2A vertex-program arithmetic helper library in GLSL 4.50.
 pub const VSH_LIB_GLSL: &str = "\
 vec4 mulz(vec4 a, vec4 b) {\n\
@@ -92,7 +123,7 @@ vec4 mulz(vec4 a, vec4 b) {\n\
   vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n\
   return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n\
 }\n\
-vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n\
+vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, mulz(a, b).y, a.z, b.w); }\n\
 vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n\
 vec4 rcc4(float x) {\n\
   float r = 1.0 / x;\n\
@@ -188,7 +219,7 @@ fn write_input(out: &mut String, input: &Input) {
     );
 }
 
-fn write_op_expr(out: &mut String, op: &Operation) {
+fn write_op_expr(out: &mut String, op: &Operation, mulz_min: bool) {
     match op.opcode {
         Opcode::Mov | Opcode::Arl => write_input(out, &op.inputs[0]),
         Opcode::Mul => {
@@ -206,36 +237,44 @@ fn write_op_expr(out: &mut String, op: &Operation) {
             out.push(')');
         }
         Opcode::Mad => {
-            out.push_str("(mulz(");
-            write_input(out, &op.inputs[0]);
-            out.push_str(", ");
-            write_input(out, &op.inputs[1]);
-            out.push_str(") + ");
-            write_input(out, &op.inputs[2]);
-            out.push(')');
+            if mulz_min {
+                out.push_str("(madz(");
+                write_input(out, &op.inputs[0]);
+                out.push_str(", ");
+                write_input(out, &op.inputs[1]);
+                out.push_str(", ");
+                write_input(out, &op.inputs[2]);
+                out.push_str("))");
+            } else {
+                out.push_str("(mulz(");
+                write_input(out, &op.inputs[0]);
+                out.push_str(", ");
+                write_input(out, &op.inputs[1]);
+                out.push_str(") + ");
+                write_input(out, &op.inputs[2]);
+                out.push(')');
+            }
         }
         Opcode::Dp3 => {
-            out.push_str("vec4(dot((");
+            out.push_str("vec4(nvdot(vec4((");
             write_input(out, &op.inputs[0]);
-            out.push_str(").xyz, (");
+            out.push_str(").xyz, 0.0), vec4((");
             write_input(out, &op.inputs[1]);
-            out.push_str(").xyz))");
+            out.push_str(").xyz, 0.0)))");
         }
         Opcode::Dp4 => {
-            out.push_str("vec4(dot(");
+            out.push_str("vec4(nvdot(");
             write_input(out, &op.inputs[0]);
             out.push_str(", ");
             write_input(out, &op.inputs[1]);
             out.push_str("))");
         }
         Opcode::Dph => {
-            out.push_str("vec4(dot((");
+            out.push_str("vec4(nvdot(vec4((");
             write_input(out, &op.inputs[0]);
-            out.push_str(").xyz, (");
+            out.push_str(").xyz, 1.0), ");
             write_input(out, &op.inputs[1]);
-            out.push_str(").xyz) + (");
-            write_input(out, &op.inputs[1]);
-            out.push_str(").w)");
+            out.push_str("))");
         }
         Opcode::Dst => {
             out.push_str("dst4(");
@@ -374,7 +413,9 @@ fn write_head(out: &mut String, k: &VshKey, opts: ShaderGenOpts) {
     if k.wbuf != 0 {
         out.push_str("layout(location = 9) out float vW;\n");
     }
-    out.push_str(VSH_LIB_GLSL);
+    out.push_str(mulz_glsl(opts.mulz_min));
+    out.push_str(NVDOT_GLSL);
+    out.push_str(VSH_LIB_BODY_GLSL);
     out.push_str("void main() {\n  vSnap = vec4(0.0);\n");
 
     for i in 0..16u32 {
@@ -770,12 +811,12 @@ pub fn vsh_gen_vs(tokens: &[[u32; 4]], key: &VshKey, opts: ShaderGenOpts) -> Opt
             let _ = writeln!(out, "  {{ /* slot {s} */");
             if mac {
                 out.push_str("    vec4 m = ");
-                write_op_expr(&mut out, &st.mac);
+                write_op_expr(&mut out, &st.mac, opts.mulz_min);
                 out.push_str(";\n");
             }
             if ilu {
                 out.push_str("    vec4 i = ");
-                write_op_expr(&mut out, &st.ilu);
+                write_op_expr(&mut out, &st.ilu, opts.mulz_min);
                 out.push_str(";\n");
             }
             if mac {
@@ -860,10 +901,16 @@ mod tests {
 
         let src = vsh_gen_vs(&prog, &key, ShaderGenOpts::default()).unwrap();
         assert!(src.starts_with("#version 450\n"));
-        assert!(src.contains("vec4(dot(v0.xyzw, c[100].xyzw))"));
+        assert!(src.contains("vec4(nvdot(v0.xyzw, c[100].xyzw))"));
         assert!(src.contains("oPos.z = m.z;"));
         assert!(src.contains("mulz(oPos.xyzw, R1.xxxx) + c[59].xyzw"));
         assert!(src.contains("gl_VertexIndex % 6"));
+        assert!(src.contains("mulz(a, b).y"));
+
+        let src_min =
+            vsh_gen_vs(&prog, &key, ShaderGenOpts { mulz_min: true, ..ShaderGenOpts::default() })
+                .unwrap();
+        assert!(src_min.contains("madz(oPos.xyzw, R1.xxxx, c[59].xyzw)"));
     }
 
     #[test]

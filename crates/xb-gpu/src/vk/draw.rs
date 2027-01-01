@@ -66,7 +66,7 @@ use crate::shader::{
 };
 use crate::vk::batch::{BatchStats, StripBatcher};
 use crate::vk::compat::CompatRender;
-use crate::vk::dev::VkDevice;
+use crate::vk::dev::{DrvCrashTracker, VkDevice};
 use crate::vk::gpl::{GplBuildInput, GplCache, GplKeys, GplPartKind, PipeBuildResult};
 use crate::vk::guest_ram::{GuestRamVk, MappedBuffer};
 use crate::vk::pcache::{GlslCompiler, PipelineCache, PipelineRecipe, xxh64};
@@ -92,7 +92,7 @@ const FIXED_SETS_PER_POOL: u32 = 1024;
 const FIXED_MAX_POOLS: usize = 16;
 
 /// Maximum cached self-sampling snapshot images.
-const SNAP_MAX: usize = 4;
+const SNAP_MAX: usize = 8;
 
 /// Maximum cached guest-resolution multi-tap downsample copies.
 const GCOPY_MAX: usize = 4;
@@ -1667,6 +1667,17 @@ impl DrawPipeBuilder {
                 vk::Format::UNDEFINED
             });
 
+        let vs_text_hash = xxh64(args.vs_src.as_bytes(), 0x5653_4854).max(1);
+        let fs_text_hash = xxh64(args.fs_src.as_bytes(), 0x4653_4854).max(1);
+        let mono_text_hash = (vs_text_hash ^ fs_text_hash.rotate_left(17)).max(1);
+        if !args.for_uber
+            && (self.dev.drv_crash().is_text_blocked(vs_text_hash)
+                || self.dev.drv_crash().is_text_blocked(fs_text_hash)
+                || self.dev.drv_crash().is_text_blocked(mono_text_hash))
+        {
+            return (PipeBuildResult::Failed, vk::Pipeline::null());
+        }
+
         // Fast GPL path when enabled and caller provided `GplCache`.
         if let Some(gpl) = args.gpl
             && gpl.is_enabled()
@@ -1768,8 +1779,7 @@ impl DrawPipeBuilder {
                             }
                         }
                     };
-                    let sm_ci = vk::ShaderModuleCreateInfo::default().code(&words);
-                    let Ok(sm) = d.create_shader_module(&sm_ci, None) else {
+                    let Ok(sm) = self.dev.create_shader_module(&words) else {
                         return PipeBuildResult::Failed;
                     };
                     stages[0].module = sm;
@@ -1783,6 +1793,12 @@ impl DrawPipeBuilder {
             }
             if out.result == PipeBuildResult::Ok || out.result == PipeBuildResult::CompileRequired {
                 return (out.result, out.pipeline);
+            }
+            if !args.for_uber
+                && (self.dev.drv_crash().is_text_blocked(pre_hash)
+                    || self.dev.drv_crash().is_text_blocked(fs_hash))
+            {
+                return (PipeBuildResult::Failed, vk::Pipeline::null());
             }
         }
 
@@ -1816,14 +1832,12 @@ impl DrawPipeBuilder {
             }
         };
 
-        let vs_ci = vk::ShaderModuleCreateInfo::default().code(&vs_words);
-        let fs_ci = vk::ShaderModuleCreateInfo::default().code(&fs_words);
         // SAFETY: Valid SPIR-V slices.
-        let Ok(vm) = (unsafe { d.create_shader_module(&vs_ci, None) }) else {
+        let Ok(vm) = (unsafe { self.dev.create_shader_module(&vs_words) }) else {
             return (PipeBuildResult::Failed, vk::Pipeline::null());
         };
         // SAFETY: Valid SPIR-V slices.
-        let Ok(fm) = (unsafe { d.create_shader_module(&fs_ci, None) }) else {
+        let Ok(fm) = (unsafe { self.dev.create_shader_module(&fs_words) }) else {
             // SAFETY: Cleanup vertex shader module.
             unsafe { d.destroy_shader_module(vm, None) };
             return (PipeBuildResult::Failed, vk::Pipeline::null());
@@ -1868,11 +1882,16 @@ impl DrawPipeBuilder {
             gci = gci.render_pass(rp);
         }
 
+        let prev_text =
+            if args.for_uber { 0 } else { DrvCrashTracker::set_active_text(mono_text_hash) };
         self.dev.drv_crash().begin_pipe(args.key_hash);
         // SAFETY: All borrowed pipeline creation descriptors remain valid across the call.
         let create_res =
             unsafe { d.create_graphics_pipelines(args.pcache.vk_cache(), &[gci], None) };
         self.dev.drv_crash().end_pipe();
+        if !args.for_uber {
+            DrvCrashTracker::set_active_text(prev_text);
+        }
 
         // SAFETY: Shader modules are no longer needed after pipeline creation.
         unsafe {
@@ -1887,6 +1906,9 @@ impl DrawPipeBuilder {
                     args.pcache.note_compiled();
                 }
                 if p == vk::Pipeline::null() {
+                    if !args.for_uber {
+                        self.dev.drv_crash().record_text_crash(mono_text_hash);
+                    }
                     (PipeBuildResult::Failed, vk::Pipeline::null())
                 } else {
                     (PipeBuildResult::Ok, p)
@@ -1896,7 +1918,10 @@ impl DrawPipeBuilder {
                 (PipeBuildResult::CompileRequired, vk::Pipeline::null())
             }
             Err((_, e)) => {
-                log::warn!("gpu: pipeline create failed: {e:?}");
+                log::warn!(target: "gpu", "pipeline create failed: {e:?}");
+                if !args.for_uber {
+                    self.dev.drv_crash().record_text_crash(mono_text_hash);
+                }
                 (PipeBuildResult::Failed, vk::Pipeline::null())
             }
         }
@@ -2284,11 +2309,13 @@ struct SnapEntry {
     h: u32,
     fmt: vk::Format,
     swz: u32,
+    is_depth: bool,
     image: vk::Image,
     mem: vk::DeviceMemory,
     view: vk::ImageView,
     layout: vk::ImageLayout,
     slot: u32,
+    wgen: u64,
 }
 
 /// Parameters passed to [`DrawEngine::tex_prep`].
@@ -2318,6 +2345,8 @@ struct LastPipeKey {
     rt_scale: u32,
     active_zeq: u8,
     has_snap: bool,
+    has_zsnap: bool,
+    rt_xa: bool,
     vsh: u64,
     prim: u32,
     nbind: u32,
@@ -2466,7 +2495,10 @@ pub struct DrawEngine {
     white_view_3d: vk::ImageView,
     dummies_ready: bool,
     default_sampler: vk::Sampler,
-    samplers: FastHashMap<SamplerKey, (u32, vk::Sampler)>,
+    samplers: FastHashMap<SamplerKey, (u32, vk::Sampler, u64)>,
+    smp_clock: u64,
+    free_smp_slots: Vec<u32>,
+    retiring_smps: VecDeque<(u64, u32, vk::Sampler)>,
     next_sampler_slot: u32,
     tex_slots: FastHashMap<u32, u32>,
     surf_slots: FastHashMap<(u32, u32), SurfSlotEntry>,
@@ -2494,12 +2526,15 @@ pub struct DrawEngine {
     bound_pipe: vk::Pipeline,
     bound_dyn: BoundDynState,
     state_dirty: bool,
+    depth_dirty: bool,
     bc_lost: bool,
     verts_drawn: u64,
     pipes_bound: u64,
     batcher: StripBatcher,
     snaps: Vec<SnapEntry>,
     active_snap: Option<(u32, u32)>,
+    active_zsnap: Option<(u32, u32)>,
+    zsnap_cur: Option<usize>,
     gcopies: Vec<GCopyEntry>,
     fb_pools: [vk::DescriptorPool; FRAMES_IN_FLIGHT],
     fb_pooled: bool,
@@ -2741,6 +2776,9 @@ impl DrawEngine {
             dummies_ready: false,
             default_sampler,
             samplers: FastHashMap::default(),
+            smp_clock: 0,
+            free_smp_slots: Vec::new(),
+            retiring_smps: VecDeque::new(),
             next_sampler_slot: 1,
             tex_slots: FastHashMap::default(),
             surf_slots: FastHashMap::default(),
@@ -2768,12 +2806,15 @@ impl DrawEngine {
             bound_pipe: vk::Pipeline::null(),
             bound_dyn: BoundDynState::default(),
             state_dirty: true,
+            depth_dirty: true,
             bc_lost: false,
             verts_drawn: 0,
             pipes_bound: 0,
             batcher,
             snaps: Vec::new(),
             active_snap: None,
+            active_zsnap: None,
+            zsnap_cur: None,
             gcopies: Vec::new(),
             fb_pools,
             fb_pooled,
@@ -2837,12 +2878,13 @@ impl DrawEngine {
     }
 
     /// Returns `true` when this device satisfies all capability requirements for
-    /// uber-shader interpreter pipelines (`gpl && bindless && vids` and
-    /// `uber_set_index < maxBoundDescriptorSets`).
+    /// uber-shader interpreter pipelines (`gpl && bindless && vids`,
+    /// `!NO_INTERP`, and `uber_set_index < maxBoundDescriptorSets`).
     #[must_use]
     pub fn interpreters_available(&self, gpl: &GplCache) -> bool {
         let caps = self.dev.caps();
         gpl.is_enabled()
+            && !self.dev.quirks().contains(GpuQuirks::NO_INTERP)
             && caps.bindless
             && caps.vids
             && (self.builder.uber_set_index + 1)
@@ -3143,8 +3185,11 @@ impl DrawEngine {
     /// guest-resolution copy requires pre-pass transitions or downsampling.
     #[must_use]
     pub fn tex_needs_prep(&self, surf_pool: &SurfPool, draw: &HleCmdDraw, rt_id: u32) -> bool {
+        let zsnap_ds = self.active_zsnap.map_or(0, |(id, _)| id);
         for st in 0..HLE_TSS_STAGES {
-            if let Some(s) = Self::tex_surface(surf_pool, draw.tex[st], rt_id) {
+            if draw.tex[st] != zsnap_ds
+                && let Some(s) = Self::tex_surface(surf_pool, draw.tex[st], rt_id)
+            {
                 let needs = if s.general {
                     surf_pool.surf_read_pending(s.id, rt_id)
                 } else {
@@ -3241,7 +3286,11 @@ impl DrawEngine {
                 self.state_lost();
             }
         }
+        let zsnap_ds = self.active_zsnap.map_or(0, |(id, _)| id);
         for &tid in draw.tex.iter().take(HLE_TSS_STAGES) {
+            if tid == zsnap_ds {
+                continue;
+            }
             let sid = Self::tex_surface(req.surf_pool, tid, rt_id).map(|s| s.id);
             if let Some(id) = sid {
                 // SAFETY: Outside a render pass.
@@ -3283,11 +3332,84 @@ impl DrawEngine {
         !matches!(mode, PST_NONE | PST_PASSTHRU | PST_CLIPPLANE | PST_DOTPRODUCT)
     }
 
+    /// Returns `true` when texture reads in the current pixel state can affect
+    /// color output, discard, or fragment depth.
+    fn reads_show(&self) -> bool {
+        let rs = &self.state.rs;
+        if rs[RS_COLORWRITEENABLE] != 0 || rs[RS_ALPHATESTENABLE] != 0 {
+            return true;
+        }
+        let tex_modes = rs[crate::pb::kelvin::PS_TEXMODES];
+        for (st, tss_stage) in self.state.tss.iter().enumerate().take(HLE_TSS_STAGES) {
+            if tss_stage[TSS_ALPHAKILL] != 0
+                || (tss_stage[TSS_COLORKEYOP] & 3) != 0
+                || ((tex_modes >> (5 * st)) & 0x1F) == crate::shader::psh::PST_DOT_ZW
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `0` if no depth self-sampling snapshot is needed, `1` if the
+    /// existing depth snapshot matches `ds.written_gen` and can be reused, or
+    /// `2` if a fresh copy of `ds_id` must be taken outside the render pass.
+    #[must_use]
+    pub fn zsnap_needed(&self, surf_pool: &SurfPool, draw: &HleCmdDraw, ds_id: u32) -> u8 {
+        if ds_id == 0 || !self.st_valid || self.state.psh == 0 || !self.reads_show() {
+            return 0;
+        }
+        let tex_modes = self.state.rs[crate::pb::kelvin::PS_TEXMODES];
+        let mut hit = false;
+        for (st, &tex_id) in draw.tex.iter().enumerate().take(HLE_TSS_STAGES) {
+            let mode = (tex_modes >> (5 * st)) & 0x1F;
+            if tex_id == ds_id && Self::psh_mode_samples(mode) {
+                hit = true;
+                break;
+            }
+        }
+        if !hit || surf_pool.get_tex(ds_id).is_some() {
+            return 0;
+        }
+        let Some(ds) = surf_pool.get_surf(ds_id) else {
+            return 0;
+        };
+        if ds.image == vk::Image::null()
+            || ds.general
+            || ds.desc.parent != 0
+            || ds.aspect.contains(vk::ImageAspectFlags::COLOR)
+        {
+            return 0;
+        }
+        if let Some(idx) = self.zsnap_cur
+            && let Some(entry) = self.snaps.get(idx)
+            && entry.is_depth
+            && entry.w == ds.scaled_w
+            && entry.h == ds.scaled_h
+            && entry.fmt == ds.vk_fmt
+            && entry.wgen == ds.written_gen
+        {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Reuses the cached depth snapshot for `ds_id` (when [`Self::zsnap_needed`]
+    /// returned `1`).
+    pub fn reuse_zsnap(&mut self, ds_id: u32) {
+        if let Some(idx) = self.zsnap_cur
+            && let Some(entry) = self.snaps.get(idx)
+        {
+            self.active_zsnap = Some((ds_id, entry.slot));
+        }
+    }
+
     /// Returns `true` when any sampled texture stage reads the active color
     /// render target and can be served via a pre-draw snapshot copy.
     #[must_use]
     pub fn need_snap(&self, surf_pool: &SurfPool, draw: &HleCmdDraw, rt_id: u32) -> bool {
-        if rt_id == 0 || !self.st_valid {
+        if rt_id == 0 || !self.st_valid || !self.reads_show() {
             return false;
         }
         if self.state.psh == 0 {
@@ -3591,7 +3713,21 @@ impl DrawEngine {
     /// external fullscreen passes such as gamma, zread, or masked clears).
     pub fn state_lost(&mut self) {
         self.state_dirty = true;
+        self.depth_dirty = true;
         self.bound_pipe = vk::Pipeline::null();
+    }
+
+    /// Forces descriptor set 0 to be re-bound before the next draw (required
+    /// after `vkCmdClearAttachments` on drivers such as MoltenVK that clobber
+    /// set 0).
+    pub fn set0_lost(&mut self) {
+        self.bound_dyn.set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+    }
+
+    /// Forces depth and stencil dynamic state to be re-recorded at the start of
+    /// the next draw in a freshly begun pass (`GpuQuirks::DEPTH_AFTER_PASS`).
+    pub fn depth_lost(&mut self) {
+        self.depth_dirty = true;
     }
 
     /// Resets `HleCmdDrawMore` continuation tracking (called before a fresh
@@ -3694,7 +3830,7 @@ impl DrawEngine {
                 if let Some(recipe) = done.recipe {
                     pcache.record_recipe(recipe);
                 }
-            } else if is_hybrid && vsh_tag.is_some() {
+            } else if is_hybrid {
                 // Keep drawing through the uber interpreter if specialized build failed.
                 self.uber_only.insert(done.hash);
             } else {
@@ -3766,17 +3902,23 @@ impl DrawEngine {
         self.dummies_ready = true;
     }
 
-    /// Stamps any parked retired bindless texture slots with submission `value`.
+    /// Stamps any parked retired bindless texture and sampler slots with
+    /// submission `value`.
     pub fn stamp_retired_slots(&mut self, value: u64) {
         for (after, _) in &mut self.retiring_tex_slots {
             if *after == 0 {
                 *after = value;
             }
         }
+        for (after, _, _) in &mut self.retiring_smps {
+            if *after == 0 {
+                *after = value;
+            }
+        }
     }
 
-    /// Reclaims retired bindless texture slots whose GPU submissions have
-    /// completed (`after <= completed`).
+    /// Reclaims retired bindless texture slots and destroys retired samplers
+    /// whose GPU submissions have completed (`after <= completed`).
     pub fn reap_slots(&mut self, completed: u64) {
         while let Some(&(after, slot)) = self.retiring_tex_slots.front() {
             if after == 0 || after > completed {
@@ -3784,6 +3926,21 @@ impl DrawEngine {
             }
             self.retiring_tex_slots.pop_front();
             self.free_tex_slots.push(slot);
+        }
+        let d = self.dev.device();
+        while let Some(&(after, slot, smp)) = self.retiring_smps.front() {
+            if after == 0 || after > completed {
+                break;
+            }
+            self.retiring_smps.pop_front();
+            if smp != vk::Sampler::null() {
+                // SAFETY: Submission `after` completed on the GPU, so `smp` is
+                // no longer referenced by any in-flight command buffer.
+                unsafe {
+                    d.destroy_sampler(smp, None);
+                }
+            }
+            self.free_smp_slots.push(slot);
         }
     }
 
@@ -3866,6 +4023,8 @@ impl DrawEngine {
             self.free_tex_slots.push(slot);
         }
         self.active_snap = None;
+        self.active_zsnap = None;
+        self.zsnap_cur = None;
         self.fb_last = FbLast::default();
         self.pipe_cache = [const { None }; 8];
         self.state_lost();
@@ -4150,6 +4309,8 @@ impl DrawEngine {
             rt_scale,
             active_zeq: self.active_zeq,
             has_snap: self.active_snap.is_some(),
+            has_zsnap: self.active_zsnap.is_some(),
+            rt_xa: draw.rt_xa != 0,
             vsh: draw.vsh,
             prim: draw.prim,
             nbind: draw.nbind,
@@ -4196,46 +4357,100 @@ impl DrawEngine {
             let key_slice = pipe_key.serialize_into(&mut key_buf);
             let key_hash = xxh64(key_slice, 0x5842_504B);
 
+            let uber_can_cover = self.interpreters_available(ctx.gpl)
+                && prog
+                && use_psh
+                && built.topo_class != 3
+                && self.builder.uber_vi_ok(draw, decl_ad)
+                && self.vsh_progs.get(&pipe_key.vsh_hash).is_some_and(|slots| {
+                    let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
+                    if ffhw_is(slots) {
+                        uber_ff_ok(&pipe_key.vsh_key, slots, opts)
+                    } else {
+                        uber_vs_ok(&pipe_key.vsh_key, slots, opts)
+                    }
+                })
+                && uber_ps_ok(&pipe_key.psh_key);
+            let uber_allowed =
+                ctx.pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid && uber_can_cover;
+
             let pipe = if !vsh_has_pending && let Some(&p) = self.pipelines.get(&key_hash) {
                 p
             } else if self.failed_pipes.contains(&key_hash) {
-                return;
-            } else {
-                let uber_allowed = ctx.pipe_async.mode() == crate::vk::pipeasync::PipeMode::Hybrid
-                    && self.interpreters_available(ctx.gpl)
-                    && prog
-                    && use_psh
-                    && built.topo_class != 3
-                    && self.builder.uber_vi_ok(draw, decl_ad)
-                    && self.vsh_progs.get(&pipe_key.vsh_hash).is_some_and(|slots| {
-                        let opts = self.dev.caps().shader_gen_opts(self.dev.quirks());
-                        if ffhw_is(slots) {
-                            uber_ff_ok(&pipe_key.vsh_key, slots, opts)
-                        } else {
-                            uber_vs_ok(&pipe_key.vsh_key, slots, opts)
-                        }
-                    })
-                    && uber_ps_ok(&pipe_key.psh_key);
-                if let Some(&p) = self.pipelines.get(&key_hash)
-                    && !(uber_allowed && vsh_has_pending)
-                {
-                    p
-                } else if (uber_allowed && vsh_has_pending) || self.uber_only.contains(&key_hash) {
+                if uber_can_cover {
                     let up = self.get_or_create_uber(ctx, pipe_key, built.topo_class);
                     if up != vk::Pipeline::null() {
+                        self.uber_only.insert(key_hash);
+                        self.failed_pipes.remove(&key_hash);
                         using_uber = true;
                         up
-                    } else if let Some(&p) = self.pipelines.get(&key_hash) {
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            } else if let Some(&p) = self.pipelines.get(&key_hash)
+                && !(uber_allowed && vsh_has_pending)
+            {
+                p
+            } else if (uber_allowed && vsh_has_pending)
+                || (uber_can_cover && self.uber_only.contains(&key_hash))
+            {
+                let up = self.get_or_create_uber(ctx, pipe_key, built.topo_class);
+                if up != vk::Pipeline::null() {
+                    using_uber = true;
+                    up
+                } else if let Some(&p) = self.pipelines.get(&key_hash) {
+                    p
+                } else {
+                    let key_bytes = key_slice.to_vec();
+                    let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+                    let env = PipeBuildEnv {
+                        compat: ctx.compat,
+                        pcache: ctx.pcache,
+                        gpl: Some(ctx.gpl),
+                        compiler: ctx.compiler,
+                    };
+                    let (res, p) =
+                        self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
+                    if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                        self.pipelines.insert(key_hash, p);
+                        ctx.pcache.record_recipe(PipelineRecipe {
+                            key_hash,
+                            key_bytes,
+                            vsh_hash: draw.vsh,
+                            vsh_tokens,
+                        });
                         p
                     } else {
-                        let key_bytes = key_slice.to_vec();
-                        let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                        let env = PipeBuildEnv {
-                            compat: ctx.compat,
-                            pcache: ctx.pcache,
-                            gpl: Some(ctx.gpl),
-                            compiler: ctx.compiler,
-                        };
+                        self.failed_pipes.insert(key_hash);
+                        return;
+                    }
+                }
+            } else {
+                let key_bytes = key_slice.to_vec();
+                let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+                let env = PipeBuildEnv {
+                    compat: ctx.compat,
+                    pcache: ctx.pcache,
+                    gpl: Some(ctx.gpl),
+                    compiler: ctx.compiler,
+                };
+                let try_uber_instead =
+                    |this: &mut Self, ctx: &DrawExecCtx<'_>| -> Option<vk::Pipeline> {
+                        if uber_can_cover {
+                            let up = this.get_or_create_uber(ctx, pipe_key, built.topo_class);
+                            if up != vk::Pipeline::null() {
+                                this.uber_only.insert(key_hash);
+                                return Some(up);
+                            }
+                        }
+                        this.failed_pipes.insert(key_hash);
+                        None
+                    };
+                match ctx.pipe_async.mode() {
+                    crate::vk::pipeasync::PipeMode::Sync => {
                         let (res, p) =
                             self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, false);
                         if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
@@ -4247,22 +4462,118 @@ impl DrawEngine {
                                 vsh_tokens,
                             });
                             p
+                        } else if let Some(up) = try_uber_instead(self, ctx) {
+                            using_uber = true;
+                            up
                         } else {
-                            self.failed_pipes.insert(key_hash);
                             return;
                         }
                     }
-                } else {
-                    let key_bytes = key_slice.to_vec();
-                    let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                    let env = PipeBuildEnv {
-                        compat: ctx.compat,
-                        pcache: ctx.pcache,
-                        gpl: Some(ctx.gpl),
-                        compiler: ctx.compiler,
-                    };
-                    match ctx.pipe_async.mode() {
-                        crate::vk::pipeasync::PipeMode::Sync => {
+                    crate::vk::pipeasync::PipeMode::Async => {
+                        let (res, p) =
+                            self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
+                        if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
+                            self.pipelines.insert(key_hash, p);
+                            ctx.pcache.record_recipe(PipelineRecipe {
+                                key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            });
+                            p
+                        } else if res == PipeBuildResult::CompileRequired && rt_target_redrawn {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                self.pending_async.entry(key_hash)
+                            {
+                                if ctx.pipe_async.queue(PipeJob {
+                                    hash: key_hash,
+                                    key_bytes,
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens,
+                                }) {
+                                    e.insert(vsh_tag);
+                                    self.need_ahead = true;
+                                    return;
+                                }
+                            } else {
+                                return;
+                            }
+                            let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
+                            let key_bytes = key_slice.to_vec();
+                            let (res2, p2) = self.builder.build_specialized(
+                                &env,
+                                &key_bytes,
+                                &vsh_tokens,
+                                false,
+                            );
+                            if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
+                                self.pipelines.insert(key_hash, p2);
+                                ctx.pcache.record_recipe(PipelineRecipe {
+                                    key_hash,
+                                    key_bytes,
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens,
+                                });
+                                p2
+                            } else if let Some(up) = try_uber_instead(self, ctx) {
+                                using_uber = true;
+                                up
+                            } else {
+                                return;
+                            }
+                        } else {
+                            let (res2, p2) = self.builder.build_specialized(
+                                &env,
+                                &key_bytes,
+                                &vsh_tokens,
+                                false,
+                            );
+                            if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
+                                self.pipelines.insert(key_hash, p2);
+                                ctx.pcache.record_recipe(PipelineRecipe {
+                                    key_hash,
+                                    key_bytes,
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens,
+                                });
+                                p2
+                            } else if let Some(up) = try_uber_instead(self, ctx) {
+                                using_uber = true;
+                                up
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                    crate::vk::pipeasync::PipeMode::Hybrid => {
+                        let up = if uber_allowed {
+                            self.get_or_create_uber(ctx, pipe_key, built.topo_class)
+                        } else {
+                            vk::Pipeline::null()
+                        };
+                        if up != vk::Pipeline::null() {
+                            if !self.pending_async.contains_key(&key_hash)
+                                && ctx.pipe_async.queue(PipeJob {
+                                    hash: key_hash,
+                                    key_bytes: key_bytes.clone(),
+                                    vsh_hash: draw.vsh,
+                                    vsh_tokens: vsh_tokens.clone(),
+                                })
+                            {
+                                self.pending_async.insert(key_hash, vsh_tag);
+                                *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
+                                self.need_ahead = true;
+                            }
+                            ctx.pcache.record_recipe(PipelineRecipe {
+                                key_hash,
+                                key_bytes,
+                                vsh_hash: draw.vsh,
+                                vsh_tokens,
+                            });
+                            using_uber = true;
+                            up
+                        } else {
+                            self.need_ahead = true;
                             let (res, p) = self.builder.build_specialized(
                                 &env,
                                 &key_bytes,
@@ -4278,131 +4589,11 @@ impl DrawEngine {
                                     vsh_tokens,
                                 });
                                 p
-                            } else {
-                                self.failed_pipes.insert(key_hash);
-                                return;
-                            }
-                        }
-                        crate::vk::pipeasync::PipeMode::Async => {
-                            let (res, p) =
-                                self.builder.build_specialized(&env, &key_bytes, &vsh_tokens, true);
-                            if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                                self.pipelines.insert(key_hash, p);
-                                ctx.pcache.record_recipe(PipelineRecipe {
-                                    key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                });
-                                p
-                            } else if res == PipeBuildResult::CompileRequired && rt_target_redrawn {
-                                if let std::collections::hash_map::Entry::Vacant(e) =
-                                    self.pending_async.entry(key_hash)
-                                {
-                                    if ctx.pipe_async.queue(PipeJob {
-                                        hash: key_hash,
-                                        key_bytes,
-                                        vsh_hash: draw.vsh,
-                                        vsh_tokens,
-                                    }) {
-                                        e.insert(vsh_tag);
-                                        self.need_ahead = true;
-                                        return;
-                                    }
-                                } else {
-                                    return;
-                                }
-                                let vsh_tokens = self.flat_vsh_tokens(draw.vsh);
-                                let key_bytes = key_slice.to_vec();
-                                let (res2, p2) = self.builder.build_specialized(
-                                    &env,
-                                    &key_bytes,
-                                    &vsh_tokens,
-                                    false,
-                                );
-                                if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
-                                    self.pipelines.insert(key_hash, p2);
-                                    ctx.pcache.record_recipe(PipelineRecipe {
-                                        key_hash,
-                                        key_bytes,
-                                        vsh_hash: draw.vsh,
-                                        vsh_tokens,
-                                    });
-                                    p2
-                                } else {
-                                    self.failed_pipes.insert(key_hash);
-                                    return;
-                                }
-                            } else {
-                                let (res2, p2) = self.builder.build_specialized(
-                                    &env,
-                                    &key_bytes,
-                                    &vsh_tokens,
-                                    false,
-                                );
-                                if res2 == PipeBuildResult::Ok && p2 != vk::Pipeline::null() {
-                                    self.pipelines.insert(key_hash, p2);
-                                    ctx.pcache.record_recipe(PipelineRecipe {
-                                        key_hash,
-                                        key_bytes,
-                                        vsh_hash: draw.vsh,
-                                        vsh_tokens,
-                                    });
-                                    p2
-                                } else {
-                                    self.failed_pipes.insert(key_hash);
-                                    return;
-                                }
-                            }
-                        }
-                        crate::vk::pipeasync::PipeMode::Hybrid => {
-                            let up = if uber_allowed {
-                                self.get_or_create_uber(ctx, pipe_key, built.topo_class)
-                            } else {
-                                vk::Pipeline::null()
-                            };
-                            if up != vk::Pipeline::null() {
-                                if !self.pending_async.contains_key(&key_hash)
-                                    && ctx.pipe_async.queue(PipeJob {
-                                        hash: key_hash,
-                                        key_bytes: key_bytes.clone(),
-                                        vsh_hash: draw.vsh,
-                                        vsh_tokens: vsh_tokens.clone(),
-                                    })
-                                {
-                                    self.pending_async.insert(key_hash, vsh_tag);
-                                    *self.uber_vpend.entry(vsh_tag).or_insert(0) += 1;
-                                    self.need_ahead = true;
-                                }
-                                ctx.pcache.record_recipe(PipelineRecipe {
-                                    key_hash,
-                                    key_bytes,
-                                    vsh_hash: draw.vsh,
-                                    vsh_tokens,
-                                });
+                            } else if let Some(up2) = try_uber_instead(self, ctx) {
                                 using_uber = true;
-                                up
+                                up2
                             } else {
-                                self.need_ahead = true;
-                                let (res, p) = self.builder.build_specialized(
-                                    &env,
-                                    &key_bytes,
-                                    &vsh_tokens,
-                                    false,
-                                );
-                                if res == PipeBuildResult::Ok && p != vk::Pipeline::null() {
-                                    self.pipelines.insert(key_hash, p);
-                                    ctx.pcache.record_recipe(PipelineRecipe {
-                                        key_hash,
-                                        key_bytes,
-                                        vsh_hash: draw.vsh,
-                                        vsh_tokens,
-                                    });
-                                    p
-                                } else {
-                                    self.failed_pipes.insert(key_hash);
-                                    return;
-                                }
+                                return;
                             }
                         }
                     }
@@ -4605,14 +4796,16 @@ impl DrawEngine {
                     built.stencil_zfail,
                     built.stencil_func,
                 ];
+                let ds_dirty = dirty || self.depth_dirty;
                 let cull_chg = dirty || self.bound_dyn.cull_mode != built.cull_mode;
                 let ff_chg = dirty || self.bound_dyn.front_face_ccw != built.front_face_ccw;
                 let topo_chg = dirty || self.bound_dyn.topology != topology;
-                let dt_chg = dirty || self.bound_dyn.depth_test != built.depth_test;
-                let dw_chg = dirty || self.bound_dyn.depth_write != built.depth_write;
-                let dop_chg = dirty || self.bound_dyn.depth_op != built.depth_op;
-                let st_chg = dirty || self.bound_dyn.stencil_enable != built.stencil_enable;
-                let sop_chg = dirty || self.bound_dyn.stencil_ops != s_ops;
+                let dt_chg = ds_dirty || self.bound_dyn.depth_test != built.depth_test;
+                let dw_chg = ds_dirty || self.bound_dyn.depth_write != built.depth_write;
+                let dop_chg = ds_dirty || self.bound_dyn.depth_op != built.depth_op;
+                let st_chg = ds_dirty || self.bound_dyn.stencil_enable != built.stencil_enable;
+                let sop_chg = ds_dirty || self.bound_dyn.stencil_ops != s_ops;
+                self.depth_dirty = false;
                 if cull_chg
                     || ff_chg
                     || topo_chg
@@ -5081,8 +5274,10 @@ impl DrawEngine {
             return false;
         };
 
-        let idx = if let Some(i) =
-            self.snaps.iter().position(|e| e.w == w && e.h == h && e.fmt == fmt && e.swz == swz)
+        let idx = if let Some(i) = self
+            .snaps
+            .iter()
+            .position(|e| !e.is_depth && e.w == w && e.h == h && e.fmt == fmt && e.swz == swz)
         {
             i
         } else {
@@ -5094,7 +5289,7 @@ impl DrawEngine {
                 self.active_snap = None;
                 return false;
             };
-            let Ok((image, mem, view)) = create_snap_image(&self.dev, w, h, fmt, swz) else {
+            let Ok((image, mem, view)) = create_snap_image(&self.dev, w, h, fmt, swz, false) else {
                 self.free_tex_slots.push(slot);
                 self.active_snap = None;
                 return false;
@@ -5111,11 +5306,13 @@ impl DrawEngine {
                 h,
                 fmt,
                 swz,
+                is_depth: false,
                 image,
                 mem,
                 view,
                 layout: vk::ImageLayout::UNDEFINED,
                 slot,
+                wgen: 0,
             });
             self.snaps.len() - 1
         };
@@ -5194,6 +5391,154 @@ impl DrawEngine {
         self.active_snap = None;
     }
 
+    /// Copies the currently bound depth-stencil target `ds_id` into a cached
+    /// sampled snapshot image so a draw can sample the depth buffer it is
+    /// depth-tested against without a layout/hazard conflict.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` must be recording on `self.dev` outside any render pass.
+    pub unsafe fn snap_z(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        compat: &CompatRender,
+        surf_pool: &mut SurfPool,
+        ds_id: u32,
+    ) -> bool {
+        let Some((ds_img, w, h, fmt, aspect, wgen)) = surf_pool
+            .get_surf(ds_id)
+            .filter(|s| {
+                s.is_depth()
+                    && s.image != vk::Image::null()
+                    && s.layout != vk::ImageLayout::UNDEFINED
+                    && s.scaled_w > 0
+                    && s.scaled_h > 0
+            })
+            .map(|s| (s.image, s.scaled_w, s.scaled_h, s.vk_fmt, s.aspect, s.written_gen))
+        else {
+            self.active_zsnap = None;
+            return false;
+        };
+
+        let idx = if let Some(i) = self
+            .snaps
+            .iter()
+            .position(|e| e.is_depth && e.w == w && e.h == h && e.fmt == fmt && e.swz == 0)
+        {
+            i
+        } else {
+            if self.snaps.len() >= SNAP_MAX {
+                self.active_zsnap = None;
+                return false;
+            }
+            let Some(slot) = self.alloc_tex_slot() else {
+                self.active_zsnap = None;
+                return false;
+            };
+            let Ok((image, mem, view)) = create_snap_image(&self.dev, w, h, fmt, 0, true) else {
+                self.free_tex_slots.push(slot);
+                self.active_zsnap = None;
+                return false;
+            };
+            self.write_image_slot(
+                slot,
+                view,
+                vk::ImageView::null(),
+                vk::ImageView::null(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+            self.snaps.push(SnapEntry {
+                w,
+                h,
+                fmt,
+                swz: 0,
+                is_depth: true,
+                image,
+                mem,
+                view,
+                layout: vk::ImageLayout::UNDEFINED,
+                slot,
+                wgen: 0,
+            });
+            self.snaps.len() - 1
+        };
+
+        let snap_img = self.snaps[idx].image;
+        let snap_old = self.snaps[idx].layout;
+        let snap_slot = self.snaps[idx].slot;
+        let sub = crate::vk::surf::ImageSubRange {
+            aspect,
+            base_level: 0,
+            level_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        };
+        let copy = [vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            extent: vk::Extent3D { width: w, height: h, depth: 1 },
+        }];
+        // SAFETY: `cmd` is recording outside a render pass and both images belong to `self.dev`.
+        unsafe {
+            surf_pool.transition_surf(
+                &self.dev,
+                compat,
+                cmd,
+                ds_id,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            );
+            crate::vk::surf::cmd_transition_subrange(
+                &self.dev,
+                compat,
+                cmd,
+                snap_img,
+                snap_old,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                sub,
+            );
+            self.dev.device().cmd_copy_image(
+                cmd,
+                ds_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                snap_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            crate::vk::surf::cmd_transition_subrange(
+                &self.dev,
+                compat,
+                cmd,
+                snap_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                sub,
+            );
+        }
+        self.snaps[idx].layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        self.snaps[idx].wgen = wgen;
+        self.zsnap_cur = Some(idx);
+        self.active_zsnap = Some((ds_id, snap_slot));
+        true
+    }
+
+    /// Clears the active depth self-sampling snapshot override after a draw.
+    #[inline]
+    pub fn end_zsnap(&mut self) {
+        self.active_zsnap = None;
+    }
+
     /// Destroys all Vulkan resources owned by [`DrawEngine`].
     ///
     /// # Safety
@@ -5215,7 +5560,12 @@ impl DrawEngine {
                     d.destroy_pipeline(p, None);
                 }
             }
-            for (_, (_, smp)) in self.samplers.drain() {
+            for (_, (_, smp, _)) in self.samplers.drain() {
+                if smp != vk::Sampler::null() {
+                    d.destroy_sampler(smp, None);
+                }
+            }
+            for (_, _, smp) in self.retiring_smps.drain(..) {
                 if smp != vk::Sampler::null() {
                     d.destroy_sampler(smp, None);
                 }
@@ -5753,6 +6103,9 @@ impl DrawEngine {
         };
 
         let mut cw = nv2a_color_write_mask(rs[RS_COLORWRITEENABLE]);
+        if draw.rt_xa != 0 {
+            cw &= !8;
+        }
         if out_bgra != 0 {
             let r = (cw & 1) != 0;
             let b = (cw & 4) != 0;
@@ -5807,14 +6160,16 @@ impl DrawEngine {
         let mut src_raw = rs[RS_SRCBLEND];
         let mut dst_raw = rs[RS_DESTBLEND];
         if blend_enable
-            && let Some(rt) = surf_pool.get_surf(rt_id)
-            && matches!(
-                rt.desc.xfmt,
-                crate::tex::XFMT_X8R8G8B8
-                    | crate::tex::XFMT_LIN_X8R8G8B8
-                    | crate::tex::XFMT_X1R5G5B5
-                    | crate::tex::XFMT_LIN_X1R5G5B5
-            )
+            && (draw.rt_xa != 0
+                || surf_pool.get_surf(rt_id).is_some_and(|rt| {
+                    matches!(
+                        rt.desc.xfmt,
+                        crate::tex::XFMT_X8R8G8B8
+                            | crate::tex::XFMT_LIN_X8R8G8B8
+                            | crate::tex::XFMT_X1R5G5B5
+                            | crate::tex::XFMT_LIN_X1R5G5B5
+                    )
+                }))
         {
             src_raw = blend_factor_forced_alpha(src_raw);
             dst_raw = blend_factor_forced_alpha(dst_raw);
@@ -6160,6 +6515,20 @@ impl DrawEngine {
                     *flags |= 16u32 << stage;
                 }
                 snap_slot
+            } else if let Some((zsnap_ds, zsnap_slot)) = self.active_zsnap
+                && tid == zsnap_ds
+                && let Some(ds) = ctx.surf_pool.get_surf(zsnap_ds)
+            {
+                if is_lin {
+                    *flags |= 1u32 << stage;
+                    if ds.scale > 1 {
+                        *flags |= 256u32 << stage;
+                    }
+                }
+                if ds.scale > 1 {
+                    *flags |= 16u32 << stage;
+                }
+                zsnap_slot
             } else if let Some(ts_scale_and_ok) =
                 Self::tex_surface(ctx.surf_pool, tid, rt_id).map(|ts| {
                     (ts.scale, ts.general || ts.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -6222,11 +6591,26 @@ impl DrawEngine {
     }
 
     fn get_or_create_sampler(&mut self, key: SamplerKey) -> (u32, vk::Sampler) {
-        if let Some(&pair) = self.samplers.get(&key) {
-            return pair;
+        self.smp_clock = self.smp_clock.wrapping_add(1);
+        let cur = self.smp_clock;
+        if let Some(entry) = self.samplers.get_mut(&key) {
+            entry.2 = cur;
+            return (entry.0, entry.1);
         }
-        if self.next_sampler_slot >= MAX_SAMPLERS {
-            return (0, self.default_sampler);
+        if self.next_sampler_slot >= MAX_SAMPLERS && self.free_smp_slots.is_empty() {
+            // Table is full: retire the least-recently-used sampler (its slot
+            // returns to `free_smp_slots` once the GPU finishes with it) and
+            // fall back to the nearest live sampler for this draw.
+            if let Some((&evict_key, _)) = self
+                .samplers
+                .iter()
+                .filter(|&(_, &(slot, _, used))| slot != 0 && used < cur)
+                .min_by_key(|&(_, &(_, _, used))| used)
+                && let Some((slot, old_smp, _)) = self.samplers.remove(&evict_key)
+            {
+                self.retiring_smps.push_back((0, slot, old_smp));
+            }
+            return self.nearest_sampler(key, cur);
         }
         let caps = self.dev.caps();
         let lin_mag = key.mag_filter >= 2;
@@ -6303,11 +6687,45 @@ impl DrawEngine {
         let Ok(smp) = (unsafe { self.dev.device().create_sampler(&sci, None) }) else {
             return (0, self.default_sampler);
         };
-        let idx = self.next_sampler_slot;
-        self.next_sampler_slot += 1;
-        self.samplers.insert(key, (idx, smp));
+        let idx = if let Some(recycled) = self.free_smp_slots.pop() {
+            recycled
+        } else {
+            let slot = self.next_sampler_slot;
+            self.next_sampler_slot += 1;
+            slot
+        };
+        self.samplers.insert(key, (idx, smp, cur));
         self.write_sampler_slot(idx, smp);
         (idx, smp)
+    }
+
+    fn nearest_sampler(&mut self, key: SamplerKey, cur: u64) -> (u32, vk::Sampler) {
+        let best_key = self.samplers.keys().copied().max_by_key(|k| {
+            let mut score = 0u32;
+            if k.addr_u == key.addr_u && k.addr_v == key.addr_v && k.addr_w == key.addr_w {
+                score += 16;
+            }
+            if (k.mag_filter >= 2) == (key.mag_filter >= 2) {
+                score += 4;
+            }
+            if (k.min_filter >= 2) == (key.min_filter >= 2) {
+                score += 4;
+            }
+            if k.mip_filter == key.mip_filter {
+                score += 2;
+            }
+            if k.border_color == key.border_color {
+                score += 1;
+            }
+            score
+        });
+        if let Some(bk) = best_key
+            && let Some(entry) = self.samplers.get_mut(&bk)
+        {
+            entry.2 = cur;
+            return (entry.0, entry.1);
+        }
+        (0, self.default_sampler)
     }
 
     fn write_image_slot(
@@ -6823,9 +7241,9 @@ impl DrawEngine {
         let ntris = count - 2;
         let mut bytes = Vec::with_capacity((ntris as usize) * 12);
         for i in 0..ntris {
-            bytes.extend_from_slice(&0u32.to_ne_bytes());
             bytes.extend_from_slice(&(i + 1).to_ne_bytes());
             bytes.extend_from_slice(&(i + 2).to_ne_bytes());
+            bytes.extend_from_slice(&0u32.to_ne_bytes());
         }
         let (buf, off) = self.stage_bytes(&bytes, 4)?;
         Some((buf, off, ntris * 3))
@@ -6849,9 +7267,9 @@ impl DrawEngine {
         for i in 0..ntris {
             let idx1 = u16::from_le_bytes(chunks[i + 1]);
             let idx2 = u16::from_le_bytes(chunks[i + 2]);
-            bytes.extend_from_slice(&idx0.to_ne_bytes());
             bytes.extend_from_slice(&idx1.to_ne_bytes());
             bytes.extend_from_slice(&idx2.to_ne_bytes());
+            bytes.extend_from_slice(&idx0.to_ne_bytes());
         }
         let (buf, off) = self.stage_bytes(&bytes, 4)?;
         Some((buf, off, (ntris * 3) as u32))
@@ -7243,6 +7661,7 @@ fn create_snap_image(
     h: u32,
     fmt: vk::Format,
     swz: u32,
+    is_depth: bool,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), vk::Result> {
     let d = dev.device();
     let ici = vk::ImageCreateInfo::default()
@@ -7258,19 +7677,8 @@ fn create_snap_image(
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: Valid image create info on `dev`.
     let img = unsafe { d.create_image(&ici, None) }?;
-    // SAFETY: `img` belongs to `dev`.
-    let req = unsafe { d.get_image_memory_requirements(img) };
-    let Some(mt) = dev
-        .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
-    else {
-        // SAFETY: Cleanup unbound image.
-        unsafe { d.destroy_image(img, None) };
-        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-    };
-    let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-    // SAFETY: Valid memory allocate info matching `req`.
-    let mem = match unsafe { d.allocate_memory(&mai, None) } {
+    // SAFETY: `img` is a valid unbound image on `dev`.
+    let mem = match unsafe { dev.allocate_image_memory(img, "memory (target copy)") } {
         Ok(m) => m,
         Err(e) => {
             // SAFETY: Cleanup unbound image.
@@ -7278,22 +7686,17 @@ fn create_snap_image(
             return Err(e);
         }
     };
-    // SAFETY: Binding compatible memory to `img`.
-    if let Err(e) = unsafe { d.bind_image_memory(img, mem, 0) } {
-        // SAFETY: Cleanup failed bind.
-        unsafe {
-            d.destroy_image(img, None);
-            d.free_memory(mem, None);
-        }
-        return Err(e);
-    }
     let vci = vk::ImageViewCreateInfo::default()
         .image(img)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(fmt)
         .components(DrawEngine::swz_components(swz))
         .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            aspect_mask: if is_depth {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            },
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
@@ -7335,19 +7738,8 @@ fn create_gcopy_image(
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: Valid image create info on `dev`.
     let img = unsafe { d.create_image(&ici, None) }?;
-    // SAFETY: `img` belongs to `dev`.
-    let req = unsafe { d.get_image_memory_requirements(img) };
-    let Some(mt) = dev
-        .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
-    else {
-        // SAFETY: Cleanup unbound image.
-        unsafe { d.destroy_image(img, None) };
-        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-    };
-    let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-    // SAFETY: Valid memory allocate info matching `req`.
-    let mem = match unsafe { d.allocate_memory(&mai, None) } {
+    // SAFETY: `img` is a valid unbound image on `dev`.
+    let mem = match unsafe { dev.allocate_image_memory(img, "memory (guest copy)") } {
         Ok(m) => m,
         Err(e) => {
             // SAFETY: Cleanup unbound image.
@@ -7355,15 +7747,6 @@ fn create_gcopy_image(
             return Err(e);
         }
     };
-    // SAFETY: Binding compatible memory to `img`.
-    if let Err(e) = unsafe { d.bind_image_memory(img, mem, 0) } {
-        // SAFETY: Cleanup failed bind.
-        unsafe {
-            d.destroy_image(img, None);
-            d.free_memory(mem, None);
-        }
-        return Err(e);
-    }
     let vci = vk::ImageViewCreateInfo::default()
         .image(img)
         .view_type(vk::ImageViewType::TYPE_2D)
@@ -7433,19 +7816,8 @@ fn create_dummy_image(
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: Valid image create info on `dev`.
     let img = unsafe { d.create_image(&ici, None) }?;
-    // SAFETY: `img` belongs to `dev`.
-    let req = unsafe { d.get_image_memory_requirements(img) };
-    let Some(mt) = dev
-        .find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        .or_else(|| dev.find_mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
-    else {
-        // SAFETY: Cleanup unbound image.
-        unsafe { d.destroy_image(img, None) };
-        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-    };
-    let mai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt);
-    // SAFETY: Valid memory allocate info matching `req`.
-    let mem = match unsafe { d.allocate_memory(&mai, None) } {
+    // SAFETY: `img` is a valid unbound image on `dev`.
+    let mem = match unsafe { dev.allocate_image_memory(img, "memory (dummy texture)") } {
         Ok(m) => m,
         Err(e) => {
             // SAFETY: Cleanup unbound image.
@@ -7453,15 +7825,6 @@ fn create_dummy_image(
             return Err(e);
         }
     };
-    // SAFETY: Binding compatible memory to `img`.
-    if let Err(e) = unsafe { d.bind_image_memory(img, mem, 0) } {
-        // SAFETY: Cleanup failed bind.
-        unsafe {
-            d.destroy_image(img, None);
-            d.free_memory(mem, None);
-        }
-        return Err(e);
-    }
     let vci = vk::ImageViewCreateInfo::default()
         .image(img)
         .view_type(if volume {

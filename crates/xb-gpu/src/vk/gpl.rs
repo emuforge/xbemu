@@ -15,8 +15,9 @@ use std::time::Instant;
 
 use ash::vk;
 
-use crate::vk::dev::VkDevice;
+use crate::vk::dev::{DrvCrashTracker, VkDevice};
 use crate::vk::pcache::{PipelineCache, xxh64};
+use crate::vk::quirks::GpuQuirks;
 
 /// Maximum cached sub-libraries per part kind before falling back to
 /// monolithic pipeline builds.
@@ -158,23 +159,65 @@ enum PartState {
     Failed,
 }
 
-/// Thread-safe cache of `VK_EXT_graphics_pipeline_library` sub-libraries.
+#[derive(Default)]
+struct GplParts {
+    tables: [HashMap<u64, PartState>; 4],
+    builds: usize,
+    over: bool,
+}
+
+impl GplParts {
+    fn drain_pipelines(&mut self) -> Vec<vk::Pipeline> {
+        let mut out = Vec::new();
+        for tab in &mut self.tables {
+            for (_, st) in tab.drain() {
+                if let PartState::Ready(p) = st
+                    && p != vk::Pipeline::null()
+                {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+}
+
+struct GplState {
+    cur: usize,
+    generations: HashMap<usize, GplParts>,
+}
+
+impl GplState {
+    fn new() -> Self {
+        let mut generations = HashMap::new();
+        generations.insert(0, GplParts::default());
+        Self { cur: 0, generations }
+    }
+}
+
+/// Thread-safe cache of `VK_EXT_graphics_pipeline_library` sub-libraries with
+/// generation-refcounted part tables so active background builds never observe
+/// destroyed library handles across run resets or teardown.
 pub struct GplCache {
     enabled: bool,
-    tables: Mutex<[HashMap<u64, PartState>; 4]>,
+    state: Mutex<GplState>,
     cv: Condvar,
 }
 
 impl GplCache {
-    /// Probes device capabilities, `XBASED_HLE_GPL`, driver-crash verdicts, and
-    /// `graphicsPipelineLibraryFastLinking` to construct an active or disabled
-    /// [`GplCache`].
+    /// Probes device capabilities, `XBASED_HLE_GPL`, driver quirks, driver-crash
+    /// verdicts, and `graphicsPipelineLibraryFastLinking` to construct an active
+    /// or disabled [`GplCache`].
     #[must_use]
     pub fn new(dev: &VkDevice) -> Self {
         let caps = dev.caps();
         let env_disabled = std::env::var("XBASED_HLE_GPL").ok().is_some_and(|v| v.trim() == "0");
         let mut enabled = caps.gpl && caps.vids && caps.eds1 && caps.eds2 && !env_disabled;
 
+        if enabled && dev.quirks().contains(GpuQuirks::NO_GPL) {
+            log::info!(target: "gpu", "gpl: disabled by driver quirk (no_gpl)");
+            enabled = false;
+        }
         if enabled && dev.drv_crash().is_gpl_blocked() {
             log::info!(target: "gpu", "gpl: disabled by driver-crash verdict");
             enabled = false;
@@ -194,21 +237,13 @@ impl GplCache {
             "gpl: fast-linked pipeline libraries {}",
             if enabled { "enabled" } else { "disabled" }
         );
-        Self {
-            enabled,
-            tables: Mutex::new([HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]),
-            cv: Condvar::new(),
-        }
+        Self { enabled, state: Mutex::new(GplState::new()), cv: Condvar::new() }
     }
 
     /// Creates a disabled [`GplCache`] (always triggers monolithic fallback).
     #[must_use]
     pub fn new_disabled() -> Self {
-        Self {
-            enabled: false,
-            tables: Mutex::new([HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]),
-            cv: Condvar::new(),
-        }
+        Self { enabled: false, state: Mutex::new(GplState::new()), cv: Condvar::new() }
     }
 
     /// Returns `true` when GPL sub-library linking is active on this device.
@@ -218,33 +253,121 @@ impl GplCache {
         self.enabled
     }
 
-    /// Returns counts of cached sub-libraries across all four part tables.
+    /// Returns counts of cached sub-libraries across all four part tables in
+    /// the current generation.
     #[must_use]
     pub fn counts(&self) -> GplCounts {
-        let Ok(t) = self.tables.lock() else {
+        let Ok(st) = self.state.lock() else {
+            return GplCounts::default();
+        };
+        let Some(parts) = st.generations.get(&st.cur) else {
             return GplCounts::default();
         };
         let count_ready = |m: &HashMap<u64, PartState>| {
             m.values().filter(|v| matches!(v, PartState::Ready(_))).count()
         };
         GplCounts {
-            vi: count_ready(&t[0]),
-            pre: count_ready(&t[1]),
-            fs: count_ready(&t[2]),
-            out: count_ready(&t[3]),
+            vi: count_ready(&parts.tables[0]),
+            pre: count_ready(&parts.tables[1]),
+            fs: count_ready(&parts.tables[2]),
+            out: count_ready(&parts.tables[3]),
         }
     }
 
     /// Returns `true` when `kind` has a ready (or currently building) entry for
-    /// `key`.
+    /// `key` in the current generation.
     #[must_use]
     pub fn has_part(&self, kind: GplPartKind, key: u64) -> bool {
         let k = non_zero_key(key);
-        self.tables
+        self.state
             .lock()
             .ok()
-            .and_then(|t| t[kind as usize].get(&k).copied())
-            .is_some_and(|st| matches!(st, PartState::Ready(_) | PartState::Building))
+            .and_then(|st| st.generations.get(&st.cur)?.tables[kind as usize].get(&k).copied())
+            .is_some_and(|ps| matches!(ps, PartState::Ready(_) | PartState::Building))
+    }
+
+    /// Retires the current generation of GPL sub-libraries and allocates a
+    /// fresh empty generation for subsequent builds.
+    ///
+    /// If background builds are still referencing the retired generation, its
+    /// libraries remain live until the final build releases its reference.
+    ///
+    /// # Safety
+    ///
+    /// No submitted command buffer may still reference pipelines from the
+    /// retired generation once all active builds leave it.
+    pub unsafe fn run_end(&self, dev: &VkDevice) {
+        if !self.enabled {
+            return;
+        }
+        let to_destroy = {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let old_gen = st.cur;
+            let next_gen = old_gen.wrapping_add(1);
+            st.cur = next_gen;
+            st.generations.insert(next_gen, GplParts::default());
+            let mut pipes = Vec::new();
+            if let Some(old) = st.generations.get_mut(&old_gen) {
+                old.over = true;
+                if old.builds == 0
+                    && let Some(mut removed) = st.generations.remove(&old_gen)
+                {
+                    pipes = removed.drain_pipelines();
+                }
+            }
+            pipes
+        };
+        for p in to_destroy {
+            // SAFETY: No active build or command buffer references `p`.
+            unsafe {
+                dev.device().destroy_pipeline(p, None);
+            }
+        }
+    }
+
+    /// Acquires a build reference on the current generation and returns its
+    /// generation ID.
+    fn acquire_gen(&self) -> usize {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let gen_id = st.cur;
+        if let Some(parts) = st.generations.get_mut(&gen_id) {
+            parts.builds += 1;
+        }
+        gen_id
+    }
+
+    /// Releases a build reference on `gen_id`, destroying the generation's
+    /// pipelines if it was retired and this was the last active build.
+    unsafe fn release_gen(&self, dev: &VkDevice, gen_id: usize) {
+        let to_destroy = {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut pipes = Vec::new();
+            if let Some(parts) = st.generations.get_mut(&gen_id) {
+                parts.builds = parts.builds.saturating_sub(1);
+                if parts.builds == 0
+                    && parts.over
+                    && let Some(mut removed) = st.generations.remove(&gen_id)
+                {
+                    pipes = removed.drain_pipelines();
+                }
+            }
+            pipes
+        };
+        for p in to_destroy {
+            // SAFETY: Final build referencing this retired generation has exited.
+            unsafe {
+                dev.device().destroy_pipeline(p, None);
+            }
+        }
     }
 
     /// Looks up or compiles the four sub-libraries described by `input` and
@@ -270,7 +393,11 @@ impl GplCache {
     where
         F: FnMut(GplPartKind, &mut [vk::PipelineShaderStageCreateInfo<'_>]) -> PipeBuildResult,
     {
-        if !self.enabled || input.pre_stages.is_empty() || input.pre_stages.len() > 2 {
+        if !self.enabled
+            || dev.drv_crash().is_gpl_blocked()
+            || input.pre_stages.is_empty()
+            || input.pre_stages.len() > 2
+        {
             return GplBuildOutput {
                 result: PipeBuildResult::Failed,
                 pipeline: vk::Pipeline::null(),
@@ -278,14 +405,40 @@ impl GplCache {
             };
         }
 
+        let gen_id = self.acquire_gen();
+        // SAFETY: Generation reference is released unconditionally before return.
+        let out = unsafe { self.build_or_link_in_gen(gen_id, dev, pcache, input, &mut make_stage) };
+        // SAFETY: Balances `acquire_gen` above.
+        unsafe {
+            self.release_gen(dev, gen_id);
+        }
+        out
+    }
+
+    unsafe fn build_or_link_in_gen<F>(
+        &self,
+        gen_id: usize,
+        dev: &VkDevice,
+        pcache: &PipelineCache,
+        input: &GplBuildInput<'_>,
+        make_stage: &mut F,
+    ) -> GplBuildOutput
+    where
+        F: FnMut(GplPartKind, &mut [vk::PipelineShaderStageCreateInfo<'_>]) -> PipeBuildResult,
+    {
         if input.have_only {
-            let have_both = self.tables.lock().is_ok_and(|t| {
+            let have_both = self.state.lock().is_ok_and(|st| {
+                let Some(parts) = st.generations.get(&gen_id) else {
+                    return false;
+                };
                 let pre_ok = matches!(
-                    t[GplPartKind::PreRaster as usize].get(&non_zero_key(input.keys.pre_key)),
+                    parts.tables[GplPartKind::PreRaster as usize]
+                        .get(&non_zero_key(input.keys.pre_key)),
                     Some(PartState::Ready(_))
                 );
                 let fs_ok = matches!(
-                    t[GplPartKind::FragmentShader as usize].get(&non_zero_key(input.keys.fs_key)),
+                    parts.tables[GplPartKind::FragmentShader as usize]
+                        .get(&non_zero_key(input.keys.fs_key)),
                     Some(PartState::Ready(_))
                 );
                 pre_ok && fs_ok
@@ -320,6 +473,7 @@ impl GplCache {
             // SAFETY: Local `CreateInfo` borrows caller-validated structs.
             let (r0, p0, l0) = unsafe {
                 self.get_or_build_part(
+                    gen_id,
                     dev,
                     pcache,
                     PartBuildReq {
@@ -329,7 +483,7 @@ impl GplCache {
                         cache_only: input.cache_only,
                     },
                     None,
-                    &mut make_stage,
+                    make_stage,
                     &mut built_ms,
                 )
             };
@@ -350,6 +504,7 @@ impl GplCache {
             // SAFETY: Local `CreateInfo` borrows caller-validated structs.
             let (r1, p1, l1) = unsafe {
                 self.get_or_build_part(
+                    gen_id,
                     dev,
                     pcache,
                     PartBuildReq {
@@ -359,7 +514,7 @@ impl GplCache {
                         cache_only: input.cache_only,
                     },
                     Some(&mut pre_stages[..pre_count]),
-                    &mut make_stage,
+                    make_stage,
                     &mut built_ms,
                 )
             };
@@ -380,6 +535,7 @@ impl GplCache {
             // SAFETY: Local `CreateInfo` borrows caller-validated structs.
             let (r2, p2, l2) = unsafe {
                 self.get_or_build_part(
+                    gen_id,
                     dev,
                     pcache,
                     PartBuildReq {
@@ -389,7 +545,7 @@ impl GplCache {
                         cache_only: input.cache_only,
                     },
                     Some(&mut fs_stage),
-                    &mut make_stage,
+                    make_stage,
                     &mut built_ms,
                 )
             };
@@ -410,6 +566,7 @@ impl GplCache {
             // SAFETY: Local `CreateInfo` borrows caller-validated structs.
             let (r3, p3, l3) = unsafe {
                 self.get_or_build_part(
+                    gen_id,
                     dev,
                     pcache,
                     PartBuildReq {
@@ -419,7 +576,7 @@ impl GplCache {
                         cache_only: input.cache_only,
                     },
                     None,
-                    &mut make_stage,
+                    make_stage,
                     &mut built_ms,
                 )
             };
@@ -465,7 +622,10 @@ impl GplCache {
                     }
                 }
                 Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => PipeBuildResult::CompileRequired,
-                Err(_) => PipeBuildResult::Failed,
+                Err((_, e)) => {
+                    log::warn!(target: "gpu", "gpl: pipeline link failed ({e:?})");
+                    PipeBuildResult::Failed
+                }
             }
         } else {
             part_res
@@ -484,23 +644,27 @@ impl GplCache {
         GplBuildOutput { result: final_res, pipeline: out_pipe, built_ms }
     }
 
-    /// Destroys all cached `VkPipeline` sub-libraries across all four tables.
+    /// Destroys all cached `VkPipeline` sub-libraries across all generations
+    /// that currently have no active builds (marking any remaining generations
+    /// retired so they destroy on release).
     ///
     /// # Safety
     ///
-    /// No in-flight pipeline link or command buffer may still reference any
-    /// cached library in this table.
+    /// No in-flight command buffer may still reference any cached library in
+    /// this table.
     pub unsafe fn destroy(&self, dev: &VkDevice) {
         let mut to_destroy = Vec::new();
-        if let Ok(mut tables) = self.tables.lock() {
-            for tab in tables.iter_mut() {
-                for (_, st) in tab.drain() {
-                    if let PartState::Ready(p) = st
-                        && p != vk::Pipeline::null()
-                    {
-                        to_destroy.push(p);
-                    }
+        if let Ok(mut st) = self.state.lock() {
+            let mut empty_gens = Vec::new();
+            for (&gen_id, parts) in &mut st.generations {
+                parts.over = true;
+                if parts.builds == 0 {
+                    to_destroy.extend(parts.drain_pipelines());
+                    empty_gens.push(gen_id);
                 }
+            }
+            for gen_id in empty_gens {
+                st.generations.remove(&gen_id);
             }
         }
         for p in to_destroy {
@@ -511,14 +675,19 @@ impl GplCache {
         }
     }
 
-    /// Looks up or compiles a single sub-library, returning `(result, pipeline,
-    /// is_loose)`.
+    /// Looks up or compiles a single sub-library in `gen_id`, returning
+    /// `(result, pipeline, is_loose)`.
     ///
     /// # Safety
     ///
     /// `req.ci` must reference valid Vulkan objects on `dev`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading generation and build request"
+    )]
     unsafe fn get_or_build_part<F>(
         &self,
+        gen_id: usize,
         dev: &VkDevice,
         pcache: &PipelineCache,
         req: PartBuildReq<'_>,
@@ -531,21 +700,29 @@ impl GplCache {
     {
         let k = non_zero_key(req.key);
         let idx = req.kind as usize;
+        let is_shader = matches!(req.kind, GplPartKind::PreRaster | GplPartKind::FragmentShader);
+        if is_shader && dev.drv_crash().is_text_blocked(k) {
+            return (PipeBuildResult::Failed, vk::Pipeline::null(), false);
+        }
+
         let mut own = false;
         let mut table_full = false;
 
         {
-            let mut tables = match self.tables.lock() {
+            let mut st = match self.state.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             loop {
-                match tables[idx].get(&k).copied() {
+                let Some(parts) = st.generations.get_mut(&gen_id) else {
+                    return (PipeBuildResult::Failed, vk::Pipeline::null(), false);
+                };
+                match parts.tables[idx].get(&k).copied() {
                     Some(PartState::Building) => {
                         if req.cache_only {
                             return (PipeBuildResult::CompileRequired, vk::Pipeline::null(), false);
                         }
-                        tables = match self.cv.wait(tables) {
+                        st = match self.cv.wait(st) {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
@@ -557,9 +734,9 @@ impl GplCache {
                         break;
                     }
                     None => {
-                        if tables[idx].len() < GPL_PART_CAP * 3 / 4 {
+                        if parts.tables[idx].len() < GPL_PART_CAP * 3 / 4 {
                             if !req.cache_only {
-                                tables[idx].insert(k, PartState::Building);
+                                parts.tables[idx].insert(k, PartState::Building);
                                 own = true;
                             }
                         } else {
@@ -599,11 +776,15 @@ impl GplCache {
             }
 
             let t0 = Instant::now();
+            let prev_text = if is_shader { DrvCrashTracker::set_active_text(k) } else { 0 };
             dev.drv_crash().begin_build();
             // SAFETY: `ci` and `lib_ci` borrow valid local and caller-owned state.
             let create_res =
                 unsafe { dev.device().create_graphics_pipelines(pcache.vk_cache(), &[ci], None) };
             dev.drv_crash().end_build();
+            if is_shader {
+                DrvCrashTracker::set_active_text(prev_text);
+            }
             *built_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
             match create_res {
@@ -615,43 +796,52 @@ impl GplCache {
                 }
                 Err((_, e)) => {
                     vk_err = e;
+                    if is_shader && e != vk::Result::PIPELINE_COMPILE_REQUIRED {
+                        log::warn!(
+                            target: "gpu",
+                            "gpl: {:?} part {k:016x} compile failed ({e:?}); blocking shader text",
+                            req.kind
+                        );
+                        dev.drv_crash().record_text_crash(k);
+                    }
                 }
             }
         }
 
         if own {
-            if let Ok(mut tables) = self.tables.lock() {
-                let st = if built_pipe != vk::Pipeline::null() {
-                    PartState::Ready(built_pipe)
-                } else {
-                    PartState::Failed
-                };
-                tables[idx].insert(k, st);
+            if let Ok(mut st) = self.state.lock() {
+                if let Some(parts) = st.generations.get_mut(&gen_id) {
+                    let ps = if built_pipe != vk::Pipeline::null() {
+                        PartState::Ready(built_pipe)
+                    } else {
+                        PartState::Failed
+                    };
+                    parts.tables[idx].insert(k, ps);
+                }
                 self.cv.notify_all();
             }
-        } else if built_pipe != vk::Pipeline::null() && req.cache_only {
-            let mut duplicate_destroy = false;
-            if let Ok(mut tables) = self.tables.lock() {
-                match tables[idx].get(&k).copied() {
-                    None if tables[idx].len() < GPL_PART_CAP * 3 / 4 => {
-                        tables[idx].insert(k, PartState::Ready(built_pipe));
-                        own = true;
-                    }
-                    Some(PartState::Ready(existing)) => {
-                        duplicate_destroy = true;
-                        let old = built_pipe;
-                        built_pipe = existing;
-                        own = true;
-                        drop(tables);
-                        // SAFETY: `old` was never inserted or returned.
-                        unsafe {
-                            dev.device().destroy_pipeline(old, None);
-                        }
-                    }
-                    _ => {}
+        } else if built_pipe != vk::Pipeline::null()
+            && req.cache_only
+            && let Ok(mut st) = self.state.lock()
+            && let Some(parts) = st.generations.get_mut(&gen_id)
+        {
+            match parts.tables[idx].get(&k).copied() {
+                None if parts.tables[idx].len() < GPL_PART_CAP * 3 / 4 => {
+                    parts.tables[idx].insert(k, PartState::Ready(built_pipe));
+                    own = true;
                 }
+                Some(PartState::Ready(existing)) => {
+                    let old = built_pipe;
+                    built_pipe = existing;
+                    own = true;
+                    drop(st);
+                    // SAFETY: `old` was never inserted or returned.
+                    unsafe {
+                        dev.device().destroy_pipeline(old, None);
+                    }
+                }
+                _ => {}
             }
-            let _ = duplicate_destroy;
         }
 
         if make_res != PipeBuildResult::Ok {

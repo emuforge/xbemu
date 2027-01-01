@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ash::vk;
+use ash::vk::{self, Handle};
 
 use crate::shader::HleShaderStage;
 use crate::vk::dev::VkDevice;
@@ -399,7 +399,8 @@ impl RecipeStore {
 /// Per-title Vulkan pipeline cache, SPIR-V shader disk cache, and pipeline
 /// recipe recorder.
 pub struct PipelineCache {
-    vk_cache: vk::PipelineCache,
+    vk_cache: AtomicU64,
+    live_mu: Mutex<()>,
     blob_path: Option<PathBuf>,
     packs: Mutex<SpvPacks>,
     recipes: Mutex<RecipeStore>,
@@ -414,8 +415,12 @@ impl PipelineCache {
     /// Initializes the Vulkan `VkPipelineCache`, SPIR-V packs, and recipe store
     /// for the configured title.
     #[must_use]
-    pub fn load(dev: &VkDevice, config: PipelineCacheConfig) -> Self {
-        let mut cache = Self::load_disk_only(config);
+    pub fn load(dev: &VkDevice, mut config: PipelineCacheConfig) -> Self {
+        let mark = dev.shader_mark();
+        if mark != 0 {
+            config.variant.push_str(&format!("-m{mark:08x}"));
+        }
+        let cache = Self::load_disk_only(config);
 
         let initial_data =
             cache.blob_path.as_ref().and_then(|p| fs::read(p).ok()).unwrap_or_default();
@@ -433,7 +438,7 @@ impl PipelineCache {
             }
             Err(_) => vk::PipelineCache::null(),
         };
-        cache.vk_cache = vk_cache;
+        cache.vk_cache.store(vk_cache.as_raw(), Ordering::Release);
         cache
     }
 
@@ -455,7 +460,8 @@ impl PipelineCache {
             let _ = fs::create_dir_all(&pcache_dir);
             let _ = fs::create_dir_all(&recipe_dir);
 
-            blob_path = Some(pcache_dir.join(format!("{:08x}.bin", config.title_id)));
+            blob_path =
+                Some(pcache_dir.join(format!("{:08x}{}.bin", config.title_id, config.variant)));
             packs.legacy = SpvPack::open(&spv_dir.join("legacy.pack"));
             packs.title = SpvPack::open(&spv_dir.join(format!("{:08x}.pack", config.title_id)));
 
@@ -465,7 +471,8 @@ impl PipelineCache {
         }
 
         Self {
-            vk_cache: vk::PipelineCache::null(),
+            vk_cache: AtomicU64::new(vk::PipelineCache::null().as_raw()),
+            live_mu: Mutex::new(()),
             blob_path,
             packs: Mutex::new(packs),
             recipes: Mutex::new(recipes),
@@ -478,11 +485,11 @@ impl PipelineCache {
     }
 
     /// Returns the underlying `VkPipelineCache` handle (`vk::PipelineCache::null()`
-    /// if created via [`Self::load_disk_only`]).
+    /// if created via [`Self::load_disk_only`] or already destroyed).
     #[inline]
     #[must_use]
-    pub const fn vk_cache(&self) -> vk::PipelineCache {
-        self.vk_cache
+    pub fn vk_cache(&self) -> vk::PipelineCache {
+        vk::PipelineCache::from_raw(self.vk_cache.load(Ordering::Acquire))
     }
 
     /// Records that the driver compiled a new pipeline into the Vulkan cache
@@ -499,7 +506,12 @@ impl PipelineCache {
         let Some(ref path) = self.blob_path else {
             return;
         };
-        if self.vk_cache == vk::PipelineCache::null() || dev.is_lost() {
+        let _live = match self.live_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let live_cache = self.vk_cache();
+        if live_cache == vk::PipelineCache::null() || dev.is_lost() {
             return;
         }
         let added = self.added.load(Ordering::Acquire);
@@ -521,8 +533,8 @@ impl PipelineCache {
         let Ok(copy) = (unsafe { dev.device().create_pipeline_cache(&empty_ci, None) }) else {
             return;
         };
-        let srcs = [self.vk_cache];
-        // SAFETY: Both `copy` and `self.vk_cache` belong to `dev`.
+        let srcs = [live_cache];
+        // SAFETY: Both `copy` and `live_cache` belong to `dev` and `live_mu` is held.
         let merged = unsafe { dev.device().merge_pipeline_caches(copy, &srcs) }.is_ok();
         let data = if merged {
             // SAFETY: `copy` is a valid pipeline cache on `dev`.
@@ -613,19 +625,39 @@ impl PipelineCache {
         }
     }
 
+    /// Forces a final cache flush and atomically destroys the `VkPipelineCache`
+    /// handle so concurrent callers observe `null()` and double-destruction is
+    /// impossible.
+    ///
+    /// # Safety
+    ///
+    /// No concurrent pipeline creation may still use [`Self::vk_cache`].
+    pub unsafe fn destroy_shared(&self, dev: &VkDevice) {
+        self.save(dev, true);
+        let _live = match self.live_mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let raw = self.vk_cache.swap(vk::PipelineCache::null().as_raw(), Ordering::AcqRel);
+        let vk_cache = vk::PipelineCache::from_raw(raw);
+        if vk_cache != vk::PipelineCache::null() {
+            // SAFETY: Caller guarantees no pipeline creations are using `vk_cache`
+            // and `swap` guarantees single destruction.
+            unsafe {
+                dev.device().destroy_pipeline_cache(vk_cache, None);
+            }
+        }
+    }
+
     /// Forces a final cache flush and destroys the `VkPipelineCache` handle.
     ///
     /// # Safety
     ///
     /// No concurrent pipeline creation may still use [`Self::vk_cache`].
     pub unsafe fn destroy(&mut self, dev: &VkDevice) {
-        self.save(dev, true);
-        if self.vk_cache != vk::PipelineCache::null() {
-            // SAFETY: Caller guarantees no pipeline creations are using `vk_cache`.
-            unsafe {
-                dev.device().destroy_pipeline_cache(self.vk_cache, None);
-            }
-            self.vk_cache = vk::PipelineCache::null();
+        // SAFETY: Caller contract matches `destroy_shared`.
+        unsafe {
+            self.destroy_shared(dev);
         }
     }
 }

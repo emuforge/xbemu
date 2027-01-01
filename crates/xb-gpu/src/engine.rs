@@ -315,6 +315,7 @@ impl EngineShared {
             let weak_note = Arc::downgrade(self);
             let weak_swz = Arc::downgrade(self);
             let weak_gcopy = Arc::downgrade(self);
+            let weak_hot = Arc::downgrade(self);
             let weak_vis = Arc::downgrade(self);
 
             let vk_cfg = VkBackConfig {
@@ -360,6 +361,9 @@ impl EngineShared {
                     if let Some(eng) = weak_gcopy.upgrade() {
                         eng.barrier.mark_written(&eng.barrier_host(), pa, len);
                     }
+                })),
+                on_page_hot: Some(Arc::new(move |pa: u32| {
+                    weak_hot.upgrade().is_some_and(|eng| eng.barrier.page_hot(pa))
                 })),
                 on_vis_report: Some(Arc::new(move |pa: u32| {
                     if let Some(eng) = weak_vis.upgrade() {
@@ -629,7 +633,7 @@ impl PbDrawBack for EngineDrawBack<'_> {
                     zero_copy: back.guest_ram_vk().is_some(),
                     has_landing_buf: true,
                 },
-                fans_as_lists: c.portability_subset,
+                fans_as_lists: q.contains(GpuQuirks::TRIANGLE_FANS_AS_LISTS),
                 zclamp_hw: c.depth_clamp,
                 d24s8: c.d24s8,
                 vb_align_quirk: q.contains(GpuQuirks::VB_ALIGN),

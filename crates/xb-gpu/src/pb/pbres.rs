@@ -201,11 +201,11 @@ pub fn prim_indices_with_fans(
     }
 
     if fans_as_lists && matches!(pt, PT_TRIANGLEFAN | PT_POLYGON) {
-        let mut i = 1u32;
-        while i + 1 < n {
-            push(idx(0));
-            push(idx(i));
+        let mut i = 0u32;
+        while i + 2 < n {
             push(idx(i + 1));
+            push(idx(i + 2));
+            push(idx(0));
             i += 1;
         }
         return pos;
@@ -641,14 +641,28 @@ pub fn yuv_convert(src: &[u8], pitch: u32, w: u32, h: u32, uyvy: bool, dst: &mut
     }
 }
 
+fn desc_of_hdr(hdr: [u32; 6]) -> Option<(ResDesc, ResInfo)> {
+    let mut desc = res_from_header(hdr[0], hdr[3], hdr[4])?;
+    if hdr[5] != 0 {
+        desc.pitch = hdr[5];
+    }
+    let ri = res_info(&desc)?;
+    Some((desc, ri))
+}
+
 /// Returns the guest memory byte span occupied by the texture described by
 /// 5-dword XDK header `h5`, or `0` if invalid.
 #[must_use]
 pub fn tex_bytes(h5: [u32; 5]) -> u32 {
-    let Some(desc) = res_from_header(h5[0], h5[3], h5[4]) else {
-        return 0;
-    };
-    res_info(&desc).map_or(0, |ri| ri.bytes)
+    tex_bytes_hdr([h5[0], h5[1], h5[2], h5[3], h5[4], 0])
+}
+
+/// Returns the guest memory byte span occupied by the texture described by
+/// 6-dword header `hdr` (where `hdr[5]` overrides the linear row pitch in bytes
+/// when nonzero), or `0` if invalid.
+#[must_use]
+pub fn tex_bytes_hdr(hdr: [u32; 6]) -> u32 {
+    desc_of_hdr(hdr).map_or(0, |(_, ri)| ri.bytes)
 }
 
 /// Returns the 4-byte channel map (`HleCmdZRead::map`) for reading a `D24S8`
@@ -872,8 +886,23 @@ impl PbRes {
         pal: &[u32],
         io: &mut PbResIo<'_>,
     ) -> Option<u32> {
-        let desc = res_from_header(h5[0], h5[3], h5[4])?;
-        let ri = res_info(&desc)?;
+        self.tex_define_hdr(id, [h5[0], h5[1], h5[2], h5[3], h5[4], 0], pal, io)
+    }
+
+    /// Stages the texels described by 6-dword header `hdr` (`hdr[5]` = exact
+    /// linear row pitch in bytes when nonzero, with optional `pal` for `P8`)
+    /// into `io.arena` and reserves an [`HleCmd::Tex`] for object `id`.
+    ///
+    /// Returns `Some(guest_bytes)` on success or `None` if unsupported or out
+    /// of bounds/arena space.
+    pub fn tex_define_hdr(
+        &mut self,
+        id: u32,
+        hdr: [u32; 6],
+        pal: &[u32],
+        io: &mut PbResIo<'_>,
+    ) -> Option<u32> {
+        let (desc, ri) = desc_of_hdr(hdr)?;
         if !matches!(
             desc.kind,
             ResKind::Texture | ResKind::Cube | ResKind::Surface | ResKind::Volume
@@ -881,6 +910,7 @@ impl PbRes {
             return None;
         }
 
+        let h5 = [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4]];
         if matches!(desc.fmt, XFMT_YUY2 | XFMT_UYVY) {
             return self.yuv_define(id, h5, &desc, io).then_some(ri.bytes);
         }
@@ -1154,14 +1184,24 @@ impl PbRes {
         h5: [u32; 5],
         io: &mut PbResIo<'_>,
     ) -> Option<(u32, u32, u32)> {
-        let desc = res_from_header(h5[0], h5[3], h5[4])?;
-        let _ri = res_info(&desc)?;
+        self.overlay_upload_hdr([h5[0], h5[1], h5[2], h5[3], h5[4], 0], io)
+    }
+
+    /// Converts a YUY2/UYVY video overlay surface described by 6-dword header
+    /// `hdr` (`hdr[5]` = exact linear row pitch in bytes when nonzero) into
+    /// `B8G8R8A8` texels in `io.arena`, returning `Some((arena_off, w, h))`.
+    pub fn overlay_upload_hdr(
+        &mut self,
+        hdr: [u32; 6],
+        io: &mut PbResIo<'_>,
+    ) -> Option<(u32, u32, u32)> {
+        let (desc, _ri) = desc_of_hdr(hdr)?;
         if !matches!(desc.fmt, XFMT_YUY2 | XFMT_UYVY) || desc.w < 2 || desc.h == 0 {
             return None;
         }
         let sub = res_subresource(&desc, 0, 0)?;
         let src_bytes = (sub.pitch as usize).saturating_mul(desc.h as usize);
-        if !self.stage_scratch(io.mem, res_data_pa(h5[1]).wrapping_add(sub.offset), src_bytes) {
+        if !self.stage_scratch(io.mem, res_data_pa(hdr[1]).wrapping_add(sub.offset), src_bytes) {
             return None;
         }
         let total = desc.w.saturating_mul(desc.h).saturating_mul(4);
@@ -1353,7 +1393,7 @@ mod tests {
         assert_eq!(prim_count_with_fans(PT_TRIANGLEFAN, 5, true), 9);
         let mut fan_out = [0u16; 9];
         assert_eq!(prim_indices_with_fans(PT_TRIANGLEFAN, None, 5, 0, true, &mut fan_out), 9);
-        assert_eq!(fan_out, [0, 1, 2, 0, 2, 3, 0, 3, 4]);
+        assert_eq!(fan_out, [1, 2, 0, 2, 3, 0, 3, 4, 0]);
     }
 
     #[test]

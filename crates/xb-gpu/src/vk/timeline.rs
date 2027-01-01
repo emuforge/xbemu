@@ -153,12 +153,107 @@ pub struct LandDone {
     pub copied: bool,
 }
 
+/// Non-clobbering byte span within a readback landing range that may be
+/// written to guest RAM when hot edge pages are preserved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LandPiece {
+    /// Byte offset from the start of the landing range.
+    pub off: u32,
+    /// Byte length of this writable span.
+    pub len: u32,
+}
+
+/// Computes the up-to-3 contiguous pieces of `[pa, pa + len)` that a landing
+/// writes into guest RAM when the guest keeps its first `head` and last `tail`
+/// bytes (on hot edge pages), except for the overlapping bytes covered by
+/// `[need_pa, need_pa + need_len)`.
+#[must_use]
+pub fn land_pieces(
+    pa: u32,
+    len: u32,
+    head: u32,
+    tail: u32,
+    need_pa: u32,
+    need_len: u32,
+) -> ([LandPiece; 3], usize) {
+    let h = head.min(len);
+    let t = tail.min(len - h);
+    let end = u64::from(pa) + u64::from(len);
+    let nlo = u64::from(need_pa);
+    let nhi = u64::from(need_pa) + u64::from(need_len);
+    let cut = [u64::from(pa), u64::from(pa) + u64::from(h), end - u64::from(t), end];
+    let mut out = [LandPiece::default(); 3];
+    let mut n = 0usize;
+    for k in 0..3 {
+        let mut lo = cut[k];
+        let mut hi = cut[k + 1];
+        if k != 1 {
+            lo = lo.max(nlo);
+            hi = hi.min(nhi);
+        }
+        if lo >= hi {
+            continue;
+        }
+        let off = (lo - u64::from(pa)) as u32;
+        let plen = (hi - lo) as u32;
+        if n > 0 && out[n - 1].off + out[n - 1].len == off {
+            out[n - 1].len += plen;
+        } else {
+            out[n] = LandPiece { off, len: plen };
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// Copies `[off, off + len)` from `src` into `dst` restricted strictly to the
+/// spans listed in `pieces` (never touching bytes outside `pieces`).
+pub fn land_copy_pieces(dst: &mut [u8], src: &[u8], off: usize, len: usize, pieces: &[LandPiece]) {
+    let end = off.saturating_add(len);
+    for p in pieces {
+        let p_lo = p.off as usize;
+        let p_hi = p_lo.saturating_add(p.len as usize);
+        let lo = off.max(p_lo);
+        let hi = end.min(p_hi);
+        if lo < hi {
+            dst[lo..hi].copy_from_slice(&src[lo..hi]);
+        }
+    }
+}
+
+/// Computes the `(head, tail)` byte counts of `[pa, pa + len)` that fall on
+/// partial hot edge pages (queried via `is_hot(page_pa)`).
+#[must_use]
+pub fn land_hot_edges<F>(pa: u32, len: u32, is_hot: F) -> (u32, u32)
+where
+    F: Fn(u32) -> bool,
+{
+    if len == 0 {
+        return (0, 0);
+    }
+    let end = pa.saturating_add(len);
+    let p0 = pa & !4095u32;
+    let pl = end.saturating_sub(1) & !4095u32;
+    let mut head = 0u32;
+    let mut tail = 0u32;
+    if ((pa & 4095) != 0 || (p0 == pl && (end & 4095) != 0)) && is_hot(p0) {
+        head = end.min(p0.saturating_add(4096)).saturating_sub(pa);
+    }
+    if pl != p0 && (end & 4095) != 0 && is_hot(pl) {
+        tail = end.saturating_sub(pl);
+    }
+    (head, tail)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LandItem {
     value: u64,
     src_offset: u64,
     src_len: u64,
     kind: LandKind,
+    keep_hot: bool,
+    need_pa: u32,
+    need_len: u32,
 }
 
 /// Runtime buffers and callbacks used by [`Timeline`] to apply completed
@@ -177,6 +272,10 @@ pub struct TimelineLandHooks {
     pub on_land_guest_copy: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
     /// Callback invoked whenever [`Timeline::completed`] advances.
     pub on_complete: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Optional predicate returning `true` when the 4 KiB page containing `pa`
+    /// is hot beside a target guard and partial edge bytes must not be
+    /// overwritten by landings.
+    pub on_page_hot: Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
 }
 
 /// Submission timeline and readback landing coordinator.
@@ -647,6 +746,18 @@ impl Timeline {
     /// Queues a linear 2D surface readback into guest RAM. Returns `false` if
     /// the queue is full.
     pub fn land_linear(&self, item: LinearLand) -> bool {
+        self.land_linear_opts(item, false, 0, 0)
+    }
+
+    /// Queues a linear 2D surface readback with hot-edge-page preservation
+    /// options (`keep_hot`, `need_pa`, `need_len`).
+    pub fn land_linear_opts(
+        &self,
+        item: LinearLand,
+        keep_hot: bool,
+        need_pa: u32,
+        need_len: u32,
+    ) -> bool {
         let src_len = u64::from(item.width)
             .saturating_mul(u64::from(item.height))
             .saturating_mul(u64::from(item.bpp));
@@ -661,12 +772,27 @@ impl Timeline {
                 bpp: item.bpp,
                 pitch: item.pitch,
             },
+            keep_hot,
+            need_pa,
+            need_len,
         })
     }
 
     /// Queues a swizzled 2D surface readback into guest RAM. Returns `false` if
     /// the queue is full.
     pub fn land_swizzled(&self, item: SwizzledLand) -> bool {
+        self.land_swizzled_opts(item, false, 0, 0)
+    }
+
+    /// Queues a swizzled 2D surface readback with hot-edge-page preservation
+    /// options (`keep_hot`, `need_pa`, `need_len`).
+    pub fn land_swizzled_opts(
+        &self,
+        item: SwizzledLand,
+        keep_hot: bool,
+        need_pa: u32,
+        need_len: u32,
+    ) -> bool {
         let src_len = u64::from(item.width)
             .saturating_mul(u64::from(item.height))
             .saturating_mul(u64::from(item.bpp));
@@ -680,17 +806,38 @@ impl Timeline {
                 height: item.height,
                 bpp: item.bpp,
             },
+            keep_hot,
+            need_pa,
+            need_len,
         })
     }
 
     /// Queues a raw byte readback into guest RAM. Returns `false` if the queue
     /// is full.
     pub fn land_copy(&self, value: u64, src_offset: u64, guest_addr: u32, len: usize) -> bool {
+        self.land_copy_opts(value, src_offset, guest_addr, len, false, 0, 0)
+    }
+
+    /// Queues a raw byte readback with hot-edge-page preservation options.
+    #[expect(clippy::too_many_arguments, reason = "matches land_copy with keep_hot/need span")]
+    pub fn land_copy_opts(
+        &self,
+        value: u64,
+        src_offset: u64,
+        guest_addr: u32,
+        len: usize,
+        keep_hot: bool,
+        need_pa: u32,
+        need_len: u32,
+    ) -> bool {
         self.push_landing(LandItem {
             value,
             src_offset,
             src_len: len as u64,
             kind: LandKind::Copy { guest_addr, len },
+            keep_hot,
+            need_pa,
+            need_len,
         })
     }
 
@@ -702,6 +849,9 @@ impl Timeline {
             src_offset: 0,
             src_len: 0,
             kind: LandKind::Note { tag },
+            keep_hot: false,
+            need_pa: 0,
+            need_len: 0,
         })
     }
 
@@ -720,6 +870,9 @@ impl Timeline {
                 row: item.row,
                 rows: item.rows,
             },
+            keep_hot: false,
+            need_pa: 0,
+            need_len: 0,
         })
     }
 
@@ -771,7 +924,7 @@ impl Timeline {
         for item in &ready {
             if !matches!(item.kind, LandKind::Note { .. }) {
                 let copied =
-                    apply_landing(item, landing_buf, landing_slice, &mut scratch, guest_ram);
+                    apply_landing(item, landing_buf, landing_slice, &mut scratch, guest_ram, None);
                 out.push(LandDone {
                     value: item.value,
                     src_offset: item.src_offset,
@@ -991,7 +1144,20 @@ fn apply_landing(
     landing_slice: Option<&[u8]>,
     scratch: &mut Vec<u8>,
     guest_ram: &mut [u8],
+    page_hot: Option<&(dyn Fn(u32) -> bool + Send + Sync)>,
 ) -> bool {
+    let hot_pieces = |pa: u32, total_len: u32| -> Option<([LandPiece; 3], usize)> {
+        if !item.keep_hot {
+            return None;
+        }
+        let pred = page_hot?;
+        let (head, tail) = land_hot_edges(pa, total_len, pred);
+        if head == 0 && tail == 0 {
+            return None;
+        }
+        Some(land_pieces(pa, total_len, head, tail, item.need_pa, item.need_len))
+    };
+
     match item.kind {
         LandKind::Note { .. } => true,
         LandKind::Copy { guest_addr, len } => {
@@ -1005,7 +1171,11 @@ fn apply_landing(
             if src.len() < len {
                 return false;
             }
-            dst.copy_from_slice(&src[..len]);
+            if let Some((pieces, n)) = hot_pieces(guest_addr, len as u32) {
+                land_copy_pieces(dst, &src[..len], 0, len, &pieces[..n]);
+            } else {
+                dst.copy_from_slice(&src[..len]);
+            }
             true
         }
         LandKind::Linear { guest_addr, width, height, bpp, pitch } => {
@@ -1015,9 +1185,16 @@ fn apply_landing(
             let row_bytes = (width as usize).saturating_mul(bpp as usize);
             let dst_pitch = (pitch as usize).max(row_bytes);
             let base = guest_addr as usize;
+            let total_len = if height == 0 {
+                0usize
+            } else {
+                dst_pitch.saturating_mul(height as usize - 1).saturating_add(row_bytes)
+            };
+            let hp = hot_pieces(guest_addr, total_len as u32);
             for y in 0..height as usize {
                 let src_off = y.saturating_mul(row_bytes);
-                let dst_off = base.saturating_add(y.saturating_mul(dst_pitch));
+                let rel_off = y.saturating_mul(dst_pitch);
+                let dst_off = base.saturating_add(rel_off);
                 let Some(srow) = src.get(src_off..src_off.saturating_add(row_bytes)) else {
                     return false;
                 };
@@ -1025,7 +1202,21 @@ fn apply_landing(
                 else {
                     return false;
                 };
-                drow.copy_from_slice(srow);
+                if let Some((ref pieces, n)) = hp {
+                    for p in &pieces[..n] {
+                        let p_lo = p.off as usize;
+                        let p_hi = p_lo.saturating_add(p.len as usize);
+                        let lo = rel_off.max(p_lo);
+                        let hi = rel_off.saturating_add(row_bytes).min(p_hi);
+                        if lo < hi {
+                            let r_lo = lo - rel_off;
+                            let r_hi = hi - rel_off;
+                            drow[r_lo..r_hi].copy_from_slice(&srow[r_lo..r_hi]);
+                        }
+                    }
+                } else {
+                    drow.copy_from_slice(srow);
+                }
             }
             true
         }
@@ -1039,7 +1230,13 @@ fn apply_landing(
             let Some(dst) = guest_ram.get_mut(base..base.saturating_add(total_bytes)) else {
                 return false;
             };
-            swizzle_rect(src, row_pitch, None, dst, (width, height), (0, 0), bpp);
+            if let Some((pieces, n)) = hot_pieces(guest_addr, total_bytes as u32) {
+                let mut tmp = vec![0u8; total_bytes];
+                swizzle_rect(src, row_pitch, None, &mut tmp, (width, height), (0, 0), bpp);
+                land_copy_pieces(dst, &tmp, 0, total_bytes, &pieces[..n]);
+            } else {
+                swizzle_rect(src, row_pitch, None, dst, (width, height), (0, 0), bpp);
+            }
             true
         }
         LandKind::GuestCopy { src_addr, src_pitch, dst_addr, dst_pitch, row, rows } => {
@@ -1084,7 +1281,14 @@ fn apply_one_with_hooks(item: &LandItem, hooks: &TimelineLandHooks, scratch: &mu
         // SAFETY: `hooks.guest_ram` backs guest physical RAM for the lifetime
         // of the timeline and its watcher thread.
         let guest_slice = unsafe { std::slice::from_raw_parts_mut(guest_ptr, guest_size as usize) };
-        apply_landing(item, hooks.land_buf.as_deref(), None, scratch, guest_slice)
+        apply_landing(
+            item,
+            hooks.land_buf.as_deref(),
+            None,
+            scratch,
+            guest_slice,
+            hooks.on_page_hot.as_deref(),
+        )
     } else {
         false
     };
@@ -1256,6 +1460,7 @@ mod tests {
             on_land_guest_copy: Some(Arc::new(move |pa, len| {
                 ev_copy.lock().unwrap().push(format!("gcopy:{pa}:{len}"));
             })),
+            on_page_hot: None,
             on_complete: Some(Arc::new(move |v| {
                 ev_done.lock().unwrap().push(format!("complete:{v}"));
             })),
@@ -1291,5 +1496,61 @@ mod tests {
         }));
         assert_eq!(&ram[64..72], &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(tl.land_room(), LAND_MAX);
+    }
+
+    #[test]
+    fn land_pieces_and_hot_edge_linear_landing_preserve_guest_bytes() {
+        // Range [0x0F00, 0x3100) (len 0x2200): head hot page = 0x100 bytes,
+        // tail hot page = 0x100 bytes. Without a `need` subrange, only the
+        // middle [0x100, 0x2100) lands.
+        let (pieces, n) = land_pieces(0x0F00, 0x2200, 0x100, 0x100, 0, 0);
+        assert_eq!(n, 1);
+        assert_eq!(pieces[0], LandPiece { off: 0x100, len: 0x2000 });
+
+        // With a `need` subrange overlapping the head hot edge [0x0F80, 0x1080),
+        // [0x80, 0x100) coalesces with the middle [0x100, 0x2100).
+        let (pieces2, n2) = land_pieces(0x0F00, 0x2200, 0x100, 0x100, 0x0F80, 0x100);
+        assert_eq!(n2, 1);
+        assert_eq!(pieces2[0], LandPiece { off: 0x80, len: 0x2080 });
+
+        // End-to-end linear landing through TimelineLandHooks with page 0 hot:
+        // range starts at 0x0FC0 (64 bytes on hot page 0, 64 bytes on cold page 1).
+        let mut ram = vec![0xAAu8; 0x2000];
+        let mut src = vec![0x55u8; 128];
+        src[0..64].fill(0x11);
+        src[64..128].fill(0x22);
+        // SAFETY: `ram` outlives `tl` in this test.
+        let guest_ram = unsafe { GuestMem::new(ram.as_mut_ptr(), ram.len(), 0) };
+
+        let tl = Timeline::new_fence_fallback();
+        let v1 = tl.next_value();
+        assert!(tl.land_linear_opts(
+            LinearLand {
+                value: v1,
+                src_offset: 0,
+                guest_addr: 0x0FC0,
+                width: 16,
+                height: 2,
+                bpp: 4,
+                pitch: 64,
+            },
+            true,
+            0x0FE0,
+            0x20,
+        ));
+        let item = {
+            let mut q = tl.landings.lock().unwrap();
+            q.pop_front().unwrap()
+        };
+        let mut scratch = Vec::new();
+        let hot_cb = |pa: u32| (pa & !4095) == 0;
+        let _ = guest_ram;
+        assert!(apply_landing(&item, None, Some(&src), &mut scratch, &mut ram, Some(&hot_cb)));
+        // Bytes [0x0FC0..0x0FE0) on hot page 0 outside `need` stay untouched (0xAA).
+        assert!(ram[0x0FC0..0x0FE0].iter().all(|&b| b == 0xAA));
+        // Bytes [0x0FE0..0x1000) on hot page 0 inside `need` receive row 0 (0x11).
+        assert!(ram[0x0FE0..0x1000].iter().all(|&b| b == 0x11));
+        // Bytes [0x1000..0x1040) on cold page 1 receive row 1 (0x22).
+        assert!(ram[0x1000..0x1040].iter().all(|&b| b == 0x22));
     }
 }

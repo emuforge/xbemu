@@ -362,6 +362,21 @@ const FMT_LUT: [Option<FmtInfo>; 0x42] = {
     lut
 };
 
+/// Maps `X8R8G8B8` / `LIN_X8R8G8B8` to `A8R8G8B8` / `LIN_A8R8G8B8`, leaving
+/// all other formats unchanged.
+///
+/// As render targets the two formats share identical pixel bytes and layout;
+/// only alpha write/blend semantics differ.
+#[inline]
+#[must_use]
+pub const fn xfmt_alpha(xfmt: u32) -> u32 {
+    match xfmt {
+        XFMT_X8R8G8B8 => XFMT_A8R8G8B8,
+        XFMT_LIN_X8R8G8B8 => XFMT_LIN_A8R8G8B8,
+        _ => xfmt,
+    }
+}
+
 /// Looks up format metadata for an `X_D3DFORMAT` code.
 #[inline]
 #[must_use]
@@ -708,19 +723,24 @@ pub fn res_info(desc: &ResDesc) -> Option<ResInfo> {
         if cube || vol || desc.w > 4096 || desc.h > 4096 {
             return None;
         }
-        let min = lin_min_pitch(fi, desc.w);
-        let pitch = if desc.pitch != 0 { desc.pitch } else { min };
-        if !pitch.is_multiple_of(LIN_PITCH_ALIGN) || pitch < min || pitch > LIN_PITCH_MAX {
+        // The texture unit accepts any byte row pitch (not only 64-byte header
+        // multiples). Rows shorter than `w * bpp / 8` overlap in memory.
+        let pitch = if desc.pitch != 0 { desc.pitch } else { lin_min_pitch(fi, desc.w) };
+        let row_bytes = desc.w.saturating_mul(u32::from(fi.bpp)) / 8;
+        let bytes = u64::from(pitch)
+            .saturating_mul(u64::from(desc.h - 1))
+            .saturating_add(u64::from(pitch.max(row_bytes)));
+        if bytes > u64::from(RES_BYTES_MAX) {
             return None;
         }
         info.levels = 1;
         info.pitch = pitch;
-        info.bytes = pitch * desc.h;
+        info.bytes = bytes as u32;
         info.format =
             base | (2 << FMT_DIM_SHIFT) | (desc.fmt << FMT_FORMAT_SHIFT) | (1 << FMT_MIPMAP_SHIFT);
         info.size = (desc.w - 1)
             | ((desc.h - 1) << SIZE_HEIGHT_SHIFT)
-            | ((pitch / LIN_PITCH_ALIGN - 1) << SIZE_PITCH_SHIFT);
+            | (((pitch / LIN_PITCH_ALIGN).max(1) - 1) << SIZE_PITCH_SHIFT);
         return Some(info);
     }
 
@@ -827,9 +847,6 @@ pub fn res_from_header(common: u32, format: u32, size: u32) -> Option<ResDesc> {
         let w = (size & SIZE_WIDTH_MASK) + 1;
         let h = ((size >> SIZE_HEIGHT_SHIFT) & 0xFFF) + 1;
         let pitch = ((size >> SIZE_PITCH_SHIFT) + 1) * LIN_PITCH_ALIGN;
-        if pitch < lin_min_pitch(fi, w) {
-            return None;
-        }
         return Some(ResDesc {
             kind: if surf { ResKind::Surface } else { ResKind::Texture },
             fmt,
@@ -1657,5 +1674,35 @@ mod tests {
         assert_eq!(res_data_va(0x0123_4560), 0x8123_4560);
         assert_eq!(res_data_va(0x8123_4560), 0x8123_4560);
         assert_eq!(res_data_pa(0x8123_4560), 0x0123_4560);
+    }
+
+    #[test]
+    fn xfmt_alpha_and_non_64b_linear_texture_pitch() {
+        assert_eq!(xfmt_alpha(XFMT_X8R8G8B8), XFMT_A8R8G8B8);
+        assert_eq!(xfmt_alpha(XFMT_LIN_X8R8G8B8), XFMT_LIN_A8R8G8B8);
+        assert_eq!(xfmt_alpha(XFMT_A8R8G8B8), XFMT_A8R8G8B8);
+        assert_eq!(xfmt_alpha(XFMT_R5G6B5), XFMT_R5G6B5);
+
+        // Non-64B linear pitch (652 x 128 x 4 Bpp -> row pitch 2608 bytes).
+        let desc = ResDesc {
+            kind: ResKind::Texture,
+            fmt: XFMT_LIN_A8R8G8B8,
+            w: 652,
+            h: 128,
+            d: 1,
+            levels: 1,
+            length: 0,
+            pitch: 2608,
+            border: false,
+        };
+        let info = res_info(&desc).expect("non-64B linear pitch must succeed");
+        assert_eq!(info.pitch, 2608);
+        assert_eq!(info.bytes, 2608 * 128);
+        // Header Size rounds pitch down to 64-byte multiples, and res_from_header
+        // accepts it without rejecting `pitch < lin_min_pitch`.
+        let decoded = res_from_header(info.common, info.format, info.size)
+            .expect("rounded header size must still decode");
+        assert_eq!(decoded.w, 652);
+        assert_eq!(decoded.h, 128);
     }
 }

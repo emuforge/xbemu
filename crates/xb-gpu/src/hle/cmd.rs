@@ -334,6 +334,8 @@ pub struct HleCmdSwap {
     pub swap_id: u32,
     /// Surface object ID presented.
     pub surf: u32,
+    /// Guest physical address of the presented surface (`0` if unknown).
+    pub pa: u32,
     /// Arena offset for observation copy, or [`HLE_SWAP_NO_DUMP`].
     pub dump_off: u32,
     /// Shown width from top-left in guest pixels (`0` = full surface).
@@ -378,6 +380,12 @@ pub struct HleCmdReadback {
     pub rows: u32,
     /// Nonzero when reading a swizzled surface through a linear view.
     pub view: u32,
+    /// Nonzero to preserve guest bytes on hot edge pages during landing.
+    pub keep_hot: u32,
+    /// Start guest PA of a required subrange when `keep_hot != 0` (`0` = none).
+    pub need_pa: u32,
+    /// Byte length of the required subrange when `keep_hot != 0` (`0` = none).
+    pub need_len: u32,
 }
 
 /// Full GPU draw state (render states, texture-stage states, fixed-function
@@ -674,6 +682,9 @@ pub struct HleCmdDraw {
     /// Bit `s`: stage `s` is one of a multi-tap filter's taps reading a colour
     /// target.
     pub taps: u32,
+    /// Non-zero when the color target is bound as `X8R8G8B8` over an `A8R8G8B8`
+    /// image (alpha blended as `1.0` and target alpha writes masked off).
+    pub rt_xa: u32,
 }
 
 impl Default for HleCmdDraw {
@@ -710,6 +721,7 @@ impl Default for HleCmdDraw {
             fog_carry: [f32::NAN; 6],
             flat2d: 0,
             taps: 0,
+            rt_xa: 0,
         }
     }
 }

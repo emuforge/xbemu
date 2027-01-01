@@ -105,11 +105,22 @@ pub type PipeBuildFn =
 /// job (returns `true` while the render thread is actively compiling).
 pub type PipeYieldFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Optional cleanup callback invoked to destroy an orphaned `VkPipeline`
+/// built for a run that ended or was abandoned before the build finished.
+pub type PipeDestroyFn = Arc<dyn Fn(vk::Pipeline) + Send + Sync>;
+
+struct QueuedJob {
+    job: PipeJob,
+    run: u32,
+}
+
 struct QueueState {
-    pending: VecDeque<PipeJob>,
+    pending: VecDeque<QueuedJob>,
     done: VecDeque<PipeDone>,
+    run: u32,
     stop: bool,
     yield_fn: Option<PipeYieldFn>,
+    destroy_fn: Option<PipeDestroyFn>,
 }
 
 struct Shared {
@@ -162,8 +173,10 @@ impl PipeAsync {
                 mu: Mutex::new(QueueState {
                     pending: VecDeque::new(),
                     done: VecDeque::new(),
+                    run: 0,
                     stop: false,
                     yield_fn: None,
+                    destroy_fn: None,
                 }),
                 cv: Condvar::new(),
                 inflight: AtomicU32::new(0),
@@ -224,6 +237,67 @@ impl PipeAsync {
         }
     }
 
+    /// Installs or clears the pipeline cleanup callback used when an abandoned
+    /// build finishes or queued completed pipelines are discarded at teardown.
+    pub fn set_destroy_pipe(&self, destroy_fn: Option<PipeDestroyFn>) {
+        if let Ok(mut st) = self.shared.mu.lock() {
+            st.destroy_fn = destroy_fn;
+        }
+    }
+
+    /// Drops all queued jobs that have not yet started compiling.
+    pub fn drop_queued(&self) {
+        let mut st = match self.shared.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let dropped = st.pending.len() as u32;
+        st.pending.clear();
+        if dropped > 0 {
+            self.shared.inflight.fetch_sub(dropped, Ordering::AcqRel);
+        }
+    }
+
+    /// Abandons any currently executing worker builds for the active run by
+    /// bumping the run generation. Orphaned workers destroy their output
+    /// pipelines via the configured destroy callback instead of delivering them
+    /// to the new run.
+    pub fn abandon(&self) {
+        let mut st = match self.shared.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ndone = st.done.len() as u32;
+        let inflight = self.shared.inflight.load(Ordering::Acquire);
+        let going = inflight.saturating_sub(ndone);
+        if going > 0 {
+            st.run = st.run.wrapping_add(1);
+            self.shared.inflight.store(ndone, Ordering::Release);
+            log::debug!(
+                target: "gpu",
+                "pipeasync: abandoned {going} in-flight pipeline build(s) at run end"
+            );
+        }
+    }
+
+    /// Drains all completed builds currently waiting in the ready queue.
+    #[must_use]
+    pub fn drain_done(&self) -> Vec<PipeDone> {
+        let mut st = match self.shared.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let n = st.done.len() as u32;
+        if n == 0 {
+            return Vec::new();
+        }
+        let items: Vec<PipeDone> = st.done.drain(..).collect();
+        self.shared.ready.store(0, Ordering::Release);
+        let cur = self.shared.inflight.load(Ordering::Acquire);
+        self.shared.inflight.store(cur.saturating_sub(n), Ordering::Release);
+        items
+    }
+
     /// Returns the number of queued + running background pipeline builds.
     #[inline]
     #[must_use]
@@ -249,7 +323,8 @@ impl PipeAsync {
         if st.stop || st.pending.len() >= PIPE_QUEUE_MAX {
             return false;
         }
-        st.pending.push_back(job);
+        let run = st.run;
+        st.pending.push_back(QueuedJob { job, run });
         self.shared.inflight.fetch_add(1, Ordering::AcqRel);
         self.shared.cv.notify_one();
         true
@@ -329,7 +404,8 @@ impl PipeAsync {
         (done, total)
     }
 
-    /// Signals all worker threads to stop and joins them cleanly.
+    /// Signals all worker threads to stop, joins them cleanly, and destroys
+    /// any unclaimed completed pipelines when a destroy callback is installed.
     pub fn shutdown(&mut self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -339,12 +415,38 @@ impl PipeAsync {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            let dropped = st.pending.len() as u32;
             st.stop = true;
             st.pending.clear();
+            if dropped > 0 {
+                let cur = self.shared.inflight.load(Ordering::Acquire);
+                self.shared.inflight.store(cur.saturating_sub(dropped), Ordering::Release);
+            }
             self.shared.cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
+        }
+        let (destroy_fn, leftover) = {
+            let mut st = match self.shared.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let destroy = st.destroy_fn.clone();
+            let items: Vec<PipeDone> =
+                if destroy.is_some() { st.done.drain(..).collect() } else { Vec::new() };
+            if !items.is_empty() {
+                self.shared.ready.store(0, Ordering::Release);
+                self.shared.inflight.store(0, Ordering::Release);
+            }
+            (destroy, items)
+        };
+        if let Some(destroy) = destroy_fn {
+            for done in leftover {
+                if done.pipeline != vk::Pipeline::null() {
+                    destroy(done.pipeline);
+                }
+            }
         }
     }
 
@@ -400,7 +502,7 @@ fn worker_loop(shared: &Shared, builder: &PipeBuildFn) {
             }
         };
 
-        let Some(job) = job else {
+        let Some(QueuedJob { job, run }) = job else {
             continue;
         };
         let (result, pipeline) = builder(&job.key_bytes, &job.vsh_tokens, false);
@@ -411,12 +513,24 @@ fn worker_loop(shared: &Shared, builder: &PipeBuildFn) {
             vsh_tokens: job.vsh_tokens,
         });
 
-        let mut st = match shared.mu.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let orphan_destroy = {
+            let mut st = match shared.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if run != st.run {
+                st.destroy_fn.clone()
+            } else {
+                st.done.push_back(PipeDone { hash: job.hash, pipeline, result, recipe });
+                shared.ready.fetch_add(1, Ordering::AcqRel);
+                None
+            }
         };
-        st.done.push_back(PipeDone { hash: job.hash, pipeline, result, recipe });
-        shared.ready.fetch_add(1, Ordering::AcqRel);
+        if let Some(destroy) = orphan_destroy
+            && pipeline != vk::Pipeline::null()
+        {
+            destroy(pipeline);
+        }
     }
 }
 
@@ -489,5 +603,53 @@ mod tests {
         assert_eq!(pa.mode(), PipeMode::Async);
         assert!(pa.is_async());
         assert!(!pa.is_hybrid());
+    }
+
+    #[test]
+    fn abandon_destroys_orphaned_and_drained_pipelines() {
+        use std::sync::Barrier;
+
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s_cb = Arc::clone(&started);
+        let r_cb = Arc::clone(&release);
+
+        let builder: PipeBuildFn = Arc::new(move |key, _tok, _cache_only| {
+            if key == [42] {
+                s_cb.wait();
+                r_cb.wait();
+            }
+            (PipeBuildResult::Ok, vk::Pipeline::from_raw(u64::from(key[0])))
+        });
+
+        let destroyed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let d_cb = Arc::clone(&destroyed);
+
+        let mut pa = PipeAsync::new(PipeOptions::from_mode(PipeMode::Async, false), true, builder);
+        pa.set_destroy_pipe(Some(Arc::new(move |p| {
+            d_cb.lock().unwrap().push(p.as_raw());
+        })));
+
+        assert!(pa.queue(PipeJob {
+            hash: 1,
+            key_bytes: vec![42],
+            vsh_hash: 0,
+            vsh_tokens: Vec::new(),
+        }));
+        started.wait();
+        // Abandon while job 42 is mid-build: its finished pipeline must be
+        // routed to `destroy_pipe` instead of `done`.
+        pa.abandon();
+        release.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while destroyed.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "orphan destroy timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*destroyed.lock().unwrap(), vec![42]);
+        assert!(pa.drain_done().is_empty());
+
+        pa.shutdown();
     }
 }
